@@ -1,0 +1,98 @@
+From 414cbcaf58620dd63d462cb01a696bb2bc01d6c7 Mon Sep 17 00:00:00 2001
+From: xzwgit <57032909+xzwgit@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 21:53:32 +0800
+Subject: [PATCH] helios: accept x-api-key on every authenticated route
+
+The serving key check only honoured x-api-key on /v1/messages; OpenAI,
+Ollama discovery and the admin routes required Authorization: Bearer.
+Clients that authenticate with x-api-key alone (Anthropic-style SDKs and
+gateways) therefore get 401 on every route except /v1/messages.
+
+Read x-api-key on every route that passes through authorize. When both
+headers are present both must still match, as before.
+
+Extends the Ollama discovery auth test with the x-api-key and combined
+header cases and updates docs/api.md. Built with
+`cargo build --locked --release --manifest-path flare-cli/Cargo.toml --bin flare`
+and the test passes with `cargo test -p helios --features server
+ollama_discovery_uses_bearer_auth`.
+
+Signed-off-by: xzwgit <57032909+xzwgit@users.noreply.github.com>
+---
+ docs/api.md                              |  4 ++--
+ helios/src/server.rs                     | 13 +++++--------
+ helios/src/server/runtime/phase_tests.rs |  6 +++++-
+ 3 files changed, 12 insertions(+), 11 deletions(-)
+
+diff --git a/docs/api.md b/docs/api.md
+index 5a04a150..0bab5c37 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -108,8 +108,8 @@ Generation uses HTTP JSON, `stream: true` SSE, or persistent WebSockets on
+ `invalid_request_error`; background execution, `conversation`, and hosted tools
+ are unsupported. Anthropic requires `anthropic-version: 2023-06-01`.
+ When a serving key is configured (`--api-key-file` overrides `[server]
+-api_key`), OpenAI routes require `Authorization: Bearer KEY`; Anthropic accepts
+-Bearer and/or `x-api-key: KEY` (if both are present, both must match).
++api_key`), authenticated routes accept `Authorization: Bearer KEY` and/or `x-api-key: KEY`
++(if both are present, both must match).
+ `/health`, `/metrics`, and `/v1/worker` are unauthenticated.
+ 
+ Generation bodies accept `identity`, `gzip`, `deflate`, `br`, and `zstd`
+diff --git a/helios/src/server.rs b/helios/src/server.rs
+index f099636c..c62aa16c 100644
+--- a/helios/src/server.rs
++++ b/helios/src/server.rs
+@@ -124,8 +124,8 @@ pub struct ServerConfig {
+     pub event_capacity: usize,
+     pub frontend_workers: usize,
+     pub max_body_bytes: usize,
+-    /// Serving key; Messages also accepts `x-api-key`. `/health` and `/metrics`
+-    /// are unauthenticated.
++    /// Serving key; every authenticated route also accepts `x-api-key`.
++    /// `/health` and `/metrics` are unauthenticated.
+     pub api_key: Option<String>,
+     /// Names requests may use for the model in addition to its identifier.
+     pub served_names: Vec<String>,
+@@ -1092,17 +1092,14 @@ async fn authorize(State(state): State<Arc<HttpState>>, request: Request, next:
+     if let Some(key) = &state.api_key {
+         let authorization = request.headers().get(axum::http::header::AUTHORIZATION);
+         let bearer = authorization.and_then(|value| value.as_bytes().strip_prefix(b"Bearer "));
+-        let anthropic = (protocol == protocol::Protocol::Messages)
+-            .then(|| request.headers().get("x-api-key"))
+-            .flatten()
+-            .map(|v| v.as_bytes());
++        let x_api_key = request.headers().get("x-api-key").map(|v| v.as_bytes());
+         let valid = (authorization.is_none() || bearer.is_some())
+             && bearer
+-                .or(anthropic)
++                .or(x_api_key)
+                 .is_some_and(|v| constant_time_eq(v, key.as_bytes()))
+             && bearer
+                 .into_iter()
+-                .chain(anthropic)
++                .chain(x_api_key)
+                 .all(|v| constant_time_eq(v, key.as_bytes()));
+         if !valid {
+             return http::error(
+diff --git a/helios/src/server/runtime/phase_tests.rs b/helios/src/server/runtime/phase_tests.rs
+index 26a3f0dc..b6a837be 100644
+--- a/helios/src/server/runtime/phase_tests.rs
++++ b/helios/src/server/runtime/phase_tests.rs
+@@ -6199,8 +6199,12 @@ async fn ollama_discovery_uses_bearer_auth_without_generation_admission() {
+             for (auth, expected) in [
+                 ("", 401),
+                 ("Authorization: Bearer wrong-key\r\n", 401),
+-                ("x-api-key: serving-key\r\n", 401),
++                ("x-api-key: serving-key\r\n", 200),
+                 ("Authorization: Bearer serving-key\r\n", 200),
++                ("Authorization: Basic serving-key\r\n", 401),
++                ("Authorization: Bearer wrong-key\r\nx-api-key: serving-key\r\n", 401),
++                ("Authorization: Bearer serving-key\r\nx-api-key: wrong-key\r\n", 401),
++                ("Authorization: Bearer serving-key\r\nx-api-key: serving-key\r\n", 200),
+             ] {
+                 let mut stream = std::net::TcpStream::connect(address).unwrap();
+                 stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+-- 
+2.34.1
+
