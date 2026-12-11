@@ -11,7 +11,9 @@ Apache-2.0, same as upstream.
 
 | File | What it does | Status |
 |---|---|---|
-| `0001-helios-accept-x-api-key-on-every-authenticated-route.patch` | With a serving key set, `x-api-key` is accepted on every authenticated route (OpenAI chat/completions, Ollama discovery, admin), not only `/v1/messages`. With both headers present, both must still match. | Upstream PR: see the `x-api-key-all-routes` branch. |
+| `0001-helios-accept-x-api-key-on-every-authenticated-route.patch` | With a serving key set, `x-api-key` is accepted on every authenticated route (OpenAI chat/completions, Ollama discovery, admin), not only `/v1/messages`. With both headers present, both must still match. | Iterated internally for now; no upstream pull request opened yet. Branch `x-api-key-all-routes`. |
+
+Checked live on 2026-12-11 on the patched build (4 cards, serving key set): `x-api-key` is accepted on `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/api/tags`, `/api/show` and `/v1/messages`; `/v1/messages` also needs the `anthropic-version: 2023-06-01` header, otherwise the engine answers 400 regardless of the key. A missing or wrong key is 401 everywhere. |
 
 ## Apply onto a new upstream version
 
