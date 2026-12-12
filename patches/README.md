@@ -44,3 +44,6 @@ Delete its row and file here; nothing else refers to it.
 
 
 Rebased onto upstream release v0.7.4 on 2026-12-12: branch `x-api-key-v0.7.4`, release `x-api-key-v0.2.0`. The patch below is the v0.7.4 version (applies cleanly on tag v0.7.4); the `x-api-key-all-routes` branch was moved to the same commit on 2026-12-12 (its earlier main-based tip is kept as the tag `archive-x-api-key-all-routes-pre-074`).
+
+
+Added 2026-12-12, branch `metrics-074` (= `x-api-key-v0.7.4` + this patch): upstream PRs #548 and #560 (per-request latency histograms on /metrics, and per-request metrics in the response behind `--enable-per-request-metrics`), neither merged upstream, carried onto v0.7.4. Verified on one machine against the build without them: same single-request, burst and prefill throughput, same auth behaviour. Known limits: the histograms use the default bucket edges (coarse above 0.5 s), `/v1/messages` responses carry no per-request metrics object, and `flare_parked_requests` is declared but never updated on v0.7.4.
