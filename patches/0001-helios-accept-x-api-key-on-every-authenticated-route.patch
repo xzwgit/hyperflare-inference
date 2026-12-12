@@ -1,4 +1,4 @@
-From 414cbcaf58620dd63d462cb01a696bb2bc01d6c7 Mon Sep 17 00:00:00 2001
+From 1565322ea95eebec187584f4441b78fc9e050dbc Mon Sep 17 00:00:00 2001
 From: xzwgit <57032909+xzwgit@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 21:53:32 +0800
 Subject: [PATCH] helios: accept x-api-key on every authenticated route
@@ -25,10 +25,10 @@ Signed-off-by: xzwgit <57032909+xzwgit@users.noreply.github.com>
  3 files changed, 12 insertions(+), 11 deletions(-)
 
 diff --git a/docs/api.md b/docs/api.md
-index 5a04a150..0bab5c37 100644
+index b165bec2..10431a4c 100644
 --- a/docs/api.md
 +++ b/docs/api.md
-@@ -108,8 +108,8 @@ Generation uses HTTP JSON, `stream: true` SSE, or persistent WebSockets on
+@@ -115,8 +115,8 @@ Generation uses HTTP JSON, `stream: true` SSE, or persistent WebSockets on
  `invalid_request_error`; background execution, `conversation`, and hosted tools
  are unsupported. Anthropic requires `anthropic-version: 2023-06-01`.
  When a serving key is configured (`--api-key-file` overrides `[server]
@@ -40,10 +40,10 @@ index 5a04a150..0bab5c37 100644
  
  Generation bodies accept `identity`, `gzip`, `deflate`, `br`, and `zstd`
 diff --git a/helios/src/server.rs b/helios/src/server.rs
-index f099636c..c62aa16c 100644
+index 9c233dde..bb2cd412 100644
 --- a/helios/src/server.rs
 +++ b/helios/src/server.rs
-@@ -124,8 +124,8 @@ pub struct ServerConfig {
+@@ -129,8 +129,8 @@ pub struct ServerConfig {
      pub event_capacity: usize,
      pub frontend_workers: usize,
      pub max_body_bytes: usize,
@@ -54,7 +54,7 @@ index f099636c..c62aa16c 100644
      pub api_key: Option<String>,
      /// Names requests may use for the model in addition to its identifier.
      pub served_names: Vec<String>,
-@@ -1092,17 +1092,14 @@ async fn authorize(State(state): State<Arc<HttpState>>, request: Request, next:
+@@ -1360,17 +1360,14 @@ async fn authorize(State(state): State<Arc<HttpState>>, request: Request, next:
      if let Some(key) = &state.api_key {
          let authorization = request.headers().get(axum::http::header::AUTHORIZATION);
          let bearer = authorization.and_then(|value| value.as_bytes().strip_prefix(b"Bearer "));
@@ -76,10 +76,10 @@ index f099636c..c62aa16c 100644
          if !valid {
              return http::error(
 diff --git a/helios/src/server/runtime/phase_tests.rs b/helios/src/server/runtime/phase_tests.rs
-index 26a3f0dc..b6a837be 100644
+index ea1fcd35..2161d434 100644
 --- a/helios/src/server/runtime/phase_tests.rs
 +++ b/helios/src/server/runtime/phase_tests.rs
-@@ -6199,8 +6199,12 @@ async fn ollama_discovery_uses_bearer_auth_without_generation_admission() {
+@@ -6258,8 +6258,12 @@ async fn ollama_discovery_uses_bearer_auth_without_generation_admission() {
              for (auth, expected) in [
                  ("", 401),
                  ("Authorization: Bearer wrong-key\r\n", 401),
