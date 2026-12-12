@@ -38,7 +38,7 @@ pub use dashboard::view;
 pub use diffusion_runtime::{
     DecodedImage, DiffusionEvent, DiffusionGeneration, DiffusionRequest, DiffusionRuntime,
 };
-pub use metrics::Snapshot;
+pub use metrics::{RequestTimes, Snapshot};
 pub use runtime::{Generation, GenerationEvent, ModelRuntime, Prompt, SleepReport, WakeReport};
 pub use crate::execution::{
     CacheResetReport, PersistentWorkerSnapshot, SleepController, SleepLevel, SleepOutcome,
@@ -136,6 +136,9 @@ pub struct ServerConfig {
     pub served_names: Vec<String>,
     /// Default reasoning-token cap for conversational requests without a budget.
     pub thinking_token_budget: Option<u32>,
+    /// Report vLLM's per-request `metrics` object on OpenAI Chat, Completions, and
+    /// Responses output.
+    pub per_request_metrics: bool,
     /// Setting that raises the per-request context, appended to context rejections.
     pub context_hint: String,
     /// Setting that raises request or page capacity, appended to capacity rejections.
@@ -155,6 +158,7 @@ impl Default for ServerConfig {
             api_key: None,
             served_names: Vec::new(),
             thinking_token_budget: None,
+            per_request_metrics: false,
             context_hint: String::new(),
             capacity_hint: String::new(),
             scheduling_policy: crate::scheduler::PolicyConfig::default(),
@@ -341,6 +345,7 @@ struct HttpState {
     ids: AtomicU64,
     api_key: Option<String>,
     thinking_token_budget: Option<u32>,
+    per_request_metrics: bool,
     context_hint: String,
     capacity_hint: String,
     response_model: String,
@@ -599,6 +604,7 @@ impl Server {
             ids: AtomicU64::new(1),
             api_key: config.api_key.clone(),
             thinking_token_budget: config.thinking_token_budget,
+            per_request_metrics: config.per_request_metrics,
             context_hint: config.context_hint.clone(),
             capacity_hint: config.capacity_hint.clone(),
             response_model: models::response_name(runtime.config(), &config.served_names).to_owned(),
@@ -1408,6 +1414,7 @@ fn admit_generation(
             Err((StatusCode::SERVICE_UNAVAILABLE, message.into()))
         }
         Err(IngressRejection::Full) => {
+            state.model.metrics().admission_rejected(metrics::AdmissionLimit::HttpSlots);
             let mut message = format!(
                 "native HTTP admission is full: {} requests are active or queued",
                 state.ingress_capacity
