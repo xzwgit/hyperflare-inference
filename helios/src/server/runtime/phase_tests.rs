@@ -12770,6 +12770,8 @@ async fn http_final_responses_carry_request_timings_for_every_protocol() {
                 reason: "stop",
                 stop_sequence: None,
                 termination: crate::output::Termination::Eos,
+                arrival_ns: 0,
+                times: Default::default(),
             });
             let response = response_task.await.unwrap();
             assert_eq!(response.status(), axum::http::StatusCode::OK, "{path}");
@@ -12794,7 +12796,7 @@ async fn http_final_responses_carry_request_timings_for_every_protocol() {
             } else {
                 &frames[0]
             };
-            assert_eq!(frames.iter().filter(|f| f.get("timings").is_some()).count(), 1);
+            assert_eq!(frames.iter().filter(|f| f.get("timings").is_some()).count(), 1, "{path} stream={stream} usage={include_usage}");
             let timings = &terminal["timings"];
             assert_eq!(timings["cache_n"], 1, "{path} stream={stream}");
             assert_eq!(timings["prompt_ms"], 10.0, "{path} stream={stream}");

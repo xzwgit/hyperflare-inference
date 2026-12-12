@@ -761,11 +761,13 @@ impl Incoming {
         }
         match self.events.try_reserve() {
             Ok(permit) => {
+                let _ = self.outcome.state.timings.set(self.timings.get());
                 self.outcome.record_generated_with(None);
                 permit.send(event);
             }
             Err(async_mpsc::error::TrySendError::Closed(())) => {
                 self.cancelled.store(true, Ordering::Release);
+                let _ = self.outcome.state.timings.set(self.timings.get());
                 self.outcome.record_generated_with(None);
             }
             Err(async_mpsc::error::TrySendError::Full(())) => {
@@ -792,7 +794,6 @@ impl Incoming {
                 // an event-budget overflow fails instead of marking completed,
                 // and before sending so the consumer observes the settled state.
                 let _ = self.outcome.state.timings.set(self.timings.get());
-                self.outcome.record_generated();
                 let staged = StagedCompletion {
                     arrival_ns: self.arrival_ns,
                     record: std::mem::take(&mut self.record),
