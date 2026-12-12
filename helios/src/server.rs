@@ -1414,7 +1414,7 @@ fn admit_generation(
             Err((StatusCode::SERVICE_UNAVAILABLE, message.into()))
         }
         Err(IngressRejection::Full) => {
-            state.model.metrics().admission_rejected(metrics::AdmissionLimit::HttpSlots);
+            state.runtime.metrics().admission_rejected(metrics::AdmissionLimit::HttpSlots);
             let mut message = format!(
                 "native HTTP admission is full: {} requests are active or queued",
                 state.ingress_capacity

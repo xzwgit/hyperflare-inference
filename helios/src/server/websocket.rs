@@ -315,7 +315,7 @@ async fn handle_text_frame(
     let admitted_at = Instant::now();
     let mut first_response = state
         .first_response
-        .observe(admitted_at, state.model.metrics_handle());
+        .observe(admitted_at, state.runtime.metrics_handle());
     let ingress_ns = super::observation::monotonic_ns();
     let started = match http::start_generation(
         state.clone(),

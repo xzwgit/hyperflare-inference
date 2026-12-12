@@ -2241,6 +2241,7 @@ mod tests {
         let response_model = runtime.config().model_id.clone();
         let capabilities = Arc::new(runtime.capabilities().clone());
         let state = Arc::new(HttpState {
+            per_request_metrics: false,
             first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: ServingRuntime::Diffusion(runtime.clone()),
@@ -3937,6 +3938,7 @@ mod tests {
         );
         let response_model = runtime.config().model_id.clone();
         let state = Arc::new(HttpState {
+            per_request_metrics: false,
             first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: ServingRuntime::Text {
@@ -4466,6 +4468,7 @@ mod tests {
         );
         let response_model = runtime.config().model_id.clone();
         let state = Arc::new(HttpState {
+            per_request_metrics: false,
             first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: ServingRuntime::Text {
@@ -5141,6 +5144,7 @@ mod tests {
         );
         let response_model = runtime.config().model_id.clone();
         let state = Arc::new(HttpState {
+            per_request_metrics: false,
             first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: ServingRuntime::Text {
@@ -5573,6 +5577,7 @@ mod tests {
         let response_model = runtime.config().model_id.clone();
 
         let state = Arc::new(HttpState {
+            per_request_metrics: false,
             first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: ServingRuntime::Diffusion(runtime.clone()),
@@ -5895,6 +5900,7 @@ mod tests {
         let response_model = runtime.config().model_id.clone();
         let capabilities = Arc::new(runtime.capabilities().clone());
         let state = Arc::new(HttpState {
+            per_request_metrics: false,
             first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: ServingRuntime::Diffusion(runtime.clone()),
@@ -6066,6 +6072,7 @@ mod tests {
         let response_model = runtime.config().model_id.clone();
         let capabilities = Arc::new(runtime.capabilities().clone());
         let state = Arc::new(HttpState {
+            per_request_metrics: false,
             first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: ServingRuntime::Diffusion(runtime.clone()),
@@ -6420,6 +6427,7 @@ mod tests {
 
         let response_model = runtime.config().model_id.clone();
         let state = Arc::new(HttpState {
+            per_request_metrics: false,
             first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
             log_to_stderr: false,
             runtime: ServingRuntime::Text {

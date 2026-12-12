@@ -389,7 +389,7 @@ pub(super) async fn start_generation(
                     .try_acquire_many_owned((size - 1) as u32)
                     .map_err(|_| {
                         prepare_state
-                            .model
+                            .runtime
                             .metrics()
                             .admission_rejected(super::metrics::AdmissionLimit::HttpSlots);
                         PreparationError::Http(
@@ -924,7 +924,7 @@ pub(super) async fn start_generation(
         // parallel-tool-call limit are counted as cancelled there, so they enter no
         // response histogram. Warmup requests (`generate: false`) run no generation.
         if !warmup_only {
-            state.model.metrics().response_completed(
+            state.runtime.metrics().response_completed(
                 admitted_at.elapsed().as_nanos() as u64,
                 decoded.request.choices,
                 &encoder.choice_generated_tokens(),
@@ -945,7 +945,7 @@ pub(super) async fn generate(
     request: Request,
 ) -> Response {
     let admitted_at = request.extensions().get::<super::AdmittedAt>().map(|at| at.0).unwrap_or_else(Instant::now);
-    let mut first_response = state.first_response.observe(admitted_at, state.model.metrics_handle());
+    let mut first_response = state.first_response.observe(admitted_at, state.runtime.metrics_handle());
     let ingress_ns = observation::monotonic_ns();
     let protocol = Protocol::from_path(request.uri().path());
     let count = request.uri().path() == "/v1/messages/count_tokens";

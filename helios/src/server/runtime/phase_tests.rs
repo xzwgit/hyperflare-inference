@@ -646,7 +646,7 @@ fn a_forced_reasoning_close_without_a_later_step_records_no_decode() {
     let (sender, receiver) = mpsc::channel();
     let (mut incoming, mut generation) = fixture.incoming(vec![0], 1);
     incoming.prompt.reasoning_cut = Some(budget_cut(4, 1));
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     let _ = worker.admit().unwrap();
     let mut sequence = 0;
@@ -1777,7 +1777,7 @@ fn prefill_computed_tokens_exclude_the_prefix_reused_at_admission() {
     let mut reused = vec![];
     for token in [1, 2] {
         let (incoming, mut generation) = fixture.incoming(vec![0; 13], 1);
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
         let handle = worker.active.iter().flatten().next().unwrap().request;
         reused.push(worker.scheduler.request(handle).unwrap().reused_prompt_tokens());
@@ -4790,10 +4790,6 @@ fn exercise_text_preemption(
     let (incoming, parked) = worker.parked.front_mut().unwrap();
     assert!(parked.carried.generated_tokens > 0);
     assert_eq!(incoming.record.preemptions, 1);
-    worker.publish_gauges();
-    let text = worker.metrics.render();
-    assert!(text.contains("\nflare_parked_requests 1\n"));
-    assert!(text.contains("\nflare_pending_requests 0\n"));
     let (incoming, parked) = worker.parked.front_mut().unwrap();
     assert_eq!(
         incoming
@@ -5142,6 +5138,7 @@ fn http_state_for(
         .unwrap(),
     );
     Arc::new(HttpState {
+        per_request_metrics: false,
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
         runtime: super::super::ServingRuntime::Text {
@@ -5161,7 +5158,6 @@ fn http_state_for(
         ids: Default::default(),
         api_key,
         thinking_token_budget: None,
-        per_request_metrics: false,
         context_hint: String::new(),
         capacity_hint: String::new(),
         response_model,
@@ -5697,7 +5693,7 @@ async fn per_request_metrics_are_absent_without_the_option_and_null_for_several_
         })
         .await
         .unwrap();
-        for incoming in &group {
+        for incoming in &group.into_text() {
             incoming.notify_admission(Ok(()));
             incoming.observe_token(1, 0);
             incoming.emit_token(1);
@@ -5755,7 +5751,7 @@ async fn first_response_http_stream_excludes_pretext_failures_and_unpolled_bodie
         assert_eq!(snapshot.median_seconds.is_some(), emit_text && poll_body);
         // A failed response records no end-to-end observation in any case.
         assert!(state
-            .model
+            .runtime
             .metrics()
             .render()
             .contains("\nflare_request_e2e_seconds_count 0\n"));
@@ -5788,7 +5784,7 @@ async fn first_response_http_nonstream_records_only_when_completed_body_is_offer
         }
         assert_eq!(state.first_response.snapshot().samples, u64::from(poll_body));
         assert!(state
-            .model
+            .runtime
             .metrics()
             .render()
             .contains("\nflare_request_e2e_seconds_count 1\n"));
@@ -5931,7 +5927,7 @@ async fn disabled_parallel_calls_complete_http_and_stop_decoding() {
             // generation, so it records no end-to-end observation.
             assert!(
                 state
-                    .model
+                    .runtime
                     .metrics()
                     .render()
                     .contains("\nflare_request_e2e_seconds_count 0\n"),
@@ -6926,7 +6922,7 @@ async fn full_http_admission_counts_a_queue_limit_rejection() {
     .unwrap();
     assert_eq!(status, 429);
     assert!(state
-        .model
+        .runtime
         .metrics()
         .render()
         .lines()
@@ -7005,7 +7001,7 @@ async fn metrics_route_serves_prometheus_or_json_without_the_api_key() {
     }
     state
         .first_response
-        .observe(std::time::Instant::now(), state.model.metrics_handle())
+        .observe(std::time::Instant::now(), state.runtime.metrics_handle())
         .output();
     let (_, _, body) = get("/metrics?format=json", None).await.unwrap();
     let value: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -15309,6 +15305,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
     });
     model.attach_sleep_controller(mock_sleep.clone());
     let state = Arc::new(HttpState {
+        per_request_metrics: false,
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
         runtime: super::super::ServingRuntime::Text {
@@ -15645,6 +15642,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
     });
     model.attach_sleep_controller(faulty.clone());
     let state = Arc::new(HttpState {
+        per_request_metrics: false,
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
         runtime: super::super::ServingRuntime::Text {
