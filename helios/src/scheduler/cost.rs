@@ -28,6 +28,17 @@ pub(crate) fn observed_duration_ns(timing: ExecutionTiming) -> Option<u64> {
         .map(|ns| if timing.queued { ns } else { ns.max(timing.wall_ns) })
 }
 
+pub(super) fn gpu_sample_ns(timing: ExecutionTiming) -> Option<u64> {
+    timing
+        .gpu_ns
+        .into_iter()
+        .flatten()
+        .max()
+        .filter(|n| *n > 0)
+        .map(|raw| raw.saturating_sub(timing.readiness.map_or(0, |intervals| intervals.wait_ns())))
+        .filter(|&s| s > 0)
+}
+
 /// Prefers the shortest positive measured duration, yielding `0` only when every
 /// aggregated shape is unmeasured.
 pub(super) fn min_measured_duration(current: Option<u64>, nanos: u64) -> Option<u64> {
@@ -593,19 +604,147 @@ impl Estimate {
     }
 }
 
-fn kind_index(kind: GraphKind) -> usize {
+struct FixedEstimate {
+    nanos: u64,
+    replays: ReplayTimes,
+    observed_at_ns: u64,
+    last_attempt_ns: u64,
+}
+
+impl FixedEstimate {
+    fn fresh(&self, now_ns: u64, ttl_ns: u64) -> bool {
+        self.nanos != 0 && now_ns.saturating_sub(self.observed_at_ns) < ttl_ns
+    }
+}
+
+pub(super) struct FixedCostTable<K: Copy + Eq + std::hash::Hash> {
+    entries: Vec<(K, FixedEstimate)>,
+    index: std::collections::HashMap<K, usize>,
+    now_ns: u64,
+    ttl_ns: u64,
+}
+
+impl<K: Copy + Eq + std::hash::Hash> FixedCostTable<K> {
+    pub fn new(keys: impl IntoIterator<Item = K>, ttl_ns: u64) -> Result<Self> {
+        let mut entries = Vec::new();
+        let mut index = std::collections::HashMap::new();
+        for key in keys {
+            if index.insert(key, entries.len()).is_some() {
+                return Err("prepared graphs require unique shapes".into());
+            }
+            entries.push((
+                key,
+                FixedEstimate {
+                    nanos: 0,
+                    replays: ReplayTimes::default(),
+                    observed_at_ns: 0,
+                    last_attempt_ns: 0,
+                },
+            ));
+        }
+        Ok(Self {
+            entries,
+            index,
+            now_ns: 0,
+            ttl_ns,
+        })
+    }
+
+    pub fn advance_to(&mut self, now_ns: u64, ttl_ns: u64) {
+        self.now_ns = now_ns;
+        self.ttl_ns = ttl_ns;
+    }
+
+    pub fn duration(&self, key: K) -> Option<u64> {
+        self.entry(key).map(|estimate| estimate.nanos)
+    }
+
+    pub fn is_fresh(&self, key: K) -> bool {
+        self.is_fresh_at(key, self.now_ns)
+    }
+
+    pub fn is_fresh_at(&self, key: K, now_ns: u64) -> bool {
+        let now_ns = self.now_ns.max(now_ns);
+        self.entry(key)
+            .is_some_and(|estimate| estimate.fresh(now_ns, self.ttl_ns))
+    }
+
+    pub fn stale_keys(&self) -> impl Iterator<Item = K> + '_ {
+        self.stale_keys_at(self.now_ns)
+    }
+
+    pub fn stale_keys_at(&self, now_ns: u64) -> impl Iterator<Item = K> + '_ {
+        let now_ns = self.now_ns.max(now_ns);
+        self.entries
+            .iter()
+            .filter(move |(_, estimate)| estimate.nanos != 0 && !estimate.fresh(now_ns, self.ttl_ns))
+            .map(|(key, _)| *key)
+    }
+
+    pub fn refresh_order(&self, key: K) -> u64 {
+        self.entry(key)
+            .map_or(0, |estimate| estimate.observed_at_ns.max(estimate.last_attempt_ns))
+    }
+
+    pub fn record_attempt(&mut self, key: K) {
+        if let Some(&index) = self.index.get(&key) {
+            self.entries[index].1.last_attempt_ns = self.now_ns;
+        }
+    }
+
+    pub fn observation(&self, key: K) -> Option<(u64, Option<u64>, bool)> {
+        self.entry(key).map(|estimate| {
+            (
+                estimate.nanos,
+                (estimate.nanos != 0).then_some(estimate.observed_at_ns),
+                estimate.fresh(self.now_ns, self.ttl_ns),
+            )
+        })
+    }
+
+    pub fn observe(&mut self, key: K, timing: ExecutionTiming) -> Option<u64> {
+        let sample = gpu_sample_ns(timing)?;
+        let &index = self.index.get(&key)?;
+        let estimate = &mut self.entries[index].1;
+        let fresh = estimate.fresh(self.now_ns, self.ttl_ns);
+        estimate.nanos = estimate.replays.observe(sample, fresh);
+        estimate.observed_at_ns = self.now_ns;
+        Some(estimate.nanos)
+    }
+
+    #[cfg(test)]
+    pub fn set_measured(&mut self, key: K, nanos: u64) {
+        if let Some(&index) = self.index.get(&key) {
+            let estimate = &mut self.entries[index].1;
+            estimate.nanos = nanos;
+            if nanos > 0 {
+                estimate.replays.observe(nanos, false);
+                estimate.observed_at_ns = self.now_ns;
+            }
+        }
+    }
+
+    fn entry(&self, key: K) -> Option<&FixedEstimate> {
+        self.index.get(&key).map(|&index| &self.entries[index].1)
+    }
+}
+
+fn kind_index(kind: GraphKind) -> Option<usize> {
     match kind {
-        GraphKind::Init => 0,
-        GraphKind::Restore => 1,
-        GraphKind::Snapshot => 2,
-        GraphKind::Prefill => 3,
-        GraphKind::TerminalPrefill => 4,
-        GraphKind::ScoredPrefill => 5,
-        GraphKind::Decode => 6,
-        GraphKind::Speculative => 7,
-        GraphKind::Mixed => 8,
-        GraphKind::Resume => 9,
-        GraphKind::Vision => 10,
+        GraphKind::Init => Some(0),
+        GraphKind::Restore => Some(1),
+        GraphKind::Snapshot => Some(2),
+        GraphKind::Prefill => Some(3),
+        GraphKind::TerminalPrefill => Some(4),
+        GraphKind::ScoredPrefill => Some(5),
+        GraphKind::Decode => Some(6),
+        GraphKind::Speculative => Some(7),
+        GraphKind::Mixed => Some(8),
+        GraphKind::Resume => Some(9),
+        GraphKind::Vision => Some(10),
+        GraphKind::DiffusionEncode
+        | GraphKind::DiffusionDenoise
+        | GraphKind::DiffusionDecode => None,
     }
 }
 
@@ -754,6 +893,9 @@ impl ActionCosts {
         let mut entries = Vec::with_capacity(graphs.len());
         let mut index = std::collections::HashMap::with_capacity(graphs.len());
         for graph in graphs {
+            if graph.kind.is_diffusion() {
+                continue;
+            }
             let key = Key {
                 drafts: graph.draft_tokens,
                 kind: graph.kind,
@@ -785,7 +927,9 @@ impl ActionCosts {
         let index = entries.iter().enumerate().map(|(index, (key, _))| (*key, index)).collect();
         let mut batches: [Vec<usize>; 11] = Default::default();
         for (key, _) in &entries {
-            batches[kind_index(key.kind)].push(key.batch);
+            if let Some(slot) = kind_index(key.kind) {
+                batches[slot].push(key.batch);
+            }
         }
         for list in &mut batches {
             list.sort_unstable();
@@ -801,7 +945,7 @@ impl ActionCosts {
     }
 
     pub fn batches(&self, kind: GraphKind) -> &[usize] {
-        &self.batches[kind_index(kind)]
+        kind_index(kind).map_or(&[], |slot| &self.batches[slot])
     }
 
     pub fn advance_to(&mut self, now_ns: u64, ttl_ns: u64) {
@@ -1389,14 +1533,7 @@ impl ActionCosts {
     }
 
     pub fn observe(&mut self, step: &ScheduledStep, timing: ExecutionTiming) {
-        let sample = timing
-            .gpu_ns
-            .into_iter()
-            .flatten()
-            .max()
-            .filter(|n| *n > 0)
-            .map(|raw| raw.saturating_sub(timing.readiness.map_or(0, |intervals| intervals.wait_ns())))
-            .filter(|&s| s > 0);
+        let sample = gpu_sample_ns(timing);
         let serviced_age_priced = match step.kind {
             GraphKind::Decode | GraphKind::Speculative | GraphKind::Resume => true,
             GraphKind::Mixed => (0..step.lanes.len()).any(|row| {
@@ -1501,7 +1638,7 @@ mod tests {
 
     #[test]
     fn unmeasured_packed_sibling_does_not_zero_measured_round_duration() {
-        let make = |name: &str, drafts, width, packed| GraphDescriptor {
+        let make = |name: &str, drafts, width, packed| GraphDescriptor { output_bindings: vec![],
             name: name.into(),
             kind: GraphKind::Speculative,
             sampling_mode: SamplingMode::General,
@@ -1551,7 +1688,7 @@ mod tests {
     fn snapshot_fixture(batches: &[usize]) -> ActionCosts {
         let graphs: Vec<_> = batches
             .iter()
-            .map(|&batch| GraphDescriptor {
+            .map(|&batch| GraphDescriptor { output_bindings: vec![],
                 name: format!("snapshot-b{batch}"),
                 kind: GraphKind::Snapshot,
                 sampling_mode: SamplingMode::General,
@@ -1642,7 +1779,7 @@ mod tests {
         use crate::execution::ExecutionTiming;
         use crate::scheduler::{RequestHandle, ScheduledLane};
 
-        let make_prefill = |name: &str, cap: usize| GraphDescriptor {
+        let make_prefill = |name: &str, cap: usize| GraphDescriptor { output_bindings: vec![],
             name: name.into(),
             kind: GraphKind::Prefill,
             sampling_mode: SamplingMode::General,
@@ -1747,7 +1884,7 @@ mod tests {
         use crate::execution::ExecutionTiming;
         use crate::scheduler::{RequestHandle, ScheduledLane};
 
-        let make_prefill = |name: &str, cap: usize| GraphDescriptor {
+        let make_prefill = |name: &str, cap: usize| GraphDescriptor { output_bindings: vec![],
             name: name.into(),
             kind: GraphKind::Prefill,
             sampling_mode: SamplingMode::General,
@@ -1830,7 +1967,7 @@ mod tests {
     }
 
     fn make_test_graph(name: &str, kind: GraphKind, batch: usize, cap: usize) -> GraphDescriptor {
-        GraphDescriptor {
+        GraphDescriptor { output_bindings: vec![],
             name: name.into(),
             kind,
             sampling_mode: SamplingMode::General,
@@ -2097,7 +2234,7 @@ mod tests {
     fn mixed_cost_model_tracks_zero_fill_partial_fill_deep_context_and_peer_slope() {
         use crate::scheduler::{MixedStep, RequestHandle, ScheduledLane};
 
-        let make_mixed = |name: &str, batch: usize, width: usize, prefill: usize| GraphDescriptor {
+        let make_mixed = |name: &str, batch: usize, width: usize, prefill: usize| GraphDescriptor { output_bindings: vec![],
             name: name.into(),
             kind: GraphKind::Mixed,
             sampling_mode: SamplingMode::General,
@@ -2533,5 +2670,92 @@ mod tests {
         assert!(a2.has_measured_scored_prefill);
         costs.set_measured(&scored, 0);
         assert!(!costs.prefill_discovery_availability().has_measured_scored_prefill);
+    }
+
+    #[test]
+    fn prepared_skips_multi_aspect_ratio_diffusion_graphs_on_omni_cores() {
+        let mut decode_landscape =
+            make_test_graph("decode_b1_1024x512", GraphKind::DiffusionDecode, 1, 2048);
+        decode_landscape.output_bindings = vec![crate::execution::OutputReadback {
+            buffer_name: "rgb_landscape".into(),
+            rank_zero_only: true,
+        }];
+        let mut decode_portrait =
+            make_test_graph("decode_b1_512x1024", GraphKind::DiffusionDecode, 1, 2048);
+        decode_portrait.output_bindings = vec![crate::execution::OutputReadback {
+            buffer_name: "rgb_portrait".into(),
+            rank_zero_only: true,
+        }];
+        let graphs = vec![
+            make_test_graph("decode_b1", GraphKind::Decode, 1, 1),
+            make_test_graph("prefill_256", GraphKind::Prefill, 1, 256),
+            make_test_graph("encode_b1", GraphKind::DiffusionEncode, 1, 128),
+            make_test_graph("denoise_b1_2048", GraphKind::DiffusionDenoise, 1, 2048),
+            decode_landscape,
+            decode_portrait,
+        ];
+        let costs = ActionCosts::prepared(&graphs, 256).unwrap();
+        assert_eq!(costs.len(), 2);
+        assert_eq!(costs.batches(GraphKind::Decode), &[1]);
+        assert_eq!(costs.batches(GraphKind::Prefill), &[1]);
+        assert!(costs.batches(GraphKind::DiffusionEncode).is_empty());
+        assert!(costs.batches(GraphKind::DiffusionDenoise).is_empty());
+        assert!(costs.batches(GraphKind::DiffusionDecode).is_empty());
+
+        // Duplicate text graph shapes are still rejected.
+        let duplicate_text = vec![
+            make_test_graph("decode_b1_a", GraphKind::Decode, 1, 1),
+            make_test_graph("decode_b1_b", GraphKind::Decode, 1, 1),
+        ];
+        assert!(ActionCosts::prepared(&duplicate_text, 256).is_err());
+    }
+
+    #[test]
+    fn fixed_cost_table_tracks_medians_staleness_and_refresh_order() {
+        use super::FixedCostTable;
+        use crate::execution::ExecutionTiming;
+
+        assert!(FixedCostTable::new([1u32, 1u32], 1_000).is_err());
+
+        let mut table = FixedCostTable::new([1u32, 2u32], 100).unwrap();
+        assert_eq!(table.duration(1), Some(0));
+        assert_eq!(table.duration(99), None);
+        assert!(!table.is_fresh(1));
+        assert_eq!(table.observation(1), Some((0, None, false)));
+
+        let timing = |ns: u64| {
+            let mut gpu_ns = [None; 16];
+            gpu_ns[0] = Some(ns);
+            ExecutionTiming {
+                gpu_ns,
+                wall_ns: ns,
+                queued: false,
+                readiness: None,
+            }
+        };
+
+        table.advance_to(10, 100);
+        assert_eq!(table.observe(1, timing(50)), Some(50));
+        assert!(table.is_fresh(1));
+        assert_eq!(table.observation(1), Some((50, Some(10), true)));
+        assert_eq!(table.stale_keys().collect::<Vec<_>>(), Vec::<u32>::new());
+
+        table.advance_to(20, 100);
+        assert_eq!(table.observe(2, timing(80)), Some(80));
+        assert_eq!(table.refresh_order(1), 10);
+        assert_eq!(table.refresh_order(2), 20);
+
+        table.advance_to(125, 100);
+        assert!(!table.is_fresh(1));
+        assert!(!table.is_fresh(2));
+        assert_eq!(table.stale_keys().collect::<Vec<_>>(), vec![1, 2]);
+        table.record_attempt(1);
+        assert_eq!(table.refresh_order(1), 125);
+        assert_eq!(table.refresh_order(2), 20);
+
+        // Stale observation resets the rolling window instead of blending old samples.
+        assert_eq!(table.observe(1, timing(200)), Some(200));
+        assert!(table.is_fresh(1));
+        assert_eq!(table.duration(1), Some(200));
     }
 }

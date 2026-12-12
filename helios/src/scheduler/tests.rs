@@ -665,7 +665,7 @@ fn duration_graphs_for_batches(active: usize, batches: &[usize]) -> Vec<crate::e
             GraphKind::Speculative,
         ] {
             for tokens in 1..=if kind == GraphKind::Speculative { 8 } else { 1 } {
-                graphs.push(crate::execution::GraphDescriptor { tuned_bindings: vec![], confidence_width: 0,
+                graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![], tuned_bindings: vec![], confidence_width: 0,
                     draft_tokens: if kind == GraphKind::Speculative { tokens - 1 } else { 0 },
                     packed_token_capacity: if kind == GraphKind::Speculative { batch * tokens } else { 0 },
                     name: format!("{kind:?}-{batch}-{tokens}"),
@@ -686,7 +686,7 @@ fn duration_graphs_for_batches(active: usize, batches: &[usize]) -> Vec<crate::e
         (GraphKind::Vision, vec![8, 16, 256, 1024, 4096, 16384]),
     ] {
         for tokens in capacities {
-            graphs.push(crate::execution::GraphDescriptor { tuned_bindings: vec![], confidence_width: 0, draft_tokens: 0, packed_token_capacity: 0,
+            graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![], tuned_bindings: vec![], confidence_width: 0, draft_tokens: 0, packed_token_capacity: 0,
                 name: format!("{kind:?}-{tokens}"),
                 kind,
                 sampling_mode: crate::execution::SamplingMode::General,
@@ -1945,10 +1945,12 @@ fn completion_refreshes_terminal_and_prompt_recency_after_other_requests_finish(
             .use_epoch,
         completed_epoch
     );
-    // Both useful endpoints outlive a conversation that completed while this request ran.
+    // `long_checkpoint` is a 1-token terminal delta beyond `prompt` (0 tail pages), so
+    // GDSF evicts the 1-token delta before destroying `short_checkpoint` (64 tokens),
+    // while `prompt` (refreshed at completion) outlives `short_checkpoint`.
     assert_eq!(
         scheduler.cache().eviction_candidate(None, false),
-        Some(short_checkpoint)
+        Some(long_checkpoint)
     );
     assert!(
         scheduler
@@ -1966,13 +1968,18 @@ fn completion_refreshes_terminal_and_prompt_recency_after_other_requests_finish(
         pages: 0,
         snapshots: 1,
     });
-    assert_eq!(evicted.retired[0].checkpoint, short_checkpoint);
+    assert_eq!(evicted.retired[0].checkpoint, long_checkpoint);
+    let evicted_next = scheduler.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 1,
+    });
+    assert_eq!(evicted_next.retired[0].checkpoint, short_checkpoint);
     assert_eq!(
         scheduler.cache().lookup(&history(64)).unwrap().checkpoint,
         Some(prompt)
     );
     assert_eq!(
-        scheduler.cache().page_chain(long_checkpoint).unwrap(),
+        scheduler.cache().page_chain(prompt).unwrap(),
         pages
     );
 }

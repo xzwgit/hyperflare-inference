@@ -1799,7 +1799,7 @@ mod native_prompt_tests {
         config.contract.graphs.push(crate::model::contract::GraphContract { tuned_bindings: vec![],
             graph: "score".into(), kind: crate::model::contract::GraphOperation::ScoredPrefill,
             inputs: vec![], state: vec![], state_rows_per_request: 1,
-            draft_cursor: None, embedding_tables: vec![], pending_token: None,
+            draft_cursor: None, embedding_tables: vec![], pending_token: None, outputs: vec![],
         });
         let completion = decode(Protocol::Completions,
             json!({"prompt":[7,42],"max_tokens":0,"prompt_logprobs":0}), false).unwrap();

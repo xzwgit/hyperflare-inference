@@ -151,7 +151,9 @@ stored-data blobs; neither falls back on missing or incompatible metadata. See
 Weights and immutable constants use `persistent_empty`, `persistent_zeros`,
 `persistent_copy`, and `persistent_cat` (`ignition/preparation/persistent.py`),
 placing aligned, disjoint descriptors in `CoreStorage`'s persistent arena, which
-grows physically at device allocation granularity without moving addresses.
+grows physically at device allocation granularity without moving addresses and
+spills into successive slabs of at most 32 GiB so each slab stays below
+Heliopause's single-blob publish limit.
 Shared loaders target it by default; pass `temporary=True` for discarded
 conversion inputs, and pass allocation callbacks for retained quantized output
 planes while keeping conversion arithmetic transient. Never move bound tensors
@@ -235,8 +237,10 @@ Retire loading, conversion, tuning, and warmup pools once their owners drop
 from hardware in `ignition/preparation/host_memory.py` and admit tuning
 candidates under one shared rank scratch limit. Warmup reuses one transient
 Torch pool: normal exit from `CoreStorage.transient()` and teardown of
-`retain_transient_backing()` raise `RuntimeError` if any allocation stays
-pinned. `allow_pinned=True` is allowed only outside `retain_transient_backing()`
+`retain_transient_backing()` run garbage collection and, when only ephemeral
+cuBLAS/cuBLASLt workspace blocks remain outside `capture_forwards` warmup
+retention with no live captured workspaces, clear them before raising
+`RuntimeError` if any allocation stays pinned. `allow_pinned=True` is allowed only outside `retain_transient_backing()`
 (for retired-pool fixtures in `RecordedPreparationSession.benchmark_resource`);
 retire the pool before releasing native physical-retention references.
 Mutable allocations that must outlive an enclosing `CoreStorage.transient()`

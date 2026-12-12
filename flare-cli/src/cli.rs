@@ -638,6 +638,10 @@ pub struct OrbitPush {
     )]
     pub to: Vec<String>,
 
+    /// Stage only this rank's payload slice on each target node (rank 0 stages the complete core).
+    #[arg(long, value_name = "RANK", conflicts_with_all = ["roce_ring", "roce_chain"])]
+    pub rank: Option<usize>,
+
     /// Stream core data through fabric interfaces in the target nodes' ring order.
     #[arg(long, group = "roce_topology")]
     pub roce_ring: bool,
@@ -1264,6 +1268,10 @@ pub struct ServingOptions {
     #[arg(long, value_name = "SIZE", value_parser = parse_size, help_heading = "Prefix cache options")]
     pub prefix_cache_memory: Option<u64>,
 
+    /// Gated background D2H Copy Engine batch quantum, 1M..=16M [default: prefix_cache.background_batch_bytes, else 4M].
+    #[arg(long, value_name = "SIZE", value_parser = parse_background_batch_bytes, help_heading = "Prefix cache options")]
+    pub prefix_cache_background_batch_bytes: Option<usize>,
+
     /// Directory for prefix checkpoints and prepared inputs on disk [default: paths.prefix_cache, else disabled].
     #[arg(long, value_name = "DIR", help_heading = "Prefix cache options")]
     pub prefix_cache_disk: Option<PathBuf>,
@@ -1469,6 +1477,12 @@ impl ServingOptions {
         if let Some(bytes) = self.prefix_cache_memory {
             options.extend(["--prefix-cache-memory".into(), bytes.to_string()]);
         }
+        if let Some(bytes) = self.prefix_cache_background_batch_bytes {
+            options.extend([
+                "--prefix-cache-background-batch-bytes".into(),
+                bytes.to_string(),
+            ]);
+        }
         if let Some(directory) = &self.prefix_cache_disk {
             options.extend([
                 "--prefix-cache-disk".into(),
@@ -1548,9 +1562,15 @@ impl ServingOptions {
                     ca: self.prefix_cache_pool_ca.clone(),
                 }),
             },
+            prefix_cache_background_batch_bytes: self.prefix_cache_background_batch_bytes,
             cluster_rank,
         }
     }
+}
+
+pub(crate) fn parse_background_batch_bytes(value: &str) -> Result<usize, String> {
+    let bytes = parse_size(value).map_err(|e| e.to_string())?;
+    flare_helios::offload::validate_background_batch_bytes(bytes).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -2066,6 +2086,53 @@ mod tests {
         assert!(
             Cli::try_parse_from([&arguments[..], &["--roce-chain", "--roce-ring"]].concat())
                 .is_err()
+        );
+        let parsed_rank = Cli::try_parse_from([
+            "flare",
+            "orbit",
+            "push",
+            "model.safetensors",
+            "--to",
+            "one",
+            "--rank",
+            "1",
+        ])
+        .unwrap();
+        let Command::Orbit(OrbitArgs {
+            command: OrbitCommand::Push(push),
+            ..
+        }) = parsed_rank.command
+        else {
+            panic!("expected prestaging command");
+        };
+        assert_eq!(push.rank, Some(1));
+        assert!(
+            Cli::try_parse_from([
+                "flare",
+                "orbit",
+                "push",
+                "model.safetensors",
+                "--to",
+                "one",
+                "--rank",
+                "1",
+                "--roce-ring",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "flare",
+                "orbit",
+                "push",
+                "model.safetensors",
+                "--to",
+                "one",
+                "--rank",
+                "1",
+                "--roce-chain",
+            ])
+            .is_err()
         );
     }
 
@@ -3322,5 +3389,48 @@ mod cache_cli_tests {
         };
         assert_eq!(cluster.as_deref(), Some("prod"));
         assert_eq!(group.as_deref(), Some("qwen-tp4"));
+    }
+
+    #[test]
+    fn prefix_cache_background_batch_bytes_parses_forwards_and_validates() {
+        let cli = Cli::try_parse_from([
+            "flare",
+            "run",
+            "model.safetensors",
+            "--prefix-cache-background-batch-bytes",
+            "16M",
+        ])
+        .unwrap();
+        let Command::Run(run) = cli.command else {
+            panic!("expected run");
+        };
+        assert_eq!(
+            run.serving.prefix_cache_background_batch_bytes,
+            Some(16 << 20)
+        );
+        let opts = run.serving.load_options(None);
+        assert_eq!(opts.prefix_cache_background_batch_bytes, Some(16 << 20));
+        let forwarded = run.rank_options();
+        assert!(forwarded
+            .windows(2)
+            .any(|w| w == ["--prefix-cache-background-batch-bytes", &(16 << 20).to_string()]));
+
+        // Reject values outside 1M..=16M.
+        assert!(Cli::try_parse_from([
+            "flare",
+            "run",
+            "model.safetensors",
+            "--prefix-cache-background-batch-bytes",
+            "512K",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "flare",
+            "run",
+            "model.safetensors",
+            "--prefix-cache-background-batch-bytes",
+            "32M",
+        ])
+        .is_err());
     }
 }

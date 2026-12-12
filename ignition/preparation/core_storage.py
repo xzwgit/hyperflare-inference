@@ -15,7 +15,7 @@ import os
 from .runtime_core import _Cuda
 
 
-def _pool_memory_snapshot(device, pool_id):
+def _pool_memory_snapshot(device, pool_id, *, snapshot=None):
     """Return allocator segments for one CUDA MemPool without passing mempool_id to PyTorch.
 
     PyTorch's THCPModule_memorySnapshot wraps borrowed PyTuple_GetItem pointers in
@@ -27,9 +27,11 @@ def _pool_memory_snapshot(device, pool_id):
     import torch
 
     target = tuple(pool_id)
+    if snapshot is None:
+        snapshot = torch.cuda.memory_snapshot(include_traces=False)
     return [
         segment
-        for segment in torch.cuda.memory_snapshot(include_traces=False)
+        for segment in snapshot
         if segment["device"] == device and tuple(segment["segment_pool_id"]) == target
     ]
 
@@ -107,6 +109,7 @@ class CoreStorage:
         self.host_regions = []
         self.dynamic_regions = []
         self.persistent_regions = []
+        self._persistent_arenas = []
         self._persistent_arena = None
         self._persistent_closed = False
         self._persistent_model_owned = False
@@ -303,6 +306,42 @@ class CoreStorage:
         del pool
         torch.cuda.empty_cache()
 
+    def _release_ephemeral_cublas_workspaces(self, pinned, snapshot):
+        """Clear ephemeral pre-capture cuBLAS workspaces when no live captured workspaces exist.
+
+        Returns ``(cleared, skipped_for_live_capture)``. Never clears inside
+        ``capture_forwards`` warmup retention (where ``capture.py`` scans active
+        side-stream workspaces itself), when any pinned block does not match a
+        PyTorch cuBLAS/cuBLASLt workspace size, or when live captured workspaces
+        exist in ``graph_pool``, ``_cublas_workspace_pool``, or any tracked
+        capture pool.
+        """
+        import torch
+        from . import capture
+
+        ws_sizes = capture._cublas_workspace_sizes()
+        if not ws_sizes or not all(size in ws_sizes for _, size, _ in pinned):
+            return False, False
+        warmup_pool = getattr(self, "_warmup_pool", None)
+        if getattr(self, "_retention_scope", False) and warmup_pool is not None:
+            return False, False
+        cuda_device = (
+            torch.device("cuda", self.device)
+            if isinstance(self.device, int)
+            else torch.device(self.device)
+        )
+        if capture._has_live_captured_workspaces(
+            cuda_device, getattr(self, "graph_pool", None), self, snapshot=snapshot
+        ):
+            return False, True
+        torch._C._cuda_clearCublasWorkspaces()
+        torch.cuda.synchronize(self.device)
+        if warmup_pool is not None:
+            capture._seed_warmup_workspaces(
+                capture._warmup_stream(cuda_device), cuda_device, warmup_pool
+            )
+        return True, False
+
     def _assert_no_pinned_transient_allocations(self, pool):
         import gc
         import torch
@@ -311,28 +350,44 @@ class CoreStorage:
         if pool_id is None:
             return
 
-        def active_blocks():
+        def active_blocks(snapshot):
             return [
                 (block["address"], block["requested_size"], block["state"])
-                for segment in _pool_memory_snapshot(self.device, pool_id)
+                for segment in _pool_memory_snapshot(self.device, pool_id, snapshot=snapshot)
                 for block in segment["blocks"]
                 if block["state"] != "inactive"
             ]
 
-        pinned = active_blocks()
+        snapshot = torch.cuda.memory_snapshot(include_traces=False)
+        pinned = active_blocks(snapshot)
+        skipped_for_live_capture = False
         if pinned:
             gc.collect()
             torch.cuda.synchronize(self.device)
-            pinned = active_blocks()
+            snapshot = torch.cuda.memory_snapshot(include_traces=False)
+            pinned = active_blocks(snapshot)
+        if pinned:
+            cleared, skipped_for_live_capture = self._release_ephemeral_cublas_workspaces(
+                pinned, snapshot
+            )
+            if cleared:
+                snapshot = torch.cuda.memory_snapshot(include_traces=False)
+                pinned = active_blocks(snapshot)
         if pinned:
             total = sum(size for _, size, _ in pinned)
             sample = ", ".join(
                 f"{addr:#x} ({size} B, {state})" for addr, size, state in pinned[:4]
             )
+            detail = (
+                "cuBLAS workspace clearing was skipped because live captured workspaces exist; "
+                if skipped_for_live_capture
+                else ""
+            )
             raise RuntimeError(
                 f"CoreStorage.transient() exited with {len(pinned)} pinned allocation(s) "
-                f"totalling {total} bytes ({sample}); persistent device constants must "
-                "allocate through CoreStorage persistent storage"
+                f"totalling {total} bytes ({sample}); {detail}"
+                "persistent device constants must allocate through CoreStorage persistent storage "
+                "and retained mutable buffers through CoreStorage.retained_storage()"
             )
 
     @contextmanager
@@ -465,25 +520,47 @@ class CoreStorage:
                 live = 0 if block["state"] == "inactive" else block["requested_size"]
                 if live < block["size"]:
                     ranges.append((block["address"] + live, block["address"] + block["size"]))
-        if getattr(self, "_persistent_arena", None) is not None:
+        arenas = getattr(self, "_persistent_arenas", None)
+        if arenas:
+            for arena in arenas:
+                ranges.extend(arena.unused_ranges())
+        elif getattr(self, "_persistent_arena", None) is not None:
             ranges.extend(self._persistent_arena.unused_ranges())
         return ranges
+
+    # Keep each persistent slab below Heliopause's single-blob publish limit
+    # (MAX_PUBLISHED_BLOB_BYTES = 64_000_000_000 bytes, ~59.6 GiB).
+    MAX_PERSISTENT_ARENA_BYTES = 32 << 30
 
     def _persistent_empty(self, shape, stride, dtype, nbytes, alignment):
         from .persistent import PersistentTensorArena
 
         if self._persistent_closed:
             raise RuntimeError("persistent tensor storage is closed")
-        if self._persistent_arena is None:
-            capacity = -(-self._persistent_total_bytes // self.granularity) * self.granularity
+        arenas = getattr(self, "_persistent_arenas", None)
+        if arenas is None:
+            arenas = [] if self._persistent_arena is None else [self._persistent_arena]
+            self._persistent_arenas = arenas
+        arena = self._persistent_arena
+        if arena is None or not arena.can_fit(dtype, nbytes, alignment):
+            used_total = sum(item.region.nbytes for item in arenas)
+            remaining = self._persistent_total_bytes - used_total
+            if nbytes > remaining:
+                raise MemoryError("persistent tensor storage exceeds its reserved device capacity")
+            slab_limit = min(remaining, self.MAX_PERSISTENT_ARENA_BYTES)
+            if nbytes > slab_limit:
+                raise MemoryError("persistent tensor storage exceeds its reserved device capacity")
+            reserved = -(-slab_limit // self.granularity) * self.granularity
             address = self._device_cursor
-            if address + capacity > self.DEVICE_BASE + self.RESERVATION_BYTES:
+            if address + reserved > self.DEVICE_BASE + self.RESERVATION_BYTES:
                 raise MemoryError("persistent storage address range exhausted")
             region = DeviceRegion(self.cuda, address, 0, self.device, gpudirect=self.gpudirect)
-            self._persistent_arena = PersistentTensorArena(region, capacity, self.granularity)
+            arena = PersistentTensorArena(region, slab_limit, self.granularity)
+            arenas.append(arena)
+            self._persistent_arena = arena
             self.persistent_regions.append(region)
-            self._device_cursor += capacity
-        return self._persistent_arena.empty(shape, stride, dtype, nbytes, alignment)
+            self._device_cursor += reserved
+        return arena.empty(shape, stride, dtype, nbytes, alignment)
 
     def _device_constant_allocator_cm(self):
         try:
@@ -508,7 +585,11 @@ class CoreStorage:
             scope = getattr(self, "_device_constant_scope", None)
             if scope is not None:
                 scope.clear()
-            if self._persistent_arena is not None:
+            arenas = getattr(self, "_persistent_arenas", None)
+            if arenas:
+                for arena in arenas:
+                    arena.close()
+            elif self._persistent_arena is not None:
                 self._persistent_arena.close()
             self._persistent_closed = True
 

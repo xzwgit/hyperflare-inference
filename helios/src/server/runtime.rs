@@ -968,12 +968,180 @@ enum AdminCommand {
     Wake(mpsc::SyncSender<Result<WakeReport>>),
 }
 
+enum WorkerMessage {
+    Text(Vec<Incoming>),
+    Diffusion(Vec<super::diffusion_runtime::IncomingDiffusion>),
+}
+
+#[cfg(test)]
+impl WorkerMessage {
+    fn into_text(self) -> Vec<Incoming> {
+        match self {
+            Self::Text(group) => group,
+            Self::Diffusion(_) => panic!("expected text worker message"),
+        }
+    }
+}
+
+struct OmniDiffusion {
+    catalog: Arc<crate::scheduler::DiffusionCatalog>,
+    inputs: super::diffusion_runtime::DiffusionInputs,
+    waiting: VecDeque<super::diffusion_runtime::IncomingDiffusion>,
+    active: Vec<Option<super::diffusion_runtime::ActiveDiffusion>>,
+}
+
+/// Graph execution surface used by the unified model worker thread.
+pub(crate) trait RuntimeExecutor: 'static {
+    fn manifest(&self) -> &ExecutionManifest;
+    fn can_submit_step(
+        &self,
+        graph: usize,
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> bool;
+    fn next_fence(&self) -> Result<crate::cache::Fence>;
+    fn submit_step(
+        &mut self,
+        graph: usize,
+        uploads: &[crate::execution::Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<crate::cache::Fence>>;
+    fn poll(&mut self) -> Result<Option<crate::execution::FrameCompletion>>;
+    fn park(&self) -> bool;
+    fn outstanding(&self) -> usize;
+    fn has_copy_gate(&self) -> bool;
+    fn is_multi_host(&self) -> bool {
+        false
+    }
+    fn set_offload_background_urgent(&self, urgent: bool);
+    fn supports_kv_page_migration(&self) -> bool {
+        false
+    }
+    fn migrate_kv_pages(
+        &mut self,
+        _pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn synchronize_idle(&self) -> Result<()> {
+        Ok(())
+    }
+    fn validate_peers_sleep(&mut self, _level: crate::execution::SleepLevel) -> Result<()> {
+        Ok(())
+    }
+    fn sleep_peers(
+        &mut self,
+        _level: crate::execution::SleepLevel,
+        _timeout: std::time::Duration,
+    ) -> Result<Option<crate::execution::SleepOutcome>> {
+        Ok(None)
+    }
+    fn downgrade_peers(
+        &mut self,
+        _timeout: std::time::Duration,
+    ) -> Result<Option<crate::execution::SleepOutcome>> {
+        Ok(None)
+    }
+    fn wake_peers(
+        &mut self,
+        _current_level: crate::execution::SleepLevel,
+        _timeout: std::time::Duration,
+    ) -> Result<Option<crate::execution::WakeOutcome>> {
+        Ok(None)
+    }
+    fn close(&mut self) -> Shutdown;
+}
+
+impl RuntimeExecutor for RankExecutor {
+    fn manifest(&self) -> &ExecutionManifest {
+        RankExecutor::manifest(self)
+    }
+    fn can_submit_step(
+        &self,
+        graph: usize,
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> bool {
+        RankExecutor::can_submit_step(self, graph, requires_empty_queue, blocks_following)
+    }
+    fn next_fence(&self) -> Result<crate::cache::Fence> {
+        RankExecutor::next_fence(self)
+    }
+    fn submit_step(
+        &mut self,
+        graph: usize,
+        uploads: &[crate::execution::Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<crate::cache::Fence>> {
+        RankExecutor::submit_step(self, graph, uploads, requires_empty_queue, blocks_following)
+    }
+    fn poll(&mut self) -> Result<Option<crate::execution::FrameCompletion>> {
+        RankExecutor::poll(self)
+    }
+    fn park(&self) -> bool {
+        RankExecutor::park(self)
+    }
+    fn outstanding(&self) -> usize {
+        RankExecutor::outstanding(self)
+    }
+    fn has_copy_gate(&self) -> bool {
+        RankExecutor::has_copy_gate(self)
+    }
+    fn is_multi_host(&self) -> bool {
+        RankExecutor::is_multi_host(self)
+    }
+    fn set_offload_background_urgent(&self, urgent: bool) {
+        RankExecutor::set_offload_background_urgent(self, urgent)
+    }
+    fn supports_kv_page_migration(&self) -> bool {
+        RankExecutor::supports_kv_page_migration(self)
+    }
+    fn migrate_kv_pages(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    ) -> Result<()> {
+        RankExecutor::migrate_kv_pages(self, pairs)
+    }
+    fn synchronize_idle(&self) -> Result<()> {
+        RankExecutor::synchronize_idle(self)
+    }
+    fn validate_peers_sleep(&mut self, level: crate::execution::SleepLevel) -> Result<()> {
+        RankExecutor::validate_peers_sleep(self, level)
+    }
+    fn sleep_peers(
+        &mut self,
+        level: crate::execution::SleepLevel,
+        timeout: std::time::Duration,
+    ) -> Result<Option<crate::execution::SleepOutcome>> {
+        RankExecutor::sleep_peers(self, level, timeout)
+    }
+    fn downgrade_peers(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> Result<Option<crate::execution::SleepOutcome>> {
+        RankExecutor::downgrade_peers(self, timeout)
+    }
+    fn wake_peers(
+        &mut self,
+        current_level: crate::execution::SleepLevel,
+        timeout: std::time::Duration,
+    ) -> Result<Option<crate::execution::WakeOutcome>> {
+        RankExecutor::wake_peers(self, current_level, timeout)
+    }
+    fn close(&mut self) -> Shutdown {
+        RankExecutor::close(self)
+    }
+}
+
 pub struct ModelRuntime {
-    sender: mpsc::SyncSender<Vec<Incoming>>,
+    sender: mpsc::SyncSender<WorkerMessage>,
     admin_tx: mpsc::SyncSender<AdminCommand>,
     stop: Arc<AtomicBool>,
     healthy: Arc<AtomicBool>,
     config: Arc<ModelConfig>,
+    diffusion_catalog: Option<Arc<crate::scheduler::DiffusionCatalog>>,
     event_capacity: usize,
     capacity: Arc<tokio::sync::Semaphore>,
     thread: Mutex<Option<JoinHandle<Shutdown>>>,
@@ -1043,7 +1211,7 @@ fn apply_sleep_undrained_shutdown(
     }
 }
 
-fn check_async_transfers_health(metrics: &super::metrics::Metrics) -> Result<()> {
+pub(super) fn check_async_transfers_health(metrics: &super::metrics::Metrics) -> Result<()> {
     for health in &metrics.async_transfer_health {
         health.check()?;
     }
@@ -1131,13 +1299,26 @@ impl ModelRuntime {
         peers: Option<crate::execution::RankPeers>,
         policy: crate::scheduler::PolicyConfig,
     ) -> Result<Self> {
-        unsafe { Self::start_retaining_drain(manifest, config, queue_capacity, event_capacity, frontend, peers, policy, true) }
-            .map_err(|failure| failure.message)
+        unsafe {
+            Self::start_retaining_drain(
+                manifest,
+                config,
+                queue_capacity,
+                event_capacity,
+                frontend,
+                peers,
+                policy,
+                crate::scheduler::DiffusionPolicyConfig::default(),
+                true,
+            )
+        }
+        .map_err(|failure| failure.message)
     }
 
     /// # Safety
     /// Prepared resources remain exclusive and retained until confirmed drain,
     /// including when startup returns a failure with `drained` set to false.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn start_retaining_drain(
         manifest: ExecutionManifest,
         config: ModelConfig,
@@ -1146,73 +1327,38 @@ impl ModelRuntime {
         frontend: Arc<crate::frontend::Frontend>,
         peers: Option<crate::execution::RankPeers>,
         policy: crate::scheduler::PolicyConfig,
+        diffusion_policy: crate::scheduler::DiffusionPolicyConfig,
         log_to_stderr: bool,
     ) -> std::result::Result<Self, super::StartFailure> {
-        crate::model::catalog::validate(&config, &manifest)?;
-        super::observation::initialize_clock();
-        if queue_capacity == 0 || queue_capacity > 1024 || !(2..=4096).contains(&event_capacity) {
-            return Err("invalid native request/event queue capacity".into());
-        }
-        let capacity = Arc::new(tokio::sync::Semaphore::new(
-            queue_capacity + config.limits.max_active,
-        ));
+        let engram = collect_engram_stats(&manifest, peers.as_ref());
+        let async_transfer_health = collect_async_transfer_health(&manifest, peers.as_ref());
+        let persistent_worker = manifest
+            .persistent_workers
+            .first()
+            .and_then(crate::execution::PersistentWorkerDescriptor::reader);
         let input_store = manifest
             .offload
             .as_ref()
             .and_then(|binding| binding.inputs());
-        let worker_input_store = input_store.clone();
-        let config = Arc::new(config);
-        let (sender, receiver) = mpsc::sync_channel(queue_capacity);
-        let (admin_tx, admin_rx) = mpsc::sync_channel(4);
-        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-        let stop = Arc::new(AtomicBool::new(false));
-        let healthy = Arc::new(AtomicBool::new(false));
-        let sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>> =
-            Arc::new(Mutex::new(None));
-        let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus::default()));
-        let sleep_transitioning = Arc::new(AtomicBool::new(false));
-        let worker_stop = stop.clone();
-        let worker_health = healthy.clone();
-        let worker_config = config.clone();
-        let worker_sleep_controller = sleep_controller.clone();
-        let worker_sleep_state = sleep_state.clone();
-        let worker_sleep_transitioning = sleep_transitioning.clone();
-        let finished = Arc::new((Mutex::new(false), Condvar::new()));
-        let worker_finished = finished.clone();
-        let mut metrics =
-            super::metrics::Metrics::new(
-                config.limits.pages,
-                config.contract.cache.page_tokens,
-                config.decode_weight_bytes,
-                config.completion_token_capacity,
-            )
-            .with_device_pages(config.device_pages.unwrap_or(config.limits.pages));
-        metrics.engram = collect_engram_stats(&manifest, peers.as_ref());
-        metrics.async_transfer_health = collect_async_transfer_health(&manifest, peers.as_ref());
-        metrics.persistent_worker = manifest
-            .persistent_workers
-            .first()
-            .and_then(crate::execution::PersistentWorkerDescriptor::reader);
-        let metrics = Arc::new(metrics);
-        metrics.scheduler_trace.configure(&manifest.graphs);
-        let worker_metrics = metrics.clone();
-        let thread = thread::Builder::new()
-            .name("flare-model".into())
-            .spawn(move || {
-                if let Err(error) =
-                    validate_rank_process_offload(peers.as_ref(), manifest.offload.as_ref())
-                {
-                    let _ = ready_tx.send(Err(error.clone()));
-                    return Shutdown {
-                        drained: true,
-                        error: Some(error),
-                    };
-                }
+        Self::start_with_runtime_executor(
+            manifest,
+            config,
+            queue_capacity,
+            event_capacity,
+            frontend,
+            policy,
+            diffusion_policy,
+            engram,
+            async_transfer_health,
+            persistent_worker,
+            input_store,
+            move |manifest, worker_metrics| {
+                validate_rank_process_offload(peers.as_ref(), manifest.offload.as_ref())?;
                 // Open the host prefix store before RankExecutor::new starts any
                 // persistent worker graph: GPU codec initialization calls
                 // cuModuleLoadData, which can deadlock in the CUDA driver while
                 // a persistent worker kernel is resident.
-                let store = match manifest
+                let store = manifest
                     .offload
                     .as_ref()
                     .and_then(|binding| {
@@ -1232,9 +1378,140 @@ impl ModelRuntime {
                         }
                         crate::offload::open(prepared, gpu_cubins, copy_gate)
                     })
-                    .transpose()
-                {
-                    Ok(store) => store,
+                    .transpose()?;
+                // SAFETY: start's caller retains all prepared resources through
+                // confirmed drain. This thread exclusively owns the executor;
+                // construction binds both streams to the manifest's context.
+                let executor = match unsafe { RankExecutor::new(manifest, peers) } {
+                    Ok(executor) => executor,
+                    Err(error) => {
+                        let mut shutdown = Shutdown {
+                            drained: true,
+                            error: Some(error.clone()),
+                        };
+                        close_store(store, &mut shutdown);
+                        return Err(error);
+                    }
+                };
+                Ok((executor, store))
+            },
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_with_executor<E, F>(
+        manifest: ExecutionManifest,
+        config: ModelConfig,
+        queue_capacity: usize,
+        event_capacity: usize,
+        frontend: Arc<crate::frontend::Frontend>,
+        policy: crate::scheduler::PolicyConfig,
+        diffusion_policy: crate::scheduler::DiffusionPolicyConfig,
+        make_executor: F,
+    ) -> std::result::Result<Self, super::StartFailure>
+    where
+        E: RuntimeExecutor,
+        F: FnOnce(ExecutionManifest) -> Result<E> + Send + 'static,
+    {
+        Self::start_with_runtime_executor(
+            manifest,
+            config,
+            queue_capacity,
+            event_capacity,
+            frontend,
+            policy,
+            diffusion_policy,
+            Vec::new(),
+            Vec::new(),
+            None,
+            None,
+            move |manifest, _| Ok((make_executor(manifest)?, None)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_with_runtime_executor<E, F>(
+        manifest: ExecutionManifest,
+        config: ModelConfig,
+        queue_capacity: usize,
+        event_capacity: usize,
+        frontend: Arc<crate::frontend::Frontend>,
+        policy: crate::scheduler::PolicyConfig,
+        diffusion_policy: crate::scheduler::DiffusionPolicyConfig,
+        engram: Vec<Arc<crate::engram::Stats>>,
+        async_transfer_health: Vec<crate::execution::AsyncTransferHealth>,
+        persistent_worker: Option<crate::execution::PersistentWorkerReader>,
+        input_store: Option<flare_selene::input::InputStore>,
+        make_executor: F,
+    ) -> std::result::Result<Self, super::StartFailure>
+    where
+        E: RuntimeExecutor,
+        F: FnOnce(
+                ExecutionManifest,
+                &super::metrics::Metrics,
+            ) -> Result<(E, Option<Box<dyn flare_selene::HostStore>>)>
+            + Send
+            + 'static,
+    {
+        crate::model::catalog::validate(&config, &manifest)?;
+        super::observation::initialize_clock();
+        if queue_capacity == 0 || queue_capacity > 1024 || !(2..=4096).contains(&event_capacity) {
+            return Err("invalid native request/event queue capacity".into());
+        }
+        let diffusion_catalog = if config.contract.is_omni() {
+            let catalog = crate::scheduler::DiffusionCatalog::from_contract(
+                &manifest,
+                &config.contract,
+            )?
+            .with_max_active(config.limits.max_active)?;
+            diffusion_policy.validate()?;
+            Some(Arc::new(catalog))
+        } else {
+            None
+        };
+        let worker_diffusion_catalog = diffusion_catalog.clone();
+        let capacity = Arc::new(tokio::sync::Semaphore::new(
+            queue_capacity + config.limits.max_active,
+        ));
+        let worker_input_store = input_store.clone();
+        let config = Arc::new(config);
+        let (sender, receiver) = mpsc::sync_channel(queue_capacity);
+        let (admin_tx, admin_rx) = mpsc::sync_channel(4);
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let healthy = Arc::new(AtomicBool::new(false));
+        let sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>> =
+            Arc::new(Mutex::new(None));
+        let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus::default()));
+        let sleep_transitioning = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let worker_health = healthy.clone();
+        let worker_config = config.clone();
+        let worker_sleep_controller = sleep_controller.clone();
+        let worker_sleep_state = sleep_state.clone();
+        let worker_sleep_transitioning = sleep_transitioning.clone();
+        let finished = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_finished = finished.clone();
+        let mut metrics = super::metrics::Metrics::new(
+            config.limits.pages,
+            config.contract.cache.page_tokens,
+            config.decode_weight_bytes,
+            config.completion_token_capacity,
+        )
+        .with_device_pages(config.device_pages.unwrap_or(config.limits.pages));
+        metrics.engram = engram;
+        metrics.async_transfer_health = async_transfer_health;
+        metrics.persistent_worker = persistent_worker;
+        metrics.copy_gate = manifest.offload.as_ref().and_then(|b| b.copy_gate());
+        let metrics = Arc::new(metrics);
+        metrics.scheduler_trace.configure(&manifest.graphs);
+        let worker_metrics = metrics.clone();
+        let thread = thread::Builder::new()
+            .name("flare-model".into())
+            .spawn(move || {
+                let (mut executor, store) = match make_executor(manifest, &worker_metrics) {
+                    Ok(pair) => pair,
                     Err(error) => {
                         let _ = ready_tx.send(Err(error.clone()));
                         return Shutdown {
@@ -1243,32 +1520,26 @@ impl ModelRuntime {
                         };
                     }
                 };
-                // SAFETY: start's caller retains all prepared resources through
-                // confirmed drain. This thread exclusively owns the executor;
-                // construction binds both streams to the manifest's context.
-                let mut executor = match unsafe { RankExecutor::new(manifest, peers) } {
-                    Ok(executor) => executor,
-                    Err(error) => {
-                        let mut shutdown = Shutdown {
-                            drained: true,
-                            error: Some(error.clone()),
-                        };
-                        close_store(store, &mut shutdown);
-                        let _ = ready_tx.send(Err(error));
-                        return shutdown;
-                    }
-                };
                 let mut scheduler = match crate::model::scheduler_capabilities_with_manifest(
-                    &worker_config, executor.manifest(),
-                ).and_then(|capabilities| RequestScheduler::new(
-                    worker_config.identity, worker_config.limits, capabilities,
-                )) {
-                    Ok(mut scheduler) => {
-                        if let Some(device_pages) = worker_config.device_pages {
-                            scheduler.set_device_pages(device_pages);
-                        }
-                        scheduler
+                    &worker_config,
+                    executor.manifest(),
+                )
+                .and_then(|capabilities| {
+                    let mut scheduler = RequestScheduler::new(
+                        worker_config.identity,
+                        worker_config.limits,
+                        capabilities,
+                    )?;
+                    if let Some(device_pages) = worker_config.device_pages {
+                        scheduler.set_device_pages(device_pages);
                     }
+                    if let Some(catalog) = &worker_diffusion_catalog {
+                        scheduler.with_diffusion((**catalog).clone(), diffusion_policy)
+                    } else {
+                        Ok(scheduler)
+                    }
+                }) {
+                    Ok(scheduler) => scheduler,
                     Err(error) => {
                         let mut shutdown = executor.close();
                         close_store(store, &mut shutdown);
@@ -1334,15 +1605,11 @@ impl ModelRuntime {
                                 .manifest()
                                 .graphs
                                 .iter()
-                                .filter(|graph| {
-                                    matches!(
-                                        graph.kind,
-                                        GraphKind::Speculative
-                                    )
-                                })
+                                .filter(|graph| matches!(graph.kind, GraphKind::Speculative))
                                 .map(|graph| (graph.batch_capacity, graph.token_capacity))
                                 .collect::<std::collections::BTreeSet<_>>()
-                                .into_iter().collect::<Vec<_>>(),
+                                .into_iter()
+                                .collect::<Vec<_>>(),
                         )
                     })
                 {
@@ -1352,6 +1619,32 @@ impl ModelRuntime {
                     let _ = ready_tx.send(Err(error));
                     return shutdown;
                 }
+                let omni_diffusion = if let Some(catalog) = worker_diffusion_catalog {
+                    let inputs = match super::diffusion_runtime::DiffusionInputs::new(
+                        &worker_config,
+                        executor.manifest(),
+                    ) {
+                        Ok(inputs) => inputs,
+                        Err(error) => {
+                            let mut shutdown = executor.close();
+                            close_store(store, &mut shutdown);
+                            shutdown.error.get_or_insert(error.clone());
+                            let _ = ready_tx.send(Err(error));
+                            return shutdown;
+                        }
+                    };
+                    let slots = catalog.state_rows;
+                    let mut active = Vec::with_capacity(slots);
+                    active.resize_with(slots, || None);
+                    Some(OmniDiffusion {
+                        catalog,
+                        inputs,
+                        waiting: VecDeque::new(),
+                        active,
+                    })
+                } else {
+                    None
+                };
                 let mut worker = Worker::new(
                     &worker_config,
                     &frontend,
@@ -1364,6 +1657,7 @@ impl ModelRuntime {
                     worker_sleep_state,
                     queue_capacity,
                 );
+                worker.omni = omni_diffusion;
                 worker.attach_store(store);
                 worker.attach_health(&worker_health);
                 worker.attach_sleep_transitioning(&worker_sleep_transitioning);
@@ -1374,7 +1668,7 @@ impl ModelRuntime {
                 // shared KV-codec and disk threads), and image preparation have started
                 // so background workers keep the full process cpuset.
                 flare_eos::prefer_high_capacity_cpus();
-                worker_metrics.scheduler(worker.scheduler.stats());
+                worker.update_metrics();
                 worker_health.store(true, Ordering::Release);
                 let _ = ready_tx.send(Ok(()));
                 let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1405,7 +1699,7 @@ impl ModelRuntime {
                 worker.close_store(&mut shutdown);
                 if shutdown.drained {
                     let _ = worker.scheduler.release_after_shutdown(&shutdown);
-                    worker_metrics.scheduler(worker.scheduler.stats());
+                    worker.update_metrics();
                 }
                 worker_metrics.pending.store(0, Ordering::Relaxed);
                 if shutdown.error.is_none() {
@@ -1428,6 +1722,7 @@ impl ModelRuntime {
                 stop,
                 healthy,
                 config,
+                diffusion_catalog,
                 event_capacity,
                 input_store,
                 capacity,
@@ -1442,7 +1737,10 @@ impl ModelRuntime {
             result => {
                 let shutdown = thread.join().unwrap_or_else(|_| Shutdown {
                     drained: false,
-                    error: Some(Error::execution(ExecutionError::Worker, "model thread panicked before readiness")),
+                    error: Some(Error::execution(
+                        ExecutionError::Worker,
+                        "model thread panicked before readiness",
+                    )),
                 });
                 let message = match result {
                     Ok(Err(error)) => error,
@@ -1453,9 +1751,80 @@ impl ModelRuntime {
                     ),
                     Ok(Ok(())) => unreachable!("ready success handled above"),
                 };
-                Err(super::StartFailure { message, drained: shutdown.drained })
+                Err(super::StartFailure {
+                    message,
+                    drained: shutdown.drained,
+                })
             }
         }
+    }
+
+    pub fn supports_diffusion(&self) -> bool {
+        self.diffusion_catalog.is_some()
+    }
+
+    pub fn diffusion_catalog(&self) -> Option<&crate::scheduler::DiffusionCatalog> {
+        self.diffusion_catalog.as_deref()
+    }
+
+    pub fn generate_diffusion(
+        &self,
+        requests: Vec<super::diffusion_runtime::DiffusionRequest>,
+    ) -> Result<Vec<super::diffusion_runtime::DiffusionGeneration>> {
+        let Some(catalog) = self.diffusion_catalog.as_ref() else {
+            return Err(Error::admission(
+                AdmissionError::Feature,
+                "image generation is not supported by this model core",
+            ));
+        };
+        if requests.is_empty() {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "diffusion request group must be nonempty",
+            ));
+        }
+        if !self.healthy() {
+            return Err(Error::admission(
+                AdmissionError::Unavailable,
+                "prepared model runtime is unavailable",
+            ));
+        }
+        if self.sleep_or_transitioning() {
+            return Err(Error::admission(
+                AdmissionError::Unavailable,
+                "server is sleeping",
+            ));
+        }
+        super::diffusion_runtime::validate_diffusion_requests(catalog, &self.config, &requests)?;
+
+        let mut permits = Vec::with_capacity(requests.len());
+        for _ in 0..requests.len() {
+            let permit = self.capacity.clone().try_acquire_owned().map_err(|_| {
+                Error::admission(
+                    AdmissionError::Capacity,
+                    "native generation capacity is full",
+                )
+            })?;
+            permits.push(Arc::new(permit));
+        }
+
+        let (incoming, generations) = super::diffusion_runtime::build_diffusion_generations(
+            requests,
+            permits,
+            self.event_capacity,
+        );
+        self.sender
+            .try_send(WorkerMessage::Diffusion(incoming))
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => {
+                    Error::admission(AdmissionError::Capacity, "native request queue is full")
+                }
+                mpsc::TrySendError::Disconnected(_) => Error::admission(
+                    AdmissionError::Unavailable,
+                    "native model worker disconnected",
+                ),
+            })?;
+        Ok(generations)
     }
 
     pub(super) fn input_store(&self) -> Option<&flare_selene::input::InputStore> {
@@ -1721,7 +2090,7 @@ impl ModelRuntime {
             });
         }
         self.sender
-            .try_send(incoming_group)
+            .try_send(WorkerMessage::Text(incoming_group))
             .map_err(|error| match error {
                 mpsc::TrySendError::Full(_) => {
                     Error::admission(AdmissionError::Capacity, "native request queue is full")
@@ -1773,17 +2142,17 @@ impl Drop for ModelRuntime {
     }
 }
 
-type ImagePreparationJob = (
+pub(super) type ImagePreparationJob = (
     RequestHandle,
     crate::frontend::images::PreparedImageInput,
     Arc<AtomicBool>,
 );
-type ImagePreparationResult = (
+pub(super) type ImagePreparationResult = (
     RequestHandle,
     Result<Option<crate::frontend::images::ProcessedImages>>,
 );
 
-struct ImagePreparation {
+pub(super) struct ImagePreparation {
     sender: Option<mpsc::SyncSender<ImagePreparationJob>>,
     receiver: Option<mpsc::Receiver<ImagePreparationResult>>,
     stop: Arc<AtomicBool>,
@@ -1791,7 +2160,7 @@ struct ImagePreparation {
 }
 
 impl ImagePreparation {
-    fn new(store: Option<flare_selene::input::InputStore>) -> Self {
+    pub(super) fn new(store: Option<flare_selene::input::InputStore>) -> Self {
         let (sender, jobs) = mpsc::sync_channel::<ImagePreparationJob>(1);
         let (results, receiver) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
@@ -1826,6 +2195,19 @@ impl ImagePreparation {
             thread: Some(thread),
         }
     }
+
+    pub(super) fn try_send(
+        &self,
+        job: ImagePreparationJob,
+    ) -> std::result::Result<(), mpsc::TrySendError<ImagePreparationJob>> {
+        self.sender.as_ref().unwrap().try_send(job)
+    }
+
+    pub(super) fn try_recv(
+        &self,
+    ) -> std::result::Result<ImagePreparationResult, mpsc::TryRecvError> {
+        self.receiver.as_ref().unwrap().try_recv()
+    }
 }
 
 impl Drop for ImagePreparation {
@@ -1852,7 +2234,7 @@ struct Worker<'a> {
     frontend: &'a crate::frontend::Frontend,
     stop: &'a AtomicBool,
     metrics: &'a super::metrics::Metrics,
-    receiver: mpsc::Receiver<Vec<Incoming>>,
+    receiver: mpsc::Receiver<WorkerMessage>,
     admin_rx: mpsc::Receiver<AdminCommand>,
     sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>>,
     sleep_state: Arc<Mutex<crate::execution::SleepStatus>>,
@@ -1860,6 +2242,8 @@ struct Worker<'a> {
     sleep_transitioning: Option<&'a AtomicBool>,
     draining_for_sleep: bool,
     scheduler: RequestScheduler,
+    omni: Option<OmniDiffusion>,
+    admit_diffusion_next: bool,
     pending: VecDeque<Incoming>,
     /// Preempted requests, readmitted before new ones.
     parked: VecDeque<(Incoming, Parked<'a>)>,
@@ -1869,7 +2253,11 @@ struct Worker<'a> {
     queue_capacity: usize,
     store: Option<Box<dyn flare_selene::HostStore>>,
     deferred_stores: Vec<(crate::cache::CheckpointId, flare_selene::StoreReason)>,
+    queue_retry_seq: HashMap<crate::cache::CheckpointId, u64>,
+    next_queue_retry_seq: u64,
     store_progress: u64,
+    yield_capture_priority: bool,
+    host_eviction_epoch: u64,
     deferred_copyouts: Vec<crate::cache::CheckpointId>,
     copyout_resources: Option<CopyoutResources>,
     /// The checkpoint each served export pins, until its `ExportEnded`: the only
@@ -1918,7 +2306,7 @@ impl<'a> Worker<'a> {
         stop: &'a AtomicBool,
         metrics: &'a super::metrics::Metrics,
         scheduler: RequestScheduler,
-        receiver: mpsc::Receiver<Vec<Incoming>>,
+        receiver: mpsc::Receiver<WorkerMessage>,
         admin_rx: mpsc::Receiver<AdminCommand>,
         sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>>,
         sleep_state: Arc<Mutex<crate::execution::SleepStatus>>,
@@ -1930,6 +2318,8 @@ impl<'a> Worker<'a> {
             stop,
             metrics,
             scheduler,
+            omni: None,
+            admit_diffusion_next: false,
             receiver,
             admin_rx,
             sleep_controller,
@@ -1940,7 +2330,11 @@ impl<'a> Worker<'a> {
             queue_capacity,
             store: None,
             deferred_stores: Vec::new(),
+            queue_retry_seq: HashMap::new(),
+            next_queue_retry_seq: 0,
             store_progress: 0,
+            yield_capture_priority: false,
+            host_eviction_epoch: 0,
             deferred_copyouts: Vec::new(),
             copyout_resources: None,
             exports: HashMap::new(),
@@ -1961,7 +2355,14 @@ impl<'a> Worker<'a> {
         }
     }
 
-    fn update_offload_gate_urgency(&mut self, executor: &RankExecutor) {
+    fn update_metrics(&self) {
+        let stats = self.scheduler.stats();
+        let pending = self.pending.len() + self.omni.as_ref().map_or(0, |o| o.waiting.len());
+        self.metrics.scheduler(stats);
+        self.metrics.pending.store(pending as u64, Ordering::Relaxed);
+    }
+
+    fn update_offload_gate_urgency<E: RuntimeExecutor>(&mut self, executor: &E) {
         if !executor.has_copy_gate() || self.store.is_none() {
             return;
         }
@@ -2004,7 +2405,7 @@ impl<'a> Worker<'a> {
         *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner()) = status;
     }
 
-    fn run(&mut self, executor: &mut RankExecutor) -> Result<()> {
+    fn run<E: RuntimeExecutor>(&mut self, executor: &mut E) -> Result<()> {
         // Input construction stays inside the worker's unwind and drain boundary.
         self.inputs = Some(crate::model::Inputs::new(self.config, executor.manifest())?);
         while !self.stop.load(Ordering::Acquire) {
@@ -2018,32 +2419,39 @@ impl<'a> Worker<'a> {
             if self.poll_admin_command(executor)? {
                 continue;
             }
-            let std::ops::ControlFlow::Continue(mut progress) =
-                self.admit_with_executor(Some(executor))?
-            else {
+            let std::ops::ControlFlow::Continue(mut progress) = self.drain_and_reap()? else {
                 return Ok(());
             };
-            if let Some(completion) = executor.poll()? {
-                let kind = executor.manifest().graphs[completion.graph_index].kind;
-                self.complete(kind, completion)?;
+            while let Some(completion) = executor.poll()? {
+                if self.scheduler.is_diffusion_submission(completion.fence) {
+                    self.complete_diffusion(completion)?;
+                } else {
+                    let kind = executor.manifest().graphs[completion.graph_index].kind;
+                    self.complete(kind, completion)?;
+                }
                 progress = true;
             }
             progress |= self.publish()?;
             progress |= self.service_store()?;
-            let (step, planned) = self.plan()?;
+            progress |= self.admit_waiting(Some(executor))?;
+            let (step, planned) = self.plan_unified()?;
             progress |= planned;
             if progress {
                 self.update_offload_gate_urgency(executor);
             }
             if let Some(step) = step {
-                let submitted = self.submit(executor, &step)?;
+                let submitted = match step {
+                    crate::scheduler::UnifiedPlan::Text(text_plan) => {
+                        self.submit(executor, &text_plan)?
+                    }
+                    crate::scheduler::UnifiedPlan::Diffusion(diff_plan) => {
+                        self.submit_diffusion(executor, &diff_plan)?
+                    }
+                };
                 progress |= submitted;
             }
             if progress {
-                self.metrics.scheduler(self.scheduler.stats());
-                self.metrics
-                    .pending
-                    .store(self.pending.len() as u64, Ordering::Relaxed);
+                self.update_metrics();
             }
             self.metrics.scheduler_trace.details(|| {
                 use super::metrics::scheduler::{RequestDetail, SchedulerDetail};
@@ -2078,7 +2486,7 @@ impl<'a> Worker<'a> {
                     self.scheduler.assert_idle()?;
                     let wait = self.idle_wait();
                     match self.receiver.recv_timeout(wait) {
-                        Ok(request) => self.enqueue(request),
+                        Ok(message) => self.enqueue_message(message),
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                     }
@@ -2102,7 +2510,7 @@ impl<'a> Worker<'a> {
         }
     }
 
-    fn poll_admin_command(&mut self, executor: &mut RankExecutor) -> Result<bool> {
+    fn poll_admin_command<E: RuntimeExecutor>(&mut self, executor: &mut E) -> Result<bool> {
         let command = match self.admin_rx.try_recv() {
             Ok(command) => command,
             Err(mpsc::TryRecvError::Empty) | Err(mpsc::TryRecvError::Disconnected) => {
@@ -2113,9 +2521,9 @@ impl<'a> Worker<'a> {
         Ok(true)
     }
 
-    fn handle_admin_command(
+    fn handle_admin_command<E: RuntimeExecutor>(
         &mut self,
-        executor: &mut RankExecutor,
+        executor: &mut E,
         command: AdminCommand,
     ) -> Result<()> {
         match command {
@@ -2126,7 +2534,7 @@ impl<'a> Worker<'a> {
                 }
                 let result = self.scheduler.reset_prefix_cache();
                 self.flush_store_evictions();
-                self.metrics.scheduler(self.scheduler.stats());
+                self.update_metrics();
                 let _ = reply.send(result);
                 Ok(())
             }
@@ -2171,9 +2579,9 @@ impl<'a> Worker<'a> {
         }
     }
 
-    fn handle_sleep(
+    fn handle_sleep<E: RuntimeExecutor>(
         &mut self,
-        executor: &mut RankExecutor,
+        executor: &mut E,
         level: crate::execution::SleepLevel,
         timeout: std::time::Duration,
     ) -> Result<SleepReport> {
@@ -2184,9 +2592,9 @@ impl<'a> Worker<'a> {
         result
     }
 
-    fn handle_sleep_inner(
+    fn handle_sleep_inner<E: RuntimeExecutor>(
         &mut self,
-        executor: &mut RankExecutor,
+        executor: &mut E,
         level: crate::execution::SleepLevel,
         timeout: std::time::Duration,
     ) -> Result<SleepReport> {
@@ -2278,6 +2686,11 @@ impl<'a> Worker<'a> {
         while !self.pending.is_empty()
             || !self.parked.is_empty()
             || self.active.iter().any(Option::is_some)
+            || self.omni.as_ref().is_some_and(|omni| {
+                !omni.waiting.is_empty() || omni.active.iter().any(Option::is_some)
+            })
+            || self.scheduler.diffusion_active_count() > 0
+            || self.scheduler.diffusion_retiring_count() > 0
             || executor.outstanding() > 0
         {
             if self.stop.load(Ordering::Acquire) {
@@ -2292,24 +2705,37 @@ impl<'a> Worker<'a> {
                     "timed out waiting for active requests to drain before sleep",
                 ));
             }
-            // Skip tier migration while draining requests right before unmapping the KV cache.
-            let std::ops::ControlFlow::Continue(mut progress) = self.admit_with_executor(None)? else {
+            let std::ops::ControlFlow::Continue(mut progress) = self.drain_and_reap()? else {
                 return Err(Error::admission(
                     AdmissionError::Unavailable,
                     "native model runtime is stopping",
                 ));
             };
-            if let Some(completion) = executor.poll()? {
-                let kind = executor.manifest().graphs[completion.graph_index].kind;
-                self.complete(kind, completion)?;
+            while let Some(completion) = executor.poll()? {
+                if self.scheduler.is_diffusion_submission(completion.fence) {
+                    self.complete_diffusion(completion)?;
+                } else {
+                    let kind = executor.manifest().graphs[completion.graph_index].kind;
+                    self.complete(kind, completion)?;
+                }
                 progress = true;
             }
             progress |= self.publish()?;
             progress |= self.service_store()?;
-            let (step, planned) = self.plan()?;
+            // Skip tier migration while draining requests right before unmapping the KV cache.
+            progress |= self.admit_waiting::<E>(None)?;
+            let (step, planned) = self.plan_unified()?;
             progress |= planned;
             if let Some(step) = step {
-                progress |= self.submit(executor, &step)?;
+                let submitted = match step {
+                    crate::scheduler::UnifiedPlan::Text(text_plan) => {
+                        self.submit(executor, &text_plan)?
+                    }
+                    crate::scheduler::UnifiedPlan::Diffusion(diff_plan) => {
+                        self.submit_diffusion(executor, &diff_plan)?
+                    }
+                };
+                progress |= submitted;
             }
             if !progress {
                 if executor.outstanding() > 0 {
@@ -2353,7 +2779,9 @@ impl<'a> Worker<'a> {
                 thread::sleep(std::time::Duration::from_millis(1));
             }
             self.deferred_stores.clear();
+            self.queue_retry_seq.clear();
             self.deferred_copyouts.clear();
+            self.yield_capture_priority = false;
         }
         let reset = self.scheduler.reset_prefix_cache()?;
         self.flush_store_evictions();
@@ -2417,7 +2845,7 @@ impl<'a> Worker<'a> {
         })
     }
 
-    fn handle_wake(&mut self, executor: &mut RankExecutor) -> Result<WakeReport> {
+    fn handle_wake<E: RuntimeExecutor>(&mut self, executor: &mut E) -> Result<WakeReport> {
         let Some(current_level) = self.sleeping_level() else {
             self.draining_for_sleep = false;
             return Ok(WakeReport { restored_bytes: 0 });
@@ -2463,7 +2891,10 @@ impl<'a> Worker<'a> {
         Ok(WakeReport { restored_bytes })
     }
 
-    fn sleep_step(&mut self, executor: &mut RankExecutor) -> Result<std::ops::ControlFlow<()>> {
+    fn sleep_step<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+    ) -> Result<std::ops::ControlFlow<()>> {
         self.poll_sleep_channels(|worker, command| worker.handle_admin_command(executor, command))
     }
 
@@ -2474,10 +2905,19 @@ impl<'a> Worker<'a> {
         // Reject any stray requests queued concurrently while sleeping.
         loop {
             match self.receiver.try_recv() {
-                Ok(group) => {
+                Ok(WorkerMessage::Text(group)) => {
                     let err = Error::admission(AdmissionError::Unavailable, "server is sleeping");
                     for incoming in group {
                         incoming.reject_admission(err.clone());
+                    }
+                }
+                Ok(WorkerMessage::Diffusion(group)) => {
+                    let err = Error::admission(AdmissionError::Unavailable, "server is sleeping");
+                    for incoming in group {
+                        if !incoming.is_cancelled() {
+                            incoming.fail(err.clone());
+                            self.metrics.failed.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -2507,7 +2947,11 @@ impl<'a> Worker<'a> {
             .store
             .as_ref()
             .is_some_and(|store| store.stats().inbound_in_flight > 0)
+            || self.preparing_image.is_some()
             || self.scheduler.stats().inbound_waiting > 0
+            || self.omni.as_ref().is_some_and(|omni| !omni.waiting.is_empty())
+            || self.scheduler.diffusion_active_count() > 0
+            || self.scheduler.diffusion_retiring_count() > 0
         {
             return std::time::Duration::from_micros(50);
         }
@@ -2533,6 +2977,34 @@ impl<'a> Worker<'a> {
             self.scheduler.enable_evictions();
         }
         self.store = store;
+    }
+
+    fn enqueue_message(&mut self, message: WorkerMessage) {
+        match message {
+            WorkerMessage::Text(requests) => self.enqueue(requests),
+            WorkerMessage::Diffusion(batch) => {
+                if let Some(omni) = self.omni.as_mut() {
+                    for item in batch {
+                        if item.is_cancelled() {
+                            self.metrics.cancelled.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            omni.waiting.push_back(item);
+                        }
+                    }
+                } else {
+                    let error = Error::admission(
+                        AdmissionError::Feature,
+                        "image generation is not supported by this model core",
+                    );
+                    for item in batch {
+                        if !item.is_cancelled() {
+                            item.fail(error.clone());
+                            self.metrics.failed.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Queue arriving requests, starting each one's pool lookup so its answer is
@@ -2581,46 +3053,65 @@ impl<'a> Worker<'a> {
             };
             let (handle, prepared) = result;
             let slot = handle.slot as usize;
-            let Some(active) = self.active[slot]
-                .as_mut()
+            if let Some(active) = self
+                .active
+                .get_mut(slot)
+                .and_then(Option::as_mut)
                 .filter(|active| active.request == handle)
-            else {
+            {
+                match prepared {
+                    Ok(Some(images)) => {
+                        active.prepared_image = Some(images);
+                        self.scheduler.conditioned_inputs_ready(handle, true)?;
+                    }
+                    Ok(None) => {
+                        self.preparing_image = None;
+                    }
+                    Err(error) => {
+                        self.preparing_image = None;
+                        self.scheduler.cancel(handle)?;
+                        let active = self.clear_active_slot(slot).unwrap();
+                        active.incoming.fail(error);
+                    }
+                }
+            } else if let Some(active_diff) = self
+                .omni
+                .as_mut()
+                .and_then(|omni| omni.active.get_mut(slot))
+                .and_then(Option::as_mut)
+                .filter(|active| active.handle == handle)
+            {
+                match prepared {
+                    Ok(Some(images)) => {
+                        active_diff.prepared_image = Some(images);
+                        self.scheduler
+                            .diffusion_conditioned_inputs_ready(handle, true)?;
+                    }
+                    Ok(None) => {
+                        self.preparing_image = None;
+                    }
+                    Err(error) => {
+                        self.preparing_image = None;
+                        let _ = self.scheduler.cancel_diffusion(handle);
+                        let removed = self.omni.as_mut().unwrap().active[slot].take().unwrap();
+                        removed.incoming.fail(error);
+                        self.metrics.failed.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            } else {
                 if self.preparing_image == Some(handle) {
                     self.preparing_image = None;
                 }
                 continue;
-            };
-            match prepared {
-                Ok(Some(images)) => {
-                    active.prepared_image = Some(images);
-                    self.scheduler.conditioned_inputs_ready(handle, true)?;
-                }
-                Ok(None) => {
-                    self.preparing_image = None;
-                }
-                Err(error) => {
-                    self.preparing_image = None;
-                    self.scheduler.cancel(handle)?;
-                    let active = self.clear_active_slot(slot).unwrap();
-                    active.incoming.fail(error);
-                }
             }
             progress = true;
         }
         Ok(progress)
     }
 
-    #[cfg(test)]
-    fn admit(&mut self) -> Result<std::ops::ControlFlow<(), bool>> {
-        self.admit_with_executor(None)
-    }
-
-    fn admit_with_executor(
-        &mut self,
-        mut executor: Option<&mut RankExecutor>,
-    ) -> Result<std::ops::ControlFlow<(), bool>> {
-        self.scheduler
-            .advance_to(super::observation::monotonic_ns())?;
+    fn drain_and_reap(&mut self) -> Result<std::ops::ControlFlow<(), bool>> {
+        let now_ns = super::observation::monotonic_ns();
+        self.scheduler.advance_to(now_ns)?;
         let mut progress = self.complete_image_preparation()?;
         self.pending.retain(|request| {
             let cancelled = request.cancelled.load(Ordering::Acquire);
@@ -2630,10 +3121,15 @@ impl<'a> Worker<'a> {
             }
             !cancelled
         });
-        while self.pending.len() < self.queue_capacity {
+        let queue_limit = if self.omni.is_some() {
+            self.queue_capacity + self.config.limits.max_active
+        } else {
+            self.queue_capacity
+        };
+        while self.pending.len() + self.omni.as_ref().map_or(0, |o| o.waiting.len()) < queue_limit {
             match self.receiver.try_recv() {
-                Ok(request) => {
-                    self.enqueue(request);
+                Ok(message) => {
+                    self.enqueue_message(message);
                     progress = true;
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -2664,13 +3160,101 @@ impl<'a> Worker<'a> {
                 active.incoming.finish_cancelled(Carried {
                     prompt_tokens: Some(active.carried.prompt_tokens.unwrap_or(live.prompt_tokens)),
                     generated_tokens: active.carried.generated_tokens + generated,
-                    reused_prompt_tokens: Some(active.carried.reused_prompt_tokens.unwrap_or(live.reused_prompt_tokens())),
+                    reused_prompt_tokens: Some(
+                        active
+                            .carried
+                            .reused_prompt_tokens
+                            .unwrap_or(live.reused_prompt_tokens()),
+                    ),
                     ..active.carried
                 });
                 self.scheduler.cancel(active.request)?;
                 progress = true;
             }
         }
+        if let Some(omni) = self.omni.as_mut() {
+            progress |= super::diffusion_runtime::reap_cancelled_diffusion(
+                &mut self.scheduler,
+                &mut omni.waiting,
+                &mut omni.active,
+                self.metrics,
+                Some(&mut self.preparing_image),
+            );
+        }
+        Ok(std::ops::ControlFlow::Continue(progress))
+    }
+
+    fn admit_waiting<E: RuntimeExecutor>(&mut self, mut executor: Option<&mut E>) -> Result<bool> {
+        let mut progress = false;
+        if self.omni.is_none() {
+            loop {
+                let (admitted, step_progress) =
+                    self.try_admit_one_text(executor.as_deref_mut())?;
+                progress |= step_progress;
+                if !admitted {
+                    break;
+                }
+            }
+        } else {
+            loop {
+                let prefer_diffusion = self.admit_diffusion_next;
+                let (first_admitted, first_progress) = if prefer_diffusion {
+                    let ok = self.try_admit_one_diffusion()?;
+                    (ok, ok)
+                } else {
+                    self.try_admit_one_text(executor.as_deref_mut())?
+                };
+                progress |= first_progress;
+                if first_admitted {
+                    self.admit_diffusion_next = !prefer_diffusion;
+                    continue;
+                }
+                let (second_admitted, second_progress) = if prefer_diffusion {
+                    self.try_admit_one_text(executor.as_deref_mut())?
+                } else {
+                    let ok = self.try_admit_one_diffusion()?;
+                    (ok, ok)
+                };
+                progress |= second_progress;
+                if second_admitted {
+                    self.admit_diffusion_next = prefer_diffusion;
+                    continue;
+                }
+                break;
+            }
+        }
+        progress |= self.start_image_preparation()?;
+        Ok(progress)
+    }
+
+    fn try_admit_one_diffusion(&mut self) -> Result<bool> {
+        let Some(omni) = self.omni.as_mut() else {
+            return Ok(false);
+        };
+        let now_ns = super::observation::monotonic_ns();
+        super::diffusion_runtime::admit_one_diffusion(
+            &mut self.scheduler,
+            &mut omni.waiting,
+            &mut omni.active,
+            self.metrics,
+            now_ns,
+        )
+    }
+
+    #[cfg(test)]
+    fn admit(&mut self) -> Result<std::ops::ControlFlow<(), bool>> {
+        let std::ops::ControlFlow::Continue(mut progress) = self.drain_and_reap()? else {
+            return Ok(std::ops::ControlFlow::Break(()));
+        };
+        progress |= self.admit_waiting::<RankExecutor>(None)?;
+        Ok(std::ops::ControlFlow::Continue(progress))
+    }
+
+    fn try_admit_one_text<E: RuntimeExecutor>(
+        &mut self,
+        mut executor: Option<&mut E>,
+    ) -> Result<(bool, bool)> {
+        let mut progress = false;
         while self.scheduler.has_available_slot() {
             let now = std::time::Instant::now();
             for incoming in self.pending.iter_mut().chain(self.parked.iter_mut().map(|(incoming, _)| incoming)) {
@@ -3003,38 +3587,80 @@ impl<'a> Worker<'a> {
                 reasoning: parked.reasoning,
                 pending_grammar_park: None,
             });
-            progress = true;
+            return Ok((true, true));
         }
+        Ok((false, progress))
+    }
+
+    fn start_image_preparation(&mut self) -> Result<bool> {
+        let mut progress = false;
         if self.preparing_image.is_none() {
             if let Some(preparation) = &self.image_preparation {
-                for offset in 0..self.active.len() {
-                    let slot = (self.image_preparation_cursor + offset) % self.active.len();
-                    let Some(active) = &self.active[slot] else {
-                        continue;
-                    };
-                    if self.scheduler.request(active.request)?.phase == RequestPhase::Inbound {
-                        continue;
-                    }
-                    if active.next_image
-                        >= self
-                            .scheduler
-                            .request(active.request)?
-                            .conditioned_input_end()
+                let total_slots = self
+                    .active
+                    .len()
+                    .max(self.omni.as_ref().map_or(0, |o| o.active.len()));
+                if total_slots == 0 {
+                    return Ok(false);
+                }
+                for offset in 0..total_slots {
+                    let slot = (self.image_preparation_cursor + offset) % total_slots;
+                    let candidate = if let Some(active) =
+                        self.active.get(slot).and_then(Option::as_ref)
                     {
-                        continue;
-                    }
-                    let Some(image) = active.selected_images.get(active.next_image) else {
+                        if self.scheduler.request(active.request)?.phase == RequestPhase::Inbound {
+                            None
+                        } else if active.next_image
+                            >= self
+                                .scheduler
+                                .request(active.request)?
+                                .conditioned_input_end()
+                        {
+                            None
+                        } else {
+                            active.selected_images.get(active.next_image).map(|image| {
+                                (
+                                    active.request,
+                                    image.clone(),
+                                    active.incoming.cancelled.clone(),
+                                )
+                            })
+                        }
+                    } else if let Some(active_diff) = self
+                        .omni
+                        .as_ref()
+                        .and_then(|omni| omni.active.get(slot))
+                        .and_then(Option::as_ref)
+                    {
+                        if !self.scheduler.diffusion_awaits_vision(active_diff.handle)
+                            || active_diff.prepared_image.is_some()
+                        {
+                            None
+                        } else {
+                            active_diff
+                                .incoming
+                                .request
+                                .vision_images
+                                .get(active_diff.next_image)
+                                .map(|image| {
+                                    (
+                                        active_diff.handle,
+                                        image.clone(),
+                                        active_diff.incoming.cancelled_handle(),
+                                    )
+                                })
+                        }
+                    } else {
+                        None
+                    };
+                    let Some(job) = candidate else {
                         continue;
                     };
-                    let job = (
-                        active.request,
-                        image.clone(),
-                        active.incoming.cancelled.clone(),
-                    );
+                    let handle = job.0;
                     match preparation.sender.as_ref().unwrap().try_send(job) {
                         Ok(()) => {
-                            self.preparing_image = Some(active.request);
-                            self.image_preparation_cursor = (slot + 1) % self.active.len();
+                            self.preparing_image = Some(handle);
+                            self.image_preparation_cursor = (slot + 1) % total_slots;
                             progress = true;
                             break;
                         }
@@ -3046,7 +3672,23 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        Ok(std::ops::ControlFlow::Continue(progress))
+        Ok(progress)
+    }
+
+    fn complete_diffusion(&mut self, completion: crate::execution::FrameCompletion) -> Result<()> {
+        self.check_async_transfers()?;
+        let now_ns = super::observation::monotonic_ns();
+        let omni = self
+            .omni
+            .as_mut()
+            .ok_or("diffusion completion received without omni diffusion state")?;
+        super::diffusion_runtime::apply_diffusion_completion(
+            &mut self.scheduler,
+            &mut omni.active,
+            self.metrics,
+            completion,
+            now_ns,
+        )
     }
 
     fn complete(
@@ -4320,6 +4962,7 @@ impl<'a> Worker<'a> {
         )
     }
 
+    #[cfg(test)]
     fn plan(&mut self) -> Result<(Option<ScheduledPlan>, bool)> {
         if self.retry_late_pool_answers()? {
             return Ok((None, true));
@@ -4327,6 +4970,53 @@ impl<'a> Worker<'a> {
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
         Ok((self.scheduler.plan(), false))
+    }
+
+    fn plan_unified(&mut self) -> Result<(Option<crate::scheduler::UnifiedPlan>, bool)> {
+        if self.retry_late_pool_answers()? {
+            return Ok((None, true));
+        }
+        let now_ns = super::observation::monotonic_ns();
+        self.scheduler.advance_to(now_ns)?;
+        Ok((self.scheduler.plan_unified(), false))
+    }
+
+    fn submit_diffusion<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+        plan: &crate::scheduler::DiffusionPlan,
+    ) -> Result<bool> {
+        self.check_async_transfers()?;
+        let now_ns = super::observation::monotonic_ns();
+        self.scheduler.advance_to(now_ns)?;
+        let omni = self
+            .omni
+            .as_mut()
+            .ok_or("omni diffusion submission requires an omni runtime")?;
+        if !executor.can_submit_step(
+            plan.step.graph_index,
+            plan.step.requires_empty_queue,
+            plan.step.blocks_following,
+        ) {
+            return Ok(false);
+        }
+        let fence = executor.next_fence()?;
+        super::diffusion_runtime::submit_diffusion_plan(
+            &mut self.scheduler,
+            plan,
+            fence,
+            self.config,
+            &omni.catalog,
+            &mut omni.active,
+            &mut self.preparing_image,
+            self.inputs.as_mut(),
+            &mut omni.inputs,
+            self.metrics,
+            |graph, uploads, requires_empty_queue, blocks_following| {
+                executor.submit_step(graph, uploads, requires_empty_queue, blocks_following)
+            },
+        )?;
+        Ok(true)
     }
 
     fn reserve_and_pack(&mut self, step: &ScheduledPlan, fence: crate::cache::Fence) -> Result<()> {
@@ -4379,7 +5069,7 @@ impl<'a> Worker<'a> {
         Ok(())
     }
 
-    fn submit(&mut self, executor: &mut RankExecutor, step: &ScheduledPlan) -> Result<bool> {
+    fn submit<E: RuntimeExecutor>(&mut self, executor: &mut E, step: &ScheduledPlan) -> Result<bool> {
         self.check_async_transfers()?;
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
@@ -4489,6 +5179,28 @@ impl<'a> Worker<'a> {
         use flare_selene::{PublishedCheckpoint, StoreEvent, StoreOutcome, StoreReason};
         let mut events = Vec::new();
         store.poll(&mut events)?;
+        let poll_stats = store.stats();
+        let host_evictions = poll_stats
+            .dropped
+            .iter()
+            .copied()
+            .sum::<u64>()
+            .saturating_add(poll_stats.expired.iter().copied().sum::<u64>());
+        if host_evictions != self.host_eviction_epoch {
+            self.host_eviction_epoch = host_evictions;
+            self.scheduler.clear_host_restore_hints();
+        }
+        let estimate_restore_ns = |bytes: u64| -> u64 {
+            let rate_bps = if poll_stats.inbound_rate.is_finite() && poll_stats.inbound_rate > 0.0 {
+                poll_stats.inbound_rate
+            } else if poll_stats.slots_total > poll_stats.intake_slots {
+                flare_selene::INITIAL_MEMORY_RATE
+            } else {
+                flare_selene::INITIAL_STAGED_DISK_RATE
+            };
+            let transfer_ns = ((bytes as f64 / rate_bps) * 1e9).round() as u64;
+            2_000_000u64.saturating_add(transfer_ns)
+        };
         let mut progress = !events.is_empty();
         let mut requeued = Vec::new();
         let mut released = false;
@@ -4498,11 +5210,19 @@ impl<'a> Worker<'a> {
                 StoreEvent::Stored {
                     checkpoint, result, ..
                 } => {
-                    if let Err(error) = &result {
-                        eprintln!(
-                            "HOST_CACHE_STORE_ERROR checkpoint={} error={error}",
-                            checkpoint.value()
-                        );
+                    match &result {
+                        Ok(bytes) => {
+                            self.scheduler.mark_checkpoint_host_resident(
+                                checkpoint,
+                                Some(estimate_restore_ns(*bytes)),
+                            );
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "HOST_CACHE_STORE_ERROR checkpoint={} error={error}",
+                                checkpoint.value()
+                            );
+                        }
                     }
                     self.metrics.host_retry_abandoned[5]
                         .fetch_add(u64::from(result.is_err()), Ordering::Relaxed);
@@ -4519,6 +5239,12 @@ impl<'a> Worker<'a> {
                 StoreEvent::Fetched { key, result } => {
                     self.row_restore_latency.finish(&key, result.is_ok());
                     requeued.extend(self.scheduler.finish_inbound(key, result.is_ok())?);
+                    if let Ok(bytes) = result
+                        && let Some(id) = self.scheduler.cache().ready_by_prefix(&key)
+                    {
+                        self.scheduler
+                            .mark_checkpoint_host_resident(id, Some(estimate_restore_ns(bytes)));
+                    }
                     // A ticket without waiters can become an evictable checkpoint without
                     // changing free counts. Its completion must still wake admissions.
                     released = true;
@@ -4639,6 +5365,12 @@ impl<'a> Worker<'a> {
         for publication in self.scheduler.take_publications() {
             pending.claim(publication, None, true);
         }
+        // Track ancestors that remain deferred without reconsideration in this pass
+        // (when `retry == false` or `retry_copyouts == false`), plus ancestors deferred
+        // during the submission loop below, so a reoffered child never submits ahead
+        // of its deferred parent.
+        let mut blocked_ancestors: HashMap<flare_selene::PrefixKey, Option<StoreReason>> =
+            HashMap::new();
         let mut waiting = Vec::new();
         let mut seen_waiting = HashSet::new();
         for (id, reason) in self.deferred_stores.drain(..) {
@@ -4649,8 +5381,11 @@ impl<'a> Worker<'a> {
             if let Some(publication) = self.scheduler.publication(id) {
                 if retry {
                     pending.claim(publication, Some(reason), false);
-                } else if seen_waiting.insert(id) {
-                    waiting.push((id, reason));
+                } else {
+                    blocked_ancestors.insert(publication.key, Some(reason));
+                    if seen_waiting.insert(id) {
+                        waiting.push((id, reason));
+                    }
                 }
             } else {
                 self.metrics
@@ -4678,21 +5413,154 @@ impl<'a> Worker<'a> {
             {
                 if retry_copyouts {
                     pending.claim(publication, None, false);
-                } else if seen_copyouts.insert(id) {
-                    self.deferred_copyouts.push(id);
+                } else {
+                    blocked_ancestors.insert(publication.key, None);
+                    if seen_copyouts.insert(id) {
+                        self.deferred_copyouts.push(id);
+                    }
                 }
             }
         }
+        // Enforce parent-before-child topological order across the entire pass
+        // regardless of promotion state (for example, if a deferred child was
+        // reoffered in `take_publications()` ahead of its deferred ancestors),
+        // preserving arrival order among unrelated entries.
+        let mut key_to_idx: HashMap<flare_selene::PrefixKey, usize> =
+            HashMap::with_capacity(pending.list.len());
+        if pending.list.len() > 1 {
+            for (i, p) in pending.list.iter().enumerate() {
+                key_to_idx.entry(p.publication.key).or_insert(i);
+            }
+            fn visit_ancestors(
+                idx: usize,
+                list: &[PendingStore],
+                key_to_idx: &HashMap<flare_selene::PrefixKey, usize>,
+                visited: &mut [bool],
+                order: &mut Vec<usize>,
+            ) {
+                if visited[idx] {
+                    return;
+                }
+                visited[idx] = true;
+                // `ancestors` is nearest-first (strictly decreasing consumed_tokens);
+                // reverse order visits rootmost pending ancestors first.
+                for anc_key in list[idx].publication.ancestors.iter().rev() {
+                    if let Some(&anc_idx) = key_to_idx.get(anc_key) {
+                        if anc_idx != idx {
+                            visit_ancestors(anc_idx, list, key_to_idx, visited, order);
+                        }
+                    }
+                }
+                order.push(idx);
+            }
+            let mut visited = vec![false; pending.list.len()];
+            let mut order = Vec::with_capacity(pending.list.len());
+            for i in 0..pending.list.len() {
+                visit_ancestors(i, &pending.list, &key_to_idx, &mut visited, &mut order);
+            }
+            if order.iter().enumerate().any(|(pos, &idx)| pos != idx) {
+                let mut slots: Vec<Option<PendingStore>> =
+                    pending.list.into_iter().map(Some).collect();
+                pending.list = order
+                    .into_iter()
+                    .map(|idx| slots[idx].take().unwrap())
+                    .collect();
+                key_to_idx.clear();
+                for (i, p) in pending.list.iter().enumerate() {
+                    key_to_idx.entry(p.publication.key).or_insert(i);
+                }
+            }
+        }
+
+        // Give one scarce record slot to the deepest resident Queue retry, resolving
+        // to its rootmost pending ancestor (O(ancestors) via `key_to_idx`) so moving
+        // that rootmost node to index 0 preserves the full topological order of the
+        // pass. Break equal-depth ties by first Queue-deferral sequence number (true
+        // FIFO across passes and reoffers). After a promoted copy queues, at least
+        // one unpromoted copy must queue before another retry can jump the line.
+        // Reordering takes no checkpoint pin.
+        let mut promoted = None;
+        if retry && !self.yield_capture_priority && pending.list.len() > 1 {
+            let resolve_root_ancestor = |mut idx: usize| {
+                loop {
+                    let current = &pending.list[idx].publication;
+                    let parent = current
+                        .ancestors
+                        .iter()
+                        .rev()
+                        .find_map(|k| key_to_idx.get(k).copied().filter(|&j| j != idx));
+                    match parent {
+                        Some(p) => idx = p,
+                        None => return idx,
+                    }
+                }
+            };
+            let best = pending
+                .list
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.prior_retry == Some(StoreReason::Queue))
+                .filter_map(|(i, p)| {
+                    let target = resolve_root_ancestor(i);
+                    let candidate = &pending.list[target];
+                    let slabs_blocked = !candidate.fresh
+                        && candidate.prior_retry == Some(StoreReason::Slabs)
+                        && !store.can_retry_slabs(&candidate.publication);
+                    if slabs_blocked {
+                        return None;
+                    }
+                    let seq = self
+                        .queue_retry_seq
+                        .get(&p.publication.id)
+                        .copied()
+                        .unwrap_or(u64::MAX);
+                    Some((
+                        target,
+                        p.publication.key.consumed_tokens,
+                        std::cmp::Reverse(seq),
+                        std::cmp::Reverse(i),
+                    ))
+                })
+                .max_by_key(|&(_, tokens, rev_seq, rev_i)| (tokens, rev_seq, rev_i))
+                .map(|(target, _, _, _)| target);
+            if let Some(i) = best.filter(|&i| i != 0) {
+                pending.list[..=i].rotate_right(1);
+                promoted = Some(pending.list[0].publication.id);
+            }
+        }
+
         for PendingStore {
             mut publication,
             prior_retry,
             fresh,
         } in pending.list
         {
+            if let Some(anc_block) = publication
+                .ancestors
+                .iter()
+                .find_map(|k| blocked_ancestors.get(k).copied())
+            {
+                blocked_ancestors.insert(publication.key, anc_block);
+                match anc_block {
+                    Some(anc_reason) => {
+                        let reason = prior_retry.unwrap_or(anc_reason);
+                        if seen_waiting.insert(publication.id) {
+                            waiting.push((publication.id, reason));
+                        }
+                    }
+                    None => {
+                        if seen_copyouts.insert(publication.id) {
+                            self.deferred_copyouts.push(publication.id);
+                        }
+                    }
+                }
+                continue;
+            }
             if !fresh
                 && prior_retry == Some(StoreReason::Slabs)
                 && !store.can_retry_slabs(&publication)
             {
+                blocked_ancestors.insert(publication.key, Some(StoreReason::Slabs));
                 if seen_waiting.insert(publication.id) {
                     waiting.push((publication.id, StoreReason::Slabs));
                 }
@@ -4700,6 +5568,7 @@ impl<'a> Worker<'a> {
             }
             let next = next_admission(&self.scheduler, &self.parked, &self.pending);
             if !self.scheduler.export_fits(publication.id, next) {
+                blocked_ancestors.insert(publication.key, None);
                 if !prev_deferred_copyouts.contains(&publication.id) {
                     self.metrics
                         .copyout_headroom_deferrals
@@ -4753,15 +5622,42 @@ impl<'a> Worker<'a> {
                 self.metrics.host_store_outcome(outcome);
                 match outcome {
                     StoreOutcome::Queued => {
+                        // Arm the yield latch when the promoted line-jumper queues;
+                        // any subsequent unpromoted queue clears it (including an
+                        // ordinary publication previously bumped into deferred_stores)
+                        // so the latch can never stick true.
+                        self.yield_capture_priority = promoted == Some(publication.id);
                         self.store_outbound_in_flight += 1;
                         progress = true;
                     }
-                    StoreOutcome::Present
-                    | StoreOutcome::Oversize
-                    | StoreOutcome::Unprofitable => {
+                    StoreOutcome::Present => {
+                        if self
+                            .scheduler
+                            .cache()
+                            .checkpoint(publication.id)
+                            .ok()
+                            .and_then(|cp| cp.host_restore_ns())
+                            .is_none()
+                        {
+                            let est_bytes = if poll_stats.memory_records > 0 {
+                                poll_stats.memory_bytes / poll_stats.memory_records as u64
+                            } else if poll_stats.disk_records > 0 {
+                                poll_stats.disk_bytes / poll_stats.disk_records as u64
+                            } else {
+                                0
+                            };
+                            self.scheduler.mark_checkpoint_host_resident(
+                                publication.id,
+                                Some(estimate_restore_ns(est_bytes)),
+                            );
+                        }
+                        progress = true;
+                    }
+                    StoreOutcome::Oversize | StoreOutcome::Unprofitable => {
                         progress = true;
                     }
                     StoreOutcome::Retry(reason) => {
+                        blocked_ancestors.insert(publication.key, Some(reason));
                         if prior_retry != Some(reason) {
                             progress = true;
                         }
@@ -4783,6 +5679,18 @@ impl<'a> Worker<'a> {
                 self.metrics.host_retry_abandoned[5].fetch_add(1, Ordering::Relaxed);
             }
         }
+        let mut active_queue_retries = HashSet::new();
+        for &(id, reason) in &waiting {
+            if reason == StoreReason::Queue {
+                active_queue_retries.insert(id);
+                self.queue_retry_seq.entry(id).or_insert_with(|| {
+                    self.next_queue_retry_seq = self.next_queue_retry_seq.wrapping_add(1);
+                    self.next_queue_retry_seq
+                });
+            }
+        }
+        self.queue_retry_seq
+            .retain(|id, _| active_queue_retries.contains(id) || seen_copyouts.contains(id));
         self.deferred_stores = waiting;
         // Store gauges change without events, so they are refreshed every pass.
         self.metrics.store(store.stats());
@@ -4896,7 +5804,7 @@ impl<'a> Worker<'a> {
         }
     }
 
-    fn fail_all(&self, error: &Error) {
+    fn fail_all(&mut self, error: &Error) {
         for request in self.active.iter().flatten() {
             request.incoming.fail(error.clone());
         }
@@ -4906,9 +5814,29 @@ impl<'a> Worker<'a> {
         for request in &self.pending {
             request.fail(error.clone());
         }
-        while let Ok(group) = self.receiver.try_recv() {
-            for request in group {
-                request.fail(error.clone());
+        if let Some(omni) = self.omni.as_mut() {
+            super::diffusion_runtime::fail_diffusion_queues(
+                &mut omni.waiting,
+                &mut omni.active,
+                self.metrics,
+                error,
+            );
+        }
+        while let Ok(message) = self.receiver.try_recv() {
+            match message {
+                WorkerMessage::Text(group) => {
+                    for request in group {
+                        request.fail(error.clone());
+                    }
+                }
+                WorkerMessage::Diffusion(batch) => {
+                    for item in batch {
+                        if !item.is_cancelled() {
+                            item.fail(error.clone());
+                            self.metrics.failed.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
             }
         }
     }
@@ -7008,12 +7936,14 @@ mod tests {
             Shared::layout_fixture(
                 Index {
                     tables: vec![Table {
+                        layer: 1,
                         planes: Planes::two(
                             Plane::single(partition.unwrap_or(0), 0, 2560, 256),
                             Plane::single(partition.unwrap_or(0), 2560, 80, 8),
                         ),
                         partition,
                         heads: 8,
+                        per_rank: false,
                         weights: "w".into(),
                         scales: Some("s".into()),
                         hashes: "h".into(),

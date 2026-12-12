@@ -613,6 +613,7 @@ fn orbit_command(args: cli::OrbitArgs, matches: &clap::ArgMatches) -> Result<(),
         cli::OrbitCommand::Push(push) => controller.push(
             &push.core,
             &push.to,
+            push.rank,
             &mut push.run_args(),
             push.transfer_streams,
         ),
@@ -746,10 +747,12 @@ fn serve(
             .then_some(flare_helios::execution::RankPeers::Threads(manifests)),
     };
     let bootstrap = Bootstrap::load(&config.to_string(), &manifest)?;
-    phase.finish(format!(
-        "{} token vocabulary",
+    let vocab = if bootstrap.model.contract.vocabulary > 0 {
         bootstrap.model.contract.vocabulary
-    ));
+    } else {
+        bootstrap.model.contract.input_vocabulary
+    };
+    phase.finish(format!("{vocab} token vocabulary"));
     let phase = progress.phase("Start server", None);
     let context_tokens = bootstrap.model.limits.max_sequence_tokens;
     let server = match unsafe {

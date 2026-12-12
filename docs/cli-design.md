@@ -237,7 +237,8 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
 - **Host prefix cache and pool.** See
   [tiered prefix cache offload](prefix-cache-offload.md) and
   `flare-cli/src/cli.rs` for `--lossless-kv-compression off|cpu|gpu`,
-  `--prefix-cache-memory`, `--prefix-cache-disk`, `--prefix-cache-disk-limit`,
+  `--prefix-cache-memory`, `--prefix-cache-background-batch-bytes` (`1M..=16M`,
+  default `4M`), `--prefix-cache-disk`, `--prefix-cache-disk-limit`,
   `--prefix-cache-max-age`, and `--prefix-cache-drain-on-shutdown[=VAL]` (bare
   means `on`; value requires `=`). `--prefix-cache-pool ADDRESS` accepts
   `unix:PATH`, `HOST:PORT`, or `tls:HOST:PORT` (bracketed IPv6);
@@ -416,7 +417,7 @@ below; additional optional keys are accepted when added manually:
 | `[defaults]` | `model`, `max_concurrency` | — |
 | `[preparation]` | `compile_workers`, `autotune_effort` | `checkpoint_token_file` |
 | `[memory]` | `reserve` | `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`), `kv_cache_extend` (`off`, `auto`, `ram`, `512k`, `2M`) |
-| `[prefix_cache]` | *(omitted)* | `memory`, `disk_limit`, `drain_on_shutdown`, `max_age`, `compression` (`deny_unknown_fields` in native Flare) |
+| `[prefix_cache]` | *(omitted)* | `memory`, `background_batch_bytes` (`1M..=16M`), `disk_limit`, `drain_on_shutdown`, `max_age`, `compression` (`deny_unknown_fields` in native Flare) |
 | `[models.<name>]` | *(omitted)* | `max_concurrency` |
 | `[paths]` | `hub_cache`, `kernel_cache`, `core_cache`, `export_staging`, `cuda` | `prefix_cache` (and alias `package_cache` only when `core_cache` is absent) |
 | `[roce]` | *(omitted)* | `devices` (at most 4 RDMA device names; absent: every eligible device), `traffic_class` (`0..=255`, DSCP << 2 \| ECN; absent: 0) (`deny_unknown_fields` in native Flare) |
@@ -617,6 +618,14 @@ NUL || repo_folder)`; `<key>` losslessly encodes ETags without `.` (`_` ->
 collisions with `.part`, `.lock`, `.corrupt-*`, and `.adopt-*`. Successful
 installs reclaim consumed snapshots/blobs under exclusive `acquisition.lock`
 (deferring via `repos/<scope>/<folder>/installed/<commit>` when busy).
+On Linux and Windows, the installed cache can hardlink a completed transport
+file that exactly matches a canonical single-payload companion and verifies
+against the signed payload digest. The transport and installed paths share
+storage. Cross-filesystem installs and other container layouts stream payloads
+into the installed cache. The transport keeps incomplete files for resume.
+Cleanup removes consumed transport links and preserves files referenced by
+another transport snapshot. A failed scan leaves the installed commit's
+snapshot available for a later cleanup attempt.
 `gc --downloads` skips the shared root if `acquisition.lock` is held; otherwise
 it keeps root/`version`/`acquisition.lock`/scopes/`*.lock`/unknown/foreign
 entries, locking each `<key>.lock` exclusively before removing complete,

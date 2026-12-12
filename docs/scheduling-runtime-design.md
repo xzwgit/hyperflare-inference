@@ -25,9 +25,13 @@ The native catalog covers solo and optional packed multi-request `PREFILL` and
 `TERMINAL_PREFILL` ([packed-prefill-design.md](packed-prefill-design.md)),
 `SCORED_PREFILL`, `DECODE`, complete `SPECULATIVE` (proposals, optional GPU
 confidence/prefix allocation, verification, and commit as one quantum),
-`MIXED`, `VISION`, `RESUME`, `INIT`, `RESTORE`, and `SNAPSHOT`. Ignition
-captures mixed graphs only with `--mixed-prefill` for recipes declaring mixed
-capture.
+`MIXED`, `VISION`, `RESUME`, `INIT`, `RESTORE`, and `SNAPSHOT`, plus
+`DIFFUSION_ENCODE`, `DIFFUSION_DENOISE`, and `DIFFUSION_DECODE` (scheduled
+alongside autoregressive steps via `RequestScheduler::plan_unified`,
+`DiffusionPolicyConfig`, and `FixedCostTable` cost modeling; see
+[helios/model-contract.md](../helios/model-contract.md#iterative-diffusion-and-omni-graphs)).
+Ignition captures mixed graphs only with `--mixed-prefill` for recipes declaring
+mixed capture.
 
 ## Speculative graph coverage
 
@@ -414,9 +418,15 @@ already-armed checkpoint capture, completion input, probe, or stale cost barrier
 is active. Armed checkpoint captures record their arming fence so completing an
 earlier pipelined `PREFILL` chunk preserves captures armed for a chained tail
 chunk (while still releasing unconsumed captures whose fence has completed).
-`SCORED_PREFILL`, `MIXED`, `RESUME`, `VISION`, state ops, unknown/stale costs,
-grammar, copy-only proposals, host-fed pending tokens/committed cursors,
-history inputs, and phase transitions drain the window before replay. Note that
+`SCORED_PREFILL`, `MIXED`, `RESUME`, `VISION`, `DIFFUSION_ENCODE`,
+`DIFFUSION_DECODE`, any graph declaring `ExecutionGraph.output_bindings`, state
+ops, unknown/stale costs, grammar, copy-only proposals, host-fed pending
+tokens/committed cursors, history inputs, and phase transitions drain the
+window before replay (and graphs declaring `output_bindings` also set a
+trailing barrier so single-buffered readback storage cannot be overwritten
+before host copy completion; `DIFFUSION_DENOISE` without `output_bindings`
+pipelines and may chain a trailing barrier behind non-barrier
+`DIFFUSION_DENOISE` in the transport layer). Note that
 multi-process / cross-node `RankPeers::Processes` (`TensorParallelExecutor`)
 conservatively collapses both flags to an empty-queue drain; tail chaining
 applies to single-rank `GraphExecutor` and same-process `ThreadedExecutor`. Checkpoint cuts budget
@@ -532,10 +542,30 @@ concurrent decoders or mutate VRAM for rejected requests:
 
 Coefficients express throughput/cadence preferences, not latency guarantees
 (zero disables a term). `flare run` defaults to `--scheduler-policy balanced`;
-`--scheduler-policy throughput` zeroes `delivery_fairness` and
-`decode_age_price` while keeping token fairness, output-token value, and
-terminal terms. `--scheduler-terminal-value`, `--scheduler-terminal-age-price`,
+`--scheduler-policy throughput` selects both `PolicyConfig::throughput()`
+(zeroing `delivery_fairness` and `decode_age_price` while keeping token
+fairness, output-token value, and terminal terms) and
+`DiffusionPolicyConfig::throughput()` (zeroing `delivery_fairness` and
+`step_age_price`). `--scheduler-terminal-value`, `--scheduler-terminal-age-price`,
 and `--mtp-adaptive-verification-alpha` override those fields ([CLI design](cli-design.md)).
+
+`DiffusionPolicyConfig` (`helios/src/scheduler/diffusion.rs`, mirrored by
+`DiffusionUtilityConfig` in `scripts/scheduling_sim/diffusion.py`) sets the
+analogous diffusion scheduling parameters:
+
+| Field | Default | Meaning |
+|---|---:|---|
+| `job_value` | 1,000 | Completion value per image request |
+| `fairness` | 15.2 | Work-rate log-utility coefficient |
+| `delivery_fairness` | 3.8 | Denoise-step delivery-share log-utility coefficient (`0` in throughput preset) |
+| `step_age_price` | 0.08 | Linear step-age cost coefficient (`0` in throughput preset) |
+| `terminal_value` | 1,500 | Terminal decode completion value |
+| `terminal_age_price` | 0.8 | Linear terminal-wait cost coefficient |
+| `adaptation_ms` | 40,000 | Diffusion service-price adaptation time (used on diffusion-only cores and omni cores without active text requests; active text on omni cores uses `PolicyConfig::adaptation_ms`) |
+| `estimate_ttl_ns` | 30,000,000,000 | Timing freshness interval (30 s) |
+| `terminal_decode_priority` | `true` | Prioritize ready `DiffusionDecode` completions over further denoise/encode work |
+| `two_stage_lookahead` | `true` | Score encode candidates with lookahead over their immediate denoise step |
+| `coalescing_bonus` | `true` | Add batch-coalescing bonus to queued encode candidates sharing a resolution |
 
 ## Mixed execution contract
 

@@ -597,7 +597,7 @@ fn budgeted_anchor_interior_drift_and_mixed_shift_match_lifecycle_model() {
             _ => 10_000,
         };
     }
-    mixed_graphs.push(crate::execution::GraphDescriptor {
+    mixed_graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![],
         tuned_bindings: vec![],
         confidence_width: 0,
         draft_tokens: 0,
@@ -782,9 +782,13 @@ fn terminal_reservations_match_lifecycle_model() {
                 .collect();
             let snapshot = s.reserve_snapshot(0).unwrap();
             let epoch = s.cache.new_use_epoch().unwrap();
+            let parent_tokens = parent.map_or(0, |id| {
+                s.cache.checkpoint(id).unwrap().prefix().consumed_tokens
+            });
+            let cost = s.checkpoint_cost(snapshot, parent_tokens, tokens, None);
             let id = s
                 .cache
-                .publish_with_retention(
+                .publish_with_retention_and_cost(
                     &history,
                     &Publication {
                         parent,
@@ -798,6 +802,8 @@ fn terminal_reservations_match_lifecycle_model() {
                     },
                     role,
                     epoch,
+                    true,
+                    cost,
                 )
                 .unwrap()
                 .id();
@@ -952,7 +958,7 @@ fn deferred_prefill_reservations_match_lifecycle_model() {
     let mut graphs = tests::duration_graphs(2);
     graphs.retain(|g| g.kind != GraphKind::Prefill);
     for &capacity in &[64usize, 128, 256, 512] {
-        graphs.push(GraphDescriptor {
+        graphs.push(GraphDescriptor { output_bindings: vec![],
             tuned_bindings: vec![],
             confidence_width: 0,
             name: format!("prefill-{capacity}"),
@@ -968,7 +974,7 @@ fn deferred_prefill_reservations_match_lifecycle_model() {
             input_bindings: vec![],
         });
     }
-    graphs.push(GraphDescriptor {
+    graphs.push(GraphDescriptor { output_bindings: vec![],
         tuned_bindings: vec![],
         confidence_width: 0,
         name: "terminal-prefill-512".into(),
@@ -1107,7 +1113,7 @@ fn chained_deferred_prefill_tail_reservations_match_lifecycle_model() {
     s.terminal_prefill_graphs(&[512]).unwrap();
     let mut graphs = tests::duration_graphs(2);
     graphs.retain(|g| g.kind != GraphKind::Prefill);
-    graphs.push(GraphDescriptor {
+    graphs.push(GraphDescriptor { output_bindings: vec![],
         tuned_bindings: vec![],
         confidence_width: 0,
         name: "prefill-512".into(),
@@ -1122,7 +1128,7 @@ fn chained_deferred_prefill_tail_reservations_match_lifecycle_model() {
         estimated_duration_ns: 9_000_000,
         input_bindings: vec![],
     });
-    graphs.push(GraphDescriptor {
+    graphs.push(GraphDescriptor { output_bindings: vec![],
         tuned_bindings: vec![],
         confidence_width: 0,
         name: "terminal-prefill-512".into(),

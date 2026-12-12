@@ -146,16 +146,22 @@ fail the corresponding Rust assertion or TLA+ admission invariant.
 
 ## Rank coordination
 
-`RankProtocol.tla` checks two submissions, three graph identities (`0 = Decode`,
-`1 = Prefill`, `2 = TerminalPrefill`), and three ranks.
+`RankProtocol.tla` checks two submissions, five graph identities (`0 = Decode`,
+`1 = Prefill`, `2 = TerminalPrefill`, `3 = DiffusionDenoise`, and
+`4 = DiffusionDenoise` declaring `output_bindings`), and three ranks.
 Readiness is tracked for both peers; completion is tracked for every rank.
 Preparing frames occupy execution-window slots. A second reservation requires
 the preceding frame to be committed and non-blocking (`barrier = 0`).
-Feedback-dependent frames (`barrier = 1`, including all `TerminalPrefill`
-frames) either occupy the window exclusively or chain in queue slot 2 behind a
-committed non-blocking `Prefill` frame (`graph = 1, barrier = 0`) when the
-trailing frame is itself `Prefill` or `TerminalPrefill`. Queue removal requires
-every rank's completion for the oldest frame.
+Feedback-dependent frames (`barrier = 1`, including all `TerminalPrefill` and
+`output_bindings` frames) occupy the window exclusively unless they chain in
+queue slot 2 behind a matching committed non-blocking predecessor: `Prefill` or
+`TerminalPrefill` behind `Prefill` (`graph = 1, barrier = 0`), or
+`DiffusionDenoise` without `output_bindings` (`graph = 3`) behind
+`DiffusionDenoise` (`graph = 3, barrier = 0`). Graphs with `output_bindings`
+(`graph = 4`) always drain the queue before launch (`Len(queue) = 0`) and set
+`barrier = 1` so single-buffered readback storage cannot be overwritten while a
+copy is in flight. Queue removal requires every rank's completion for the oldest
+frame.
 
 The Rust tests call the private helpers in
 `helios/src/execution/threaded/protocol.rs` shared by
@@ -341,8 +347,9 @@ and scheduler cancellation require their separate contracts and execution tests.
 with `MaxPeers = 2`, `MaxOffload = 2`, `MaxUrgentStreak = 2`,
 `MaxBackgroundStreak = 4`, and `MaxBgDeferrals = 2`. The shipped
 `MAX_PEER_STREAK_BACKGROUND = 64` cadence (`MAX_PEER_STREAK_URGENT = 4`,
-`MAX_URGENT_WAVES_BEFORE_BACKGROUND = 2`) and `4 MiB` gated background batch
-quantum are not model-checked; streak bounds are kept at `2` and `4` to keep
+`MAX_URGENT_WAVES_BEFORE_BACKGROUND = 2`) and gated background batch quantum
+(`4 MiB` default, configurable `1M..=16M`) are outside the TLC state projection
+and not model-checked; streak bounds are kept at `2` and `4` to keep
 exhaustive TLC checking tractable across the 2-frame pipelining window. Actions
 model immediate peer-copy entry, peer waiting, peer wakeup, peer wait timeout,
 peer exit (including independent urgent and background peer streaks with bounded
@@ -428,6 +435,10 @@ bounce-slot residency across in-flight I/O, queued DMA, and in-flight DMA. Linux
 submission, CUDA Copy Engine ordering, `cuStreamWriteValue64` completion
 signaling, and pinned host memory registration require their separate CUDA
 integration tests.
+
+### DiffusionLifecycle
+
+`DiffusionLifecycle.tla` / `DiffusionLifecycle.cfg` models bounded iterative diffusion scheduling across two request slots (`Slots = {0, 1}`), a two-frame execution queue (`MaxSubmissions = 6`, `MaxGeneration = 2`, `MaxSteps = 2`), frame-parity ownership (`frameOwner`), and exclusive rank-0 RGB output-buffer ownership (`rgbBufOwner`, `rgbBufFence`, `rgbBufGen`). `CommitEncode` and `CommitDecode` require an empty queue and set `barrier = 1`; `CommitDenoise` sets `barrier = 1` on the final denoise step (`scheduledSteps + 1 = totalSteps`) and may chain a trailing barrier in queue slot 2 only behind a non-barrier `CommitDenoise`. Output-binding D2H readback completes synchronously inside `GraphExecutor::poll()` before `Complete` runs, so `rgbBufOwner` is reserved on `CommitDecode` and released on `Complete`. `scheduler::diffusion::lifecycle_tests::diffusion_scheduler_matches_lifecycle_model` checks bounded BFS conformance over a 37-integer projection covering submission/completion fences, slot phases, generations, `last_use` fences, stages, step counters, frame-parity owners, RGB buffer ownership, and both queued frames, plus rejection checks for out-of-order completions, stale generations, duplicate completions, and full-window/barrier commits.
 
 ## Assumptions and limits
 

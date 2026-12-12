@@ -14,6 +14,10 @@
 [ ] Fix native TP4 shutdown reporting "free(): double free detected in tcache 2"
     after server drain with Inkling 2 cores. Reproduces with compiled and
     uncompiled graphs; preserve the successful request drain and GPU release.
+    (`helios::os::cuda_library()` now caches and pins `libcuda.so.1` via
+    `OnceLock` + `RTLD_NODELETE` so production `helios` paths never call
+    `dlclose("libcuda.so.1")`; live 4-GPU Inkling 2 TP4 drain verification
+    is still required.)
 
 [ ] Qualify `strict: true` function tools on a TMLv0 core (ToolParserKind::TmlJson,
     e.g. Inkling 2) served by `flare run`. Check Chat Completions and Responses,
@@ -269,9 +273,6 @@
     tensor-parallel export with replicated attention weights and native flare
     run serving pass on that hardware and transport.
 
-[ ] Guard or stride the 65,535 * 1024 (~64 MiB/uint8 row) gridDim.y ceiling
-    in ignition/components/state.py row kernels.
-
 [ ] Measure the unresolved kernel-argument diagnostic on a four-GPU DeepSeek
     V4.1 export (issue #266) and an eight-GPU W4A8 MoE export, recording
     per-rank aligned occurrence and distinct-address counts. Close when both
@@ -307,3 +308,20 @@
     rejection in `helios/src/runtime_core/sleep.rs` and
     `helios/src/server/runtime.rs`. Close when verified end-to-end on a
     multi-host RoCE cluster.
+
+[ ] Implement serving routes for `IMAGE_PREVIEW_RGB_U8`, `VIDEO_RGB_U8`, and
+    `AUDIO_PCM_F32`. Close each modality when implemented, covered by
+    scheduler/API and lifecycle tests, and the corresponding `designed, not
+    implemented` marker in helios/model-contract.md is removed.
+
+[ ] Support zero-recapture VMM GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`)
+    for pure-diffusion runtimes (`ServingRuntime::Diffusion`, currently
+    returning HTTP 400). Close when `DiffusionRuntime` drains in-flight steps
+    and coordinates `SleepController`, covered by CPU and Blackwell GPU
+    sleep/wake tests, and the limitation in docs/api.md is removed.
+
+[ ] Support cross-rank bulk output gathering and agreement for `OutputReadback`
+    bindings with `rank_zero_only = false` on multi-rank deployments
+    (`world_size > 1`, currently rejected at core selection and executor
+    startup). Close when peer outputs are transported and verified across ranks
+    and the multi-rank restriction in helios/manifest.md is removed.
