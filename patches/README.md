@@ -43,4 +43,4 @@ curl -H "x-api-key: <key>" http://127.0.0.1:8000/v1/models
 Delete its row and file here; nothing else refers to it.
 
 
-Rebased onto upstream release v0.7.4 on 2026-12-12: branch `x-api-key-v0.7.4`, release `x-api-key-v0.2.0`. The patch below is the v0.7.4 version (applies cleanly on tag v0.7.4); the `x-api-key-all-routes` branch still carries the earlier main-based version.
+Rebased onto upstream release v0.7.4 on 2026-12-12: branch `x-api-key-v0.7.4`, release `x-api-key-v0.2.0`. The patch below is the v0.7.4 version (applies cleanly on tag v0.7.4); the `x-api-key-all-routes` branch was moved to the same commit on 2026-12-12 (its earlier main-based tip is kept as the tag `archive-x-api-key-all-routes-pre-074`).
