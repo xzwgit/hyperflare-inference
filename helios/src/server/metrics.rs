@@ -265,6 +265,8 @@ const HOST_TIME_BUCKETS: [u64; 8] = [
     u64::MAX,
 ];
 const HOST_TOKEN_BUCKETS: [u64; 8] = [64, 256, 1024, 4096, 16384, 65536, 262144, u64::MAX];
+/// `http_requests` slot counting Gemini `generateContent` requests.
+pub(super) const GEMINI_REQUESTS: usize = 9;
 
 #[derive(Default)]
 pub(super) struct Metrics {
@@ -290,7 +292,7 @@ pub(super) struct Metrics {
     swapped_requests: AtomicU64,
     pub(super) finished: [AtomicU64; FinishReason::LABELS.len()],
     pub admitted: AtomicU64,
-    pub http_requests: [AtomicU64; 9],
+    pub http_requests: [AtomicU64; 10],
     pub completed: AtomicU64,
     pub reasoning_budget_cuts: AtomicU64,
     pub cancelled: AtomicU64,
@@ -1210,6 +1212,7 @@ impl Metrics {
             "images_edits",
             "tokenize",
             "videos",
+            "gemini",
         ]
         .into_iter()
         .zip(&self.http_requests)
