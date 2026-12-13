@@ -1,0 +1,1679 @@
+From 2c652f8f586c0182e6531833d538fad66897e00a Mon Sep 17 00:00:00 2001
+From: xzwgit <xzwgit@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 11:19:42 +0800
+Subject: [PATCH] feat(helios): serve Gemini generateContent on the Chat
+ pipeline
+
+Clients that speak the Gemini API - the Gemini CLI and agents with a
+google-generative-ai provider - could not use the engine directly: /v1beta
+had no routes, so they needed a translating gateway in front of the server.
+Lowering the protocol onto the existing Chat pipeline keeps one admission,
+scheduling, prefix-cache, and usage path instead of a parallel surface.
+
+POST /v1beta/models/{model}:generateContent, :streamGenerateContent (with
+?alt=sse for Server-Sent Events, otherwise the same chunks as one JSON
+array), and :countTokens now run on the native frontend, and
+GET /v1beta/models lists the served names. A request lowers to the Chat
+Completions body carrying the same conversation, tools, and generation
+settings: systemInstruction; user and model turns of text, thought,
+inline-image, functionCall, and functionResponse parts;
+functionDeclarations with upper-case schema types lowered;
+AUTO/NONE/ANY/VALIDATED tool choice; temperature, topP, topK, seed,
+presence and frequency penalties, maxOutputTokens, stopSequences;
+responseMimeType with responseSchema; and thinkingLevel, thinkingBudget,
+and includeThoughts. Replies raise back to GenerateContentResponse with
+finishReason and usageMetadata mapping. Gemini pairs a function response
+with its call by name and position, so lowering back-fills tool call ids:
+a call without one gets a stable synthesized id and a response without one
+pairs with the pending call of the same name, else the oldest unmatched
+call. The serving key is also read from x-goog-api-key, rejections on
+/v1beta paths use Google's error envelope, and the requests are counted as
+flare_http_requests_total{api="gemini"}. cachedContent, built-in Google
+tools, candidateCount other than 1, non-text responseModalities, and
+logprobs are rejected with HTTP 400. The model named in the path is not
+resolved: generation runs on the loaded model and modelVersion carries its
+advertised id, as on every route.
+
+Measured on a served DeepSeek-V4.1-Flash core across four GPUs: a 48-check
+wire probe passes fully - the authentication matrix with Google error
+envelopes, non-streaming, both streaming forms, tool calls (forced,
+automatic, parallel, streamed, and id-less responses), thinking on, off,
+and per level, JSON output, stop sequences, inline images, countTokens
+equal to the billed prompt tokens of the matching generateContent request,
+the request metric, Chat Completions and Messages regression, and twelve
+concurrent streams with requests beyond the admission cap rejected with a
+RESOURCE_EXHAUSTED envelope. The Gemini CLI and a headless coding agent
+complete file-reading tool rounds end to end, and the second agent turn
+reuses the shared prefix cache.
+
+Evidence and limitations: the probe, both clients, and the helios unit
+suite (cargo test --locked --release --manifest-path helios/Cargo.toml
+--features runtime-core,server: 2506 passed, 7 failed; the seven failures are identical to plain upstream main on the same machine) cover one model family on four
+GPUs; other cores are exercised only through the shared Chat decode in
+unit tests, and the countTokens count is the rendered prompt size, which
+matches the billed prompt tokens rather than a tokenizer-only estimate.
+
+Signed-off-by: xzwgit <xzwgit@users.noreply.github.com>
+Design-Signed-Off-By: ZCode agent (GLM-5.3); design-review=6c3d
+---
+ docs/api.md                          |   67 +-
+ helios/src/server.rs                 |   16 +-
+ helios/src/server/http.rs            |  224 +++++-
+ helios/src/server/metrics.rs         |    5 +-
+ helios/src/server/models.rs          |   62 ++
+ helios/src/server/protocol/gemini.rs | 1066 ++++++++++++++++++++++++++
+ helios/src/server/protocol/mod.rs    |    1 +
+ 7 files changed, 1427 insertions(+), 14 deletions(-)
+ create mode 100644 helios/src/server/protocol/gemini.rs
+
+diff --git a/docs/api.md b/docs/api.md
+index 4c48ea6f..10a9c738 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -1,10 +1,10 @@
+ # Native inference APIs
+ 
+-Helios serves the loaded runtime core through four generation protocols, two
+-classification/decision routes, and OpenAI/Ollama discovery endpoints sharing
+-one tokenizer, prompt encoder, image processor, sampling contract, scheduler,
+-prefix cache, and CUDA graph catalog. Clients execute tools and return results
+-in subsequent turns.
++Helios serves the loaded runtime core through four generation protocols, a
++Gemini `generateContent` adapter, two classification/decision routes, and
++OpenAI/Ollama discovery endpoints sharing one tokenizer, prompt encoder, image
++processor, sampling contract, scheduler, prefix cache, and CUDA graph catalog.
++Clients execute tools and return results in subsequent turns.
+ 
+ | Route | Input | Output |
+ | --- | --- | --- |
+@@ -15,6 +15,9 @@ in subsequent turns.
+ | `POST /v1/responses` | Stateless Responses input items and instructions | Ordered output items or named SSE events |
+ | `GET /v1/responses` | WebSocket upgrade (`response.create`, `response.cancel`) | Named Responses JSON events over the persistent socket |
+ | `POST /v1/systemone` / `POST /v1/decisions` | Structured classification questions | Exact-ID logprob probabilities and scores |
++| `GET /v1beta/models` | — | Gemini model resources |
++| `POST /v1beta/models/{model}:generateContent` | Gemini `contents`, `tools`, `generationConfig` | Gemini response; `:streamGenerateContent?alt=sse` streams Gemini chunks |
++| `POST /v1beta/models/{model}:countTokens` | Gemini `contents` | `{"totalTokens": exact prepared input token count}` |
+ | `POST /v1/images/generations` | Text prompt, `size` (`WxH` snapped to nearest prepared resolution or `auto`), steps, seed, format | Base64 PNG/JPEG/WebP JSON or progress/completion SSE |
+ | `POST /v1/images/edits` | Multipart (`image`/`image[]`) or JSON (`image`/`images`) input images plus text prompt, `size` (defaults to nearest prepared resolution to the first input image), steps, seed, format; rejects `mask` | Base64 PNG/JPEG/WebP JSON or progress/completion SSE |
+ 
+@@ -44,6 +47,11 @@ in subsequent turns.
+   `model_info` (`general.name`, `flare.context_length`, `flare.vocab_size`),
+   `details.format: "flare"`, and a SHA-256 discovery cache key as `digest`.
+   `/api/chat` and `/api/generate` are unsupported.
++- **Gemini (`GET /v1beta/models`).** Authenticated like the other discovery
++  routes. Lists one resource per name the loaded model answers to (`models/`
++  plus the alias, `version` and `displayName` equal to the alias), the
++  advertised name first, each declaring `generateContent`, `streamGenerateContent`,
++  and `countTokens`.
+ 
+ ## Generation log probabilities
+ 
+@@ -705,3 +713,52 @@ generated read tokens (`input_tokens_details.cached_tokens`,
+ text spelling control tokens tokenizes as ordinary text, and every label is
+ verified against the rendered prompt suffix to encode as one additional
+ non-special token.
++
++## Gemini generateContent
++
++`POST /v1beta/models/{model}:generateContent` lowers a Gemini
++[`generateContent`](https://ai.google.dev/api/generate-content) request to Chat
++Completions and raises the reply, so it shares admission, scheduling, prefix
++caching, tools, and usage accounting with `/v1/chat/completions`. The model in
++the path is not resolved: generation runs on the loaded model and
++`modelVersion` carries its advertised ID.
++
++- **Request.** `contents` holds `user` and `model` turns of `text` parts (a
++  `thought` part replays as assistant reasoning), `inlineData` images,
++  `functionCall` parts, and `functionResponse` parts (`response.output`, or
++  `response.error` as a failed result; an `id` binds a result to its call, and
++  a result without one pairs with the pending call of the same name, else the
++  oldest unmatched call; `parts` carries inline images). `systemInstruction`
++  is text or a Content.
++  `tools` accepts `functionDeclarations` only, with `parameters` or
++  `parametersJsonSchema` (upper-case Gemini `type` names lower to JSON
++  Schema). `toolConfig.functionCallingConfig` maps `AUTO`, `NONE`, `ANY`, and
++  `VALIDATED`; one `allowedFunctionNames` entry selects that function.
++  `generationConfig` maps `temperature`, `topP`, `topK`, `seed`,
++  `presencePenalty`, `frequencyPenalty`, `maxOutputTokens`, `stopSequences`,
++  and `responseMimeType: application/json` with or without `responseSchema`.
++  `thinkingConfig.thinkingLevel` maps to `reasoning_effort`, `thinkingBudget: 0`
++  to effort `none`, and a positive budget to `thinking_token_budget`;
++  `includeThoughts` decides whether reasoning is returned as `thought` parts.
++  `cachedContent`, built-in tools, `candidateCount` other than 1, non-text
++  `responseModalities`, and logprobs return HTTP 400.
++- **Reply.** `candidates[0].content.parts` holds `thought` parts, `text`, and
++  `functionCall` parts (`name`, `args`, `id`); `finishReason` is `STOP`,
++  `MAX_TOKENS`, or `SAFETY`. `usageMetadata` reports `promptTokenCount`,
++  `candidatesTokenCount` (output without reasoning), `thoughtsTokenCount`,
++  `cachedContentTokenCount`, and `totalTokenCount`.
++- **Streaming.** `:streamGenerateContent?alt=sse` emits one
++  `GenerateContentResponse` per `data:` line and no sentinel: text and thought
++  deltas as they arrive, whole `functionCall` parts with the `finishReason`,
++  then `usageMetadata`. Without `alt=sse` the same chunks return as one JSON
++  array. A failure after the first chunk arrives as a final
++  `{"error": {"code", "message", "status"}}` event.
++- **Token counting.** `POST /v1beta/models/{model}:countTokens` lowers its
++  `contents` the same way and answers `{"totalTokens"}`, the exact size of the
++  rendered prompt.
++- **Authentication and errors.** The serving key is read from `x-goog-api-key`,
++  `x-api-key`, or `Authorization: Bearer`. Every rejection on a `/v1beta/`
++  path uses Google's envelope: `error.code`, `error.message`, and
++  `error.status` such as `UNAUTHENTICATED`, `INVALID_ARGUMENT`, or
++  `RESOURCE_EXHAUSTED`. `flare_http_requests_total{api="gemini"}` counts these
++  requests.
+diff --git a/helios/src/server.rs b/helios/src/server.rs
+index 7e917b52..e7c6b354 100644
+--- a/helios/src/server.rs
++++ b/helios/src/server.rs
+@@ -130,8 +130,8 @@ pub struct ServerConfig {
+     pub event_capacity: usize,
+     pub frontend_workers: usize,
+     pub max_body_bytes: usize,
+-    /// Serving key; every authenticated route also accepts `x-api-key`.
+-    /// `/health` and `/metrics` are unauthenticated.
++    /// Serving key; every authenticated route also accepts `x-api-key` and
++    /// `x-goog-api-key`. `/health` and `/metrics` are unauthenticated.
+     pub api_key: Option<String>,
+     /// Names requests may use for the model in addition to its identifier.
+     pub served_names: Vec<String>,
+@@ -985,6 +985,7 @@ fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize)
+         )
+         .route("/v1/systemone", post(protocol::decisions::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
+         .route("/v1/decisions", post(protocol::decisions::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
++        .route("/v1beta/models/{*method}", post(http::gemini_generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
+         .route("/v1/sleep", get(sleep_status_handler).post(sleep_handler))
+         .route("/v1/wake_up", post(wake_up_handler))
+         .route("/v1/cache/reset", post(cache_reset_handler))
+@@ -1743,22 +1744,24 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+ }
+ 
+ async fn authorize(State(state): State<Arc<HttpState>>, request: Request, next: Next) -> Response {
+-    let protocol = protocol::Protocol::from_path(request.uri().path());
+     if let Some(key) = &state.api_key {
+         let authorization = request.headers().get(axum::http::header::AUTHORIZATION);
+         let bearer = authorization.and_then(|value| value.as_bytes().strip_prefix(b"Bearer "));
+         let x_api_key = request.headers().get("x-api-key").map(|v| v.as_bytes());
++        let x_goog_api_key = request.headers().get("x-goog-api-key").map(|v| v.as_bytes());
+         let valid = (authorization.is_none() || bearer.is_some())
+             && bearer
+                 .or(x_api_key)
++                .or(x_goog_api_key)
+                 .is_some_and(|v| constant_time_eq(v, key.as_bytes()))
+             && bearer
+                 .into_iter()
+                 .chain(x_api_key)
++                .chain(x_goog_api_key)
+                 .all(|v| constant_time_eq(v, key.as_bytes()));
+         if !valid {
+-            return http::error(
+-                protocol,
++            return http::route_error(
++                request.uri().path(),
+                 StatusCode::UNAUTHORIZED,
+                 "missing or invalid API key",
+             );
+@@ -1850,10 +1853,9 @@ async fn admit_http(
+     mut request: Request,
+     next: Next,
+ ) -> Response {
+-    let protocol = protocol::Protocol::from_path(request.uri().path());
+     let ingress = match admit_generation_with_wake(&state).await {
+         Ok(permit) => permit,
+-        Err((status, message)) => return http::error(protocol, status, message),
++        Err((status, message)) => return http::route_error(request.uri().path(), status, message),
+     };
+     request.extensions_mut().insert(ingress);
+     request.extensions_mut().insert(AdmittedAt(Instant::now()));
+diff --git a/helios/src/server/http.rs b/helios/src/server/http.rs
+index da35742e..4df64ad7 100644
+--- a/helios/src/server/http.rs
++++ b/helios/src/server/http.rs
+@@ -4,7 +4,7 @@
+  * SPDX-License-Identifier: Apache-2.0
+  */
+ 
+-use super::protocol::{Encoder, Frame, PromptUsage, Protocol};
++use super::protocol::{Encoder, Frame, PromptUsage, Protocol, gemini};
+ use super::websocket::CachedResponse;
+ use super::*;
+ use futures_util::{Stream, StreamExt};
+@@ -17,6 +17,22 @@ pub(super) fn error(
+ ) -> Response {
+     (status, Json(protocol.error(status, message))).into_response()
+ }
++/// Formats a rejection for the route that raised it: Gemini paths take Google's
++/// error envelope, every other path its protocol's.
++pub(super) fn route_error(
++    path: &str,
++    status: StatusCode,
++    message: impl std::fmt::Display,
++) -> Response {
++    if gemini::route(path) {
++        gemini_error(status, message)
++    } else {
++        error(Protocol::from_path(path), status, message)
++    }
++}
++fn gemini_error(status: StatusCode, message: impl std::fmt::Display) -> Response {
++    (status, Json(gemini::error_body(status, message))).into_response()
++}
+ pub(super) fn previous_response_not_found_body(id: &str) -> Value {
+     json!({
+         "error": {
+@@ -1056,6 +1072,212 @@ pub(super) async fn generate(
+     }
+ }
+ 
++/// Serves Gemini `generateContent` on the Chat pipeline: the body lowers before
++/// `start_generation` and each reply raises back on the way out; `countTokens`
++/// lowers alike and answers the prompt size. The path's model is not resolved;
++/// generation runs on the loaded model and `modelVersion` carries its
++/// advertised ID, as on every route.
++pub(super) async fn gemini_generate(
++    State(state): State<Arc<HttpState>>,
++    Extension(ingress): Extension<Arc<OwnedSemaphorePermit>>,
++    request: Request,
++) -> Response {
++    use axum::response::sse::Event as SseEvent;
++    let admitted_at = request
++        .extensions()
++        .get::<super::AdmittedAt>()
++        .map(|at| at.0)
++        .unwrap_or_else(Instant::now);
++    let mut first_response = state.first_response.observe(admitted_at);
++    let ingress_ns = observation::monotonic_ns();
++    let uri = request.uri().clone();
++    state.runtime.metrics().http_requests[metrics::GEMINI_REQUESTS]
++        .fetch_add(1, Ordering::Relaxed);
++    let Some(method) = gemini::method(uri.path()) else {
++        return gemini_error(
++            StatusCode::NOT_FOUND,
++            "unsupported Gemini method; use generateContent, streamGenerateContent, or countTokens",
++        );
++    };
++    let streaming = method == gemini::Method::Stream;
++    if let Err(failure) = state.text_runtime() {
++        let id = format!(
++            "err-{:016x}-{}",
++            state.run,
++            state.ids.fetch_add(1, Ordering::Relaxed)
++        );
++        if state.log_to_stderr {
++            log_failure(&id, "admission", &failure);
++        }
++        let (status, message) = rejection_details(&state, failure);
++        return with_request_id(gemini_error(status, message), &id);
++    }
++    let encoding = request
++        .headers()
++        .get("content-encoding")
++        .and_then(|v| v.to_str().ok())
++        .unwrap_or("identity")
++        .to_owned();
++    let bytes = match tokio::time::timeout(
++        std::time::Duration::from_secs(60),
++        axum::body::to_bytes(request.into_body(), state.max_body_bytes),
++    )
++    .await
++    {
++        Ok(Ok(bytes)) => bytes,
++        Ok(Err(e)) => return gemini_error(StatusCode::PAYLOAD_TOO_LARGE, e),
++        Err(_) => {
++            return gemini_error(
++                StatusCode::REQUEST_TIMEOUT,
++                "request body read timed out",
++            );
++        }
++    };
++    let (chat, reply) = match decode_body(&bytes, &encoding, state.max_body_bytes).and_then(|body| {
++        gemini::chat_request(&state.response_model, streaming, &body)
++            .map_err(|message| (StatusCode::BAD_REQUEST, message))
++    }) {
++        Ok(lowered) => lowered,
++        Err((status, message)) => return gemini_error(status, message),
++    };
++    let started = match start_generation(
++        state.clone(),
++        Protocol::Chat,
++        if method == gemini::Method::Count {
++            StartMode::CountTokens
++        } else {
++            StartMode::Http
++        },
++        serde_json::to_vec(&chat).unwrap_or_default(),
++        "identity".to_owned(),
++        ingress,
++        None,
++        ingress_ns,
++    )
++    .await
++    {
++        StartGenerationResult::Error {
++            status,
++            body,
++            request_id,
++        } => {
++            let message = body["error"]["message"]
++                .as_str()
++                .unwrap_or("request failed")
++                .to_owned();
++            let response = gemini_error(status, message);
++            return match request_id {
++                Some(id) => with_request_id(response, &id),
++                None => response,
++            };
++        }
++        StartGenerationResult::Count(tokens) if method == gemini::Method::Count => {
++            return Json(json!({"totalTokens": tokens})).into_response();
++        }
++        StartGenerationResult::Started(started) => started,
++        StartGenerationResult::Count(_) => {
++            return gemini_error(
++                StatusCode::INTERNAL_SERVER_ERROR,
++                "unexpected token count",
++            );
++        }
++    };
++    let StartedGeneration {
++        id,
++        mut delivery,
++        ..
++    } = started;
++    let mut mirror = gemini::Stream::new(&state.response_model, &id, reply);
++    if !streaming || !gemini::sse(uri.query()) {
++        let mut chunks = Vec::new();
++        while let Some(event) = delivery.next().await {
++            match event {
++                Delivery::Complete(body) => {
++                    if !streaming {
++                        if super::latency::response_text(&body) {
++                            first_response.output();
++                        }
++                        let response = Json(gemini::Stream::response(
++                            &state.response_model,
++                            &id,
++                            reply,
++                            &body,
++                        ))
++                        .into_response();
++                        return with_request_id(response, &id);
++                    }
++                    // A streamed generation closes with the assembled response
++                    // after its deltas; the array keeps the deltas and takes the
++                    // assembled form only when no delta produced a chunk.
++                    if chunks.is_empty() {
++                        chunks.push(gemini::Stream::response(
++                            &state.response_model,
++                            &id,
++                            reply,
++                            &body,
++                        ));
++                    }
++                }
++                Delivery::Failed(error, _) => {
++                    if state.log_to_stderr {
++                        log_failure(&id, "generation", &error);
++                    }
++                    let (status, message) = rejection_details(&state, error);
++                    return with_request_id(gemini_error(status, message), &id);
++                }
++                Delivery::Frame(frame) => {
++                    if super::latency::stream_text(&frame.data) {
++                        first_response.output();
++                    }
++                    chunks.extend(mirror.push(&frame.data));
++                }
++                Delivery::Cached(_) => {}
++            }
++        }
++        if streaming {
++            return with_request_id(Json(Value::Array(chunks)).into_response(), &id);
++        }
++        return gemini_error(
++            StatusCode::INTERNAL_SERVER_ERROR,
++            "generation ended without a response",
++        );
++    }
++    let request_id = id.clone();
++    let log_to_stderr = state.log_to_stderr;
++    let stream_state = state.clone();
++    let events = delivery.flat_map(move |event| {
++        let events: Vec<std::result::Result<SseEvent, Infallible>> = match event {
++            Delivery::Frame(frame) => {
++                if super::latency::stream_text(&frame.data) {
++                    first_response.output();
++                }
++                mirror
++                    .push(&frame.data)
++                    .into_iter()
++                    .map(|chunk| Ok(SseEvent::default().data(chunk.to_string())))
++                    .collect()
++            }
++            Delivery::Failed(error, _) => {
++                if log_to_stderr {
++                    log_failure(&request_id, "stream", &error);
++                }
++                let (status, message) = rejection_details(&stream_state, error);
++                vec![Ok(SseEvent::default().data(
++                    gemini::error_body(status, message).to_string(),
++                ))]
++            }
++            Delivery::Cached(_) | Delivery::Complete(_) => vec![],
++        };
++        futures_util::stream::iter(events)
++    });
++    with_request_id(
++        Sse::new(events)
++            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
++            .into_response(),
++        &id,
++    )
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/helios/src/server/metrics.rs b/helios/src/server/metrics.rs
+index d101c4d2..187f058b 100644
+--- a/helios/src/server/metrics.rs
++++ b/helios/src/server/metrics.rs
+@@ -207,6 +207,8 @@ const HOST_TIME_BUCKETS: [u64; 8] = [
+     u64::MAX,
+ ];
+ const HOST_TOKEN_BUCKETS: [u64; 8] = [64, 256, 1024, 4096, 16384, 65536, 262144, u64::MAX];
++/// `http_requests` slot counting Gemini `generateContent` requests.
++pub(super) const GEMINI_REQUESTS: usize = 7;
+ 
+ #[derive(Default)]
+ pub(super) struct Metrics {
+@@ -229,7 +231,7 @@ pub(super) struct Metrics {
+     verification_drafts: AtomicU64,
+     verification_rounds: AtomicU64,
+     pub admitted: AtomicU64,
+-    pub http_requests: [AtomicU64; 7],
++    pub http_requests: [AtomicU64; 8],
+     pub completed: AtomicU64,
+     pub reasoning_budget_cuts: AtomicU64,
+     pub cancelled: AtomicU64,
+@@ -1048,6 +1050,7 @@ impl Metrics {
+             "count_tokens",
+             "images_generations",
+             "images_edits",
++            "gemini",
+         ]
+         .into_iter()
+         .zip(&self.http_requests)
+diff --git a/helios/src/server/models.rs b/helios/src/server/models.rs
+index 38bfd677..15a1531c 100644
+--- a/helios/src/server/models.rs
++++ b/helios/src/server/models.rs
+@@ -325,6 +325,7 @@ where
+ {
+     Router::new()
+         .route("/v1/models", get(list))
++        .route("/v1beta/models", get(gemini_list))
+         // A wildcard also accepts repository IDs such as organization/model.
+         .route("/v1/models/{*model}", get(retrieve))
+         .route("/v1/model/info", get(model_info))
+@@ -389,6 +390,33 @@ async fn list(State(catalog): State<Arc<ModelCatalog>>) -> Json<Value> {
+     Json(json!({"object": "list", "data": [&catalog.card]}))
+ }
+ 
++/// Gemini model listing: one resource per name the loaded model answers to,
++/// the advertised name first.
++async fn gemini_list(State(catalog): State<Arc<ModelCatalog>>) -> Json<Value> {
++    let id = catalog.card["id"].as_str().unwrap_or_default();
++    let mut aliases: Vec<&str> = catalog
++        .names
++        .iter()
++        .map(String::as_str)
++        .filter(|name| *name != id)
++        .collect();
++    aliases.sort_unstable();
++    let models = std::iter::once(id)
++        .chain(aliases)
++        .map(|name| {
++            json!({
++                "name": format!("models/{name}"),
++                "version": name,
++                "displayName": name,
++                "inputTokenLimit": catalog.card["max_model_len"],
++                "outputTokenLimit": catalog.card["flare"]["default_max_tokens"],
++                "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"],
++            })
++        })
++        .collect::<Vec<_>>();
++    Json(json!({"models": models}))
++}
++
+ async fn model_info(State(catalog): State<Arc<ModelCatalog>>) -> Json<Value> {
+     Json(json!({"data": [&catalog.model_info]}))
+ }
+@@ -771,6 +799,40 @@ mod tests {
+         result.unwrap();
+     }
+ 
++    #[tokio::test]
++    async fn gemini_listing_names_the_advertised_model_first() {
++        let aliases = ["z-alias".to_owned(), "alias with space".to_owned()];
++        let model = config();
++        let router = router::<()>(&model, &capabilities_for(&model), &aliases, None);
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let address = listener.local_addr().unwrap();
++        let serving = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
++        tokio::task::spawn_blocking(move || {
++            let (status, listed) = get(address, "/v1beta/models");
++            assert_eq!(status, 200);
++            let models = listed["models"].as_array().unwrap();
++            let names: Vec<&str> = models
++                .iter()
++                .map(|model| model["name"].as_str().unwrap())
++                .collect();
++            assert_eq!(
++                names,
++                ["models/z-alias", "models/alias with space", "models/organization/model"]
++            );
++            for model in models {
++                assert_eq!(model["version"], model["displayName"]);
++                assert_eq!(model["inputTokenLimit"], 8192);
++                assert_eq!(model["outputTokenLimit"], 2048);
++                assert_eq!(
++                    model["supportedGenerationMethods"],
++                    json!(["generateContent", "streamGenerateContent", "countTokens"])
++                );
++            }
++        })
++        .await;
++        serving.abort();
++    }
++
+     #[tokio::test]
+     async fn http_discovery_and_lookup_share_cards_and_handle_repository_ids() {
+         let aliases = [
+diff --git a/helios/src/server/protocol/gemini.rs b/helios/src/server/protocol/gemini.rs
+new file mode 100644
+index 00000000..6b289409
+--- /dev/null
++++ b/helios/src/server/protocol/gemini.rs
+@@ -0,0 +1,1066 @@
++/*
++ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++ * SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++//! Gemini `generateContent` wire adapter. A request lowers to Chat Completions
++//! and shares its admission, generation, and streaming; each reply raises back
++//! to a Gemini `GenerateContentResponse`.
++
++use axum::http::StatusCode;
++use serde_json::{Value, json};
++use std::collections::BTreeMap;
++
++/// The method that a `/v1beta/models/{model}:...` path names.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Method {
++    Generate,
++    Stream,
++    Count,
++}
++
++/// Parses `generateContent`, `streamGenerateContent`, and `countTokens`.
++pub(crate) fn method(path: &str) -> Option<Method> {
++    let (_, method) = path.strip_prefix("/v1beta/models/")?.rsplit_once(':')?;
++    match method {
++        "generateContent" => Some(Method::Generate),
++        "streamGenerateContent" => Some(Method::Stream),
++        "countTokens" => Some(Method::Count),
++        _ => None,
++    }
++}
++
++/// Whether a path belongs to this adapter and takes Google's error envelope.
++pub(crate) fn route(path: &str) -> bool {
++    path == "/v1beta/models" || method(path).is_some()
++}
++
++/// Whether a streaming method asked for Server-Sent Events; without `alt=sse`
++/// Gemini returns the chunks as one JSON array.
++pub(crate) fn sse(query: Option<&str>) -> bool {
++    query.is_some_and(|query| query.split('&').any(|pair| pair == "alt=sse"))
++}
++
++/// Gemini error envelope for one HTTP status.
++pub(crate) fn error_body(status: StatusCode, message: impl std::fmt::Display) -> Value {
++    let reason = match status.as_u16() {
++        400 | 413 | 415 | 422 => "INVALID_ARGUMENT",
++        401 => "UNAUTHENTICATED",
++        403 => "PERMISSION_DENIED",
++        404 => "NOT_FOUND",
++        408 | 504 => "DEADLINE_EXCEEDED",
++        429 => "RESOURCE_EXHAUSTED",
++        503 => "UNAVAILABLE",
++        500..=599 => "INTERNAL",
++        _ => "UNKNOWN",
++    };
++    json!({"error": {"code": status.as_u16(), "message": message.to_string(), "status": reason}})
++}
++
++/// Request settings that only shape the reply.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub(crate) struct Reply {
++    /// `thinkingConfig.includeThoughts`: reasoning streams as `thought` parts.
++    pub thoughts: bool,
++}
++
++/// Lowers one `generateContent` body to the Chat Completions body that carries
++/// the same conversation, tools, and generation settings.
++pub(crate) fn chat_request(
++    model: &str,
++    stream: bool,
++    body: &Value,
++) -> Result<(Value, Reply), String> {
++    if !body.is_object() {
++        return Err("request must be a JSON object".into());
++    }
++    if field(body, "cachedContent").is_some() {
++        return Err("cachedContent is not supported: the server keeps no cached content".into());
++    }
++    let mut messages = Vec::new();
++    if let Some(instruction) = system_instruction(body)? {
++        messages.push(json!({"role": "system", "content": instruction}));
++    }
++    let contents = match &body["contents"] {
++        Value::Array(contents) if !contents.is_empty() => contents.as_slice(),
++        content @ Value::Object(_) => std::slice::from_ref(content),
++        _ => return Err("contents must hold at least one Content".into()),
++    };
++    for content in contents {
++        messages.extend(turn(content)?);
++    }
++    bind_call_ids(&mut messages);
++    let functions = functions(field(body, "tools"))?;
++    let mut chat = json!({"model": model, "messages": messages, "stream": stream});
++    if stream {
++        chat["stream_options"] = json!({"include_usage": true});
++    }
++    if !functions.is_empty() {
++        chat["tools"] = Value::Array(functions);
++    }
++    if let Some(choice) = tool_choice(field(body, "toolConfig"))? {
++        chat["tool_choice"] = choice;
++    }
++    let mut reply = Reply::default();
++    if let Some(config) = field(body, "generationConfig") {
++        generation(&mut chat, config, &mut reply)?;
++    }
++    Ok((chat, reply))
++}
++
++fn field<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
++    value.get(key).filter(|value| !value.is_null())
++}
++
++/// Gemini pairs a function response with its call by name and position; only
++/// newer models carry ids. The Chat decode binds every tool message to a tool
++/// call id, so lowering back-fills them: calls without an id get a stable
++/// synthesized one, and a response without an id takes the id of the pending
++/// call it matches — same name first, then the oldest unmatched call.
++fn bind_call_ids(messages: &mut [Value]) {
++    let mut pending: Vec<(String, String)> = Vec::new();
++    let mut synthesized = 0;
++    for message in messages {
++        let role = message
++            .get("role")
++            .and_then(Value::as_str)
++            .map(str::to_owned);
++        match role.as_deref() {
++            Some("assistant") => {
++                for call in message
++                    .get_mut("tool_calls")
++                    .and_then(Value::as_array_mut)
++                    .into_iter()
++                    .flatten()
++                {
++                    let id = call
++                        .get("id")
++                        .and_then(Value::as_str)
++                        .filter(|id| !id.is_empty())
++                        .map(str::to_owned)
++                        .unwrap_or_else(|| {
++                            synthesized += 1;
++                            format!("call_{synthesized}")
++                        });
++                    call["id"] = json!(id);
++                    if let Some(name) = call["function"]["name"].as_str() {
++                        pending.push((name.to_owned(), id));
++                    }
++                }
++            }
++            Some("tool") => {
++                if let Some(id) = message.get("tool_call_id").and_then(Value::as_str) {
++                    if let Some(index) = pending.iter().position(|(_, pending)| pending == id) {
++                        pending.remove(index);
++                    }
++                    continue;
++                }
++                let name = message.get("name").and_then(Value::as_str).unwrap_or("");
++                let index = pending
++                    .iter()
++                    .position(|(pending, _)| pending == name)
++                    .or_else(|| (!pending.is_empty()).then_some(0));
++                if let Some(index) = index {
++                    let (_, id) = pending.remove(index);
++                    message["tool_call_id"] = json!(id);
++                }
++            }
++            _ => {}
++        }
++    }
++}
++
++fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
++    field(value, key)
++        .and_then(Value::as_str)
++        .ok_or_else(|| format!("{key} must be a string"))
++}
++
++fn system_instruction(body: &Value) -> Result<Option<String>, String> {
++    let Some(value) = field(body, "systemInstruction") else {
++        return Ok(None);
++    };
++    let text = match value {
++        Value::String(text) => text.clone(),
++        value => value
++            .get("parts")
++            .and_then(Value::as_array)
++            .ok_or("systemInstruction must be text or a Content with parts")?
++            .iter()
++            .map(|part| string(part, "text"))
++            .collect::<Result<Vec<_>, _>>()?
++            .join(""),
++    };
++    Ok((!text.is_empty()).then_some(text))
++}
++
++const UNSUPPORTED_PART: &str = "unsupported content part: model turns take text, thought, and functionCall parts; user turns take text, inlineData, and functionResponse parts";
++
++/// One Content lowers to a user or assistant message; function responses follow
++/// as tool messages in arrival order.
++fn turn(content: &Value) -> Result<Vec<Value>, String> {
++    let model_turn = match field(content, "role").and_then(Value::as_str) {
++        Some("user") => false,
++        Some("model") => true,
++        _ => return Err("contents roles must be user or model".into()),
++    };
++    let parts = content
++        .get("parts")
++        .and_then(Value::as_array)
++        .ok_or("each content needs a parts array")?;
++    let mut text = String::new();
++    let mut thoughts = String::new();
++    let mut media = Vec::new();
++    let mut calls = Vec::new();
++    let mut results = Vec::new();
++    for part in parts {
++        if let (true, Some(call)) = (model_turn, field(part, "functionCall")) {
++            calls.push(json!({
++                "id": call.get("id"),
++                "type": "function",
++                "function": {"name": string(call, "name")?, "arguments": arguments(call.get("args"))?},
++            }));
++        } else if let (false, Some(result)) = (model_turn, field(part, "functionResponse")) {
++            results.push(function_result(result)?);
++        } else if let (false, Some(inline)) = (model_turn, field(part, "inlineData")) {
++            media.push(inline_image(inline)?);
++        } else if let Some(value) = field(part, "text") {
++            let value = value.as_str().ok_or("text parts must hold a string")?;
++            if model_turn && part["thought"] == true {
++                thoughts.push_str(value);
++            } else {
++                text.push_str(value);
++            }
++        } else if field(part, "thoughtSignature").is_none() {
++            return Err(UNSUPPORTED_PART.into());
++        }
++    }
++    let mut messages = Vec::new();
++    if model_turn {
++        if !text.is_empty() || !thoughts.is_empty() || !calls.is_empty() {
++            let mut message = json!({"role": "assistant", "content": if text.is_empty() { Value::Null } else { Value::String(text) }});
++            if !thoughts.is_empty() {
++                message["reasoning_content"] = Value::String(thoughts);
++            }
++            if !calls.is_empty() {
++                message["tool_calls"] = Value::Array(calls);
++            }
++            messages.push(message);
++        }
++    } else if !text.is_empty() || !media.is_empty() {
++        if media.is_empty() {
++            messages.push(json!({"role": "user", "content": text}));
++        } else {
++            let mut parts = Vec::new();
++            if !text.is_empty() {
++                parts.push(json!({"type": "text", "text": text}));
++            }
++            parts.extend(media);
++            messages.push(json!({"role": "user", "content": parts}));
++        }
++    }
++    messages.extend(results);
++    Ok(messages)
++}
++
++fn arguments(args: Option<&Value>) -> Result<String, String> {
++    match args {
++        None | Some(Value::Null) => Ok("{}".into()),
++        Some(value @ Value::Object(_)) => Ok(value.to_string()),
++        Some(_) => Err("functionCall.args must be a JSON object".into()),
++    }
++}
++
++/// `response` is `{output}` on success or `{error}` on failure; `parts` may add
++/// images that Gemini function responses carry inline.
++fn function_result(result: &Value) -> Result<Value, String> {
++    let response = field(result, "response");
++    let failed = response.is_some_and(|value| field(value, "error").is_some());
++    let mut message = json!({"role": "tool", "name": string(result, "name")?, "is_error": failed});
++    if let Some(id) = field(result, "id") {
++        message["tool_call_id"] = id.clone();
++    }
++    let output = match response {
++        Some(Value::String(output)) => output.clone(),
++        Some(value) => value
++            .get(if failed { "error" } else { "output" })
++            .map(|value| {
++                value
++                    .as_str()
++                    .map(str::to_owned)
++                    .unwrap_or_else(|| value.to_string())
++            })
++            .unwrap_or_else(|| value.to_string()),
++        None => String::new(),
++    };
++    let mut content = Vec::new();
++    if !output.is_empty() {
++        content.push(json!({"type": "text", "text": output}));
++    }
++    for part in result["parts"].as_array().into_iter().flatten() {
++        if let Some(inline) = field(part, "inlineData") {
++            content.push(inline_image(inline)?);
++        }
++    }
++    message["content"] = if content.len() == 1 && content[0]["type"] == "text" {
++        json!(output)
++    } else {
++        Value::Array(content)
++    };
++    Ok(message)
++}
++
++fn inline_image(inline: &Value) -> Result<Value, String> {
++    Ok(
++        json!({"type": "image_url", "image_url": {"url": format!("data:{};base64,{}", string(inline, "mimeType")?, string(inline, "data")?)}}),
++    )
++}
++
++/// Only client function declarations run; built-in tools need Google's services.
++fn functions(tools: Option<&Value>) -> Result<Vec<Value>, String> {
++    let mut functions = Vec::new();
++    for tool in tools.and_then(Value::as_array).into_iter().flatten() {
++        for key in tool
++            .as_object()
++            .ok_or("tools entries must be objects")?
++            .keys()
++        {
++            if key != "functionDeclarations" {
++                return Err(format!(
++                    "tools.{key} is not supported: only function declarations run locally"
++                ));
++            }
++        }
++        for declaration in tool["functionDeclarations"]
++            .as_array()
++            .ok_or("functionDeclarations must be an array")?
++        {
++            let schema = field(declaration, "parameters")
++                .or_else(|| field(declaration, "parametersJsonSchema"))
++                .map(lower_schema)
++                .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
++            let mut function = json!({"name": string(declaration, "name")?, "parameters": schema});
++            if let Some(description) = field(declaration, "description") {
++                function["description"] = description.clone();
++            }
++            functions.push(json!({"type": "function", "function": function}));
++        }
++    }
++    Ok(functions)
++}
++
++/// Gemini schemas spell JSON types in upper case (`OBJECT`, `STRING`, ...).
++fn lower_schema(value: &Value) -> Value {
++    match value {
++        Value::Object(map) => Value::Object(
++            map.iter()
++                .map(|(key, value)| {
++                    let value = match (key.as_str(), value) {
++                        ("type", Value::String(name)) => Value::String(name.to_ascii_lowercase()),
++                        _ => lower_schema(value),
++                    };
++                    (key.clone(), value)
++                })
++                .collect(),
++        ),
++        Value::Array(items) => Value::Array(items.iter().map(lower_schema).collect()),
++        _ => value.clone(),
++    }
++}
++
++fn tool_choice(config: Option<&Value>) -> Result<Option<Value>, String> {
++    let Some(calling) = config.and_then(|config| field(config, "functionCallingConfig")) else {
++        return Ok(None);
++    };
++    let mode = calling["mode"].as_str().unwrap_or("AUTO");
++    let names: Vec<&str> = calling["allowedFunctionNames"]
++        .as_array()
++        .map(|names| names.iter().filter_map(Value::as_str).collect())
++        .unwrap_or_default();
++    let choice = match (mode, names.as_slice()) {
++        ("AUTO" | "MODE_UNSPECIFIED", _) => json!("auto"),
++        ("NONE", _) => json!("none"),
++        ("ANY" | "VALIDATED", [name]) => json!({"type": "function", "function": {"name": name}}),
++        ("ANY" | "VALIDATED", _) => json!("required"),
++        _ => return Err(format!("unsupported function calling mode {mode}")),
++    };
++    Ok(Some(choice))
++}
++
++fn generation(chat: &mut Value, config: &Value, reply: &mut Reply) -> Result<(), String> {
++    if !config.is_object() {
++        return Err("generationConfig must be a JSON object".into());
++    }
++    if field(config, "candidateCount").is_some_and(|count| count.as_u64() != Some(1)) {
++        return Err("candidateCount must be 1".into());
++    }
++    if field(config, "responseModalities").is_some_and(|value| value != &json!(["TEXT"])) {
++        return Err("responseModalities supports only TEXT".into());
++    }
++    if config["responseLogprobs"] == true {
++        return Err("responseLogprobs is not supported".into());
++    }
++    for (gemini, chat_key) in [
++        ("temperature", "temperature"),
++        ("topP", "top_p"),
++        ("topK", "top_k"),
++        ("seed", "seed"),
++        ("presencePenalty", "presence_penalty"),
++        ("frequencyPenalty", "frequency_penalty"),
++        ("maxOutputTokens", "max_tokens"),
++    ] {
++        if let Some(value) = field(config, gemini) {
++            chat[chat_key] = value.clone();
++        }
++    }
++    if let Some(stops) = field(config, "stopSequences") {
++        chat["stop"] = stops.clone();
++    }
++    match field(config, "responseMimeType").and_then(Value::as_str) {
++        None | Some("text/plain") => {}
++        Some("application/json") => {
++            chat["response_format"] = match field(config, "responseSchema") {
++                Some(schema) => {
++                    json!({"type": "json_schema", "json_schema": {"schema": lower_schema(schema)}})
++                }
++                None => json!({"type": "json_object"}),
++            };
++        }
++        Some(other) => return Err(format!("unsupported responseMimeType {other}")),
++    }
++    if let Some(thinking) = field(config, "thinkingConfig") {
++        reply.thoughts = thinking["includeThoughts"].as_bool().unwrap_or(false);
++        if let Some(level) = field(thinking, "thinkingLevel") {
++            let level = level
++                .as_str()
++                .map(str::to_ascii_lowercase)
++                .filter(|level| ["minimal", "low", "medium", "high"].contains(&level.as_str()))
++                .ok_or("thinkingLevel must be minimal, low, medium, or high")?;
++            chat["reasoning_effort"] = json!(level);
++        } else if let Some(budget) = field(thinking, "thinkingBudget") {
++            match budget.as_i64() {
++                Some(0) => chat["reasoning_effort"] = json!("none"),
++                Some(budget) if budget > 0 => chat["thinking_token_budget"] = json!(budget),
++                Some(_) => {}
++                None => return Err("thinkingBudget must be an integer".into()),
++            }
++        }
++    }
++    Ok(())
++}
++
++/// Raises Chat Completions stream chunks to Gemini chunks. Tool calls arrive as
++/// argument fragments and publish whole with the finish reason.
++pub(crate) struct Stream {
++    model: String,
++    id: String,
++    reply: Reply,
++    calls: BTreeMap<u64, Call>,
++}
++
++#[derive(Default)]
++struct Call {
++    id: Option<String>,
++    name: String,
++    arguments: String,
++}
++
++impl Stream {
++    pub(crate) fn new(model: &str, id: &str, reply: Reply) -> Self {
++        Self {
++            model: model.to_owned(),
++            id: id.to_owned(),
++            reply,
++            calls: BTreeMap::new(),
++        }
++    }
++
++    pub(crate) fn push(&mut self, chunk: &Value) -> Vec<Value> {
++        let mut parts = Vec::new();
++        let mut finish = Value::Null;
++        for choice in chunk["choices"].as_array().into_iter().flatten() {
++            let delta = &choice["delta"];
++            if let Some(thought) = delta["reasoning_content"]
++                .as_str()
++                .filter(|thought| self.reply.thoughts && !thought.is_empty())
++            {
++                parts.push(json!({"thought": true, "text": thought}));
++            }
++            if let Some(text) = delta["content"].as_str().filter(|text| !text.is_empty()) {
++                parts.push(json!({"text": text}));
++            }
++            for call in delta["tool_calls"].as_array().into_iter().flatten() {
++                let index = call["index"].as_u64().unwrap_or(self.calls.len() as u64);
++                let entry = self.calls.entry(index).or_default();
++                if let Some(id) = call["id"].as_str().filter(|id| !id.is_empty()) {
++                    entry.id = Some(id.to_owned());
++                }
++                if let Some(name) = call["function"]["name"]
++                    .as_str()
++                    .filter(|name| !name.is_empty())
++                {
++                    entry.name = name.to_owned();
++                }
++                if let Some(fragment) = call["function"]["arguments"].as_str() {
++                    entry.arguments.push_str(fragment);
++                }
++            }
++            if let Some(reason) = field(choice, "finish_reason").and_then(Value::as_str) {
++                finish = json!(finish_reason(Some(reason)));
++            }
++        }
++        if !finish.is_null() {
++            parts.extend(self.calls.values().map(|call| {
++                let mut function = json!({
++                    "name": call.name,
++                    "args": serde_json::from_str(&call.arguments).unwrap_or_else(|_| json!({})),
++                });
++                if let Some(id) = &call.id {
++                    function["id"] = json!(id);
++                }
++                json!({"functionCall": function})
++            }));
++        }
++        let usage = field(chunk, "usage");
++        if parts.is_empty() && finish.is_null() && usage.is_none() {
++            return Vec::new();
++        }
++        let mut candidate = json!({"content": {"role": "model", "parts": parts}, "index": 0});
++        if !finish.is_null() {
++            candidate["finishReason"] = finish;
++        }
++        let mut value = self.envelope();
++        value["candidates"] = json!([candidate]);
++        if let Some(usage) = usage {
++            value["usageMetadata"] = usage_value(usage);
++        }
++        vec![value]
++    }
++
++    /// Raises one Chat Completions response to a Gemini response, reusing the
++    /// stream path so both spell parts, finish reasons, and usage alike.
++    pub(crate) fn response(model: &str, id: &str, reply: Reply, completion: &Value) -> Value {
++        let choice = &completion["choices"][0];
++        let chunk = json!({
++            "choices": [{"delta": choice["message"], "finish_reason": choice["finish_reason"]}],
++            "usage": completion["usage"],
++        });
++        let mut stream = Self::new(model, id, reply);
++        let parts: Vec<Value> = stream
++            .push(&chunk)
++            .iter()
++            .flat_map(|value| {
++                value["candidates"][0]["content"]["parts"]
++                    .as_array()
++                    .cloned()
++                    .unwrap_or_default()
++            })
++            .collect();
++        let mut value = stream.envelope();
++        value["candidates"] = json!([{
++            "content": {"role": "model", "parts": parts},
++            "finishReason": finish_reason(choice["finish_reason"].as_str()),
++            "index": 0,
++        }]);
++        value["usageMetadata"] = usage_value(&completion["usage"]);
++        value
++    }
++
++    fn envelope(&self) -> Value {
++        json!({"modelVersion": self.model, "responseId": self.id})
++    }
++}
++
++fn finish_reason(reason: Option<&str>) -> &'static str {
++    match reason {
++        Some("length") => "MAX_TOKENS",
++        Some("content_filter") => "SAFETY",
++        Some("stop" | "tool_calls") => "STOP",
++        _ => "OTHER",
++    }
++}
++
++/// Gemini counts reasoning inside the candidate's tokens and reports it apart.
++fn usage_value(usage: &Value) -> Value {
++    let count = |value: &Value| value.as_u64().unwrap_or(0);
++    let prompt = count(&usage["prompt_tokens"]);
++    let completion = count(&usage["completion_tokens"]);
++    let thoughts = count(&usage["completion_tokens_details"]["reasoning_tokens"]).min(completion);
++    json!({
++        "promptTokenCount": prompt,
++        "candidatesTokenCount": completion - thoughts,
++        "thoughtsTokenCount": thoughts,
++        "cachedContentTokenCount": count(&usage["prompt_tokens_details"]["cached_tokens"]),
++        "totalTokenCount": prompt + completion,
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// One Chat Completions usage block.
++    fn usage() -> Value {
++        json!({
++            "prompt_tokens": 10,
++            "completion_tokens": 7,
++            "total_tokens": 17,
++            "prompt_tokens_details": {"cached_tokens": 4},
++            "completion_tokens_details": {"reasoning_tokens": 2},
++        })
++    }
++
++    #[test]
++    fn routes_name_the_three_methods() {
++        assert_eq!(
++            method("/v1beta/models/m:generateContent"),
++            Some(Method::Generate)
++        );
++        assert_eq!(
++            method("/v1beta/models/models/m:streamGenerateContent"),
++            Some(Method::Stream)
++        );
++        assert_eq!(
++            method("/v1beta/models/calibrator:countTokens"),
++            Some(Method::Count)
++        );
++        assert_eq!(method("/v1beta/models/m:embedContent"), None);
++        assert_eq!(method("/v1beta/models/m"), None);
++        assert_eq!(method("/v1/chat/completions"), None);
++        assert!(route("/v1beta/models"));
++        assert!(route("/v1beta/models/m:generateContent"));
++        assert!(!route("/v1/models"));
++        assert!(sse(Some("alt=sse")));
++        assert!(sse(Some("x=1&alt=sse&y=2")));
++        assert!(!sse(Some("alt=json")));
++        assert!(!sse(None));
++    }
++
++    #[test]
++    fn errors_carry_google_status_names() {
++        assert_eq!(
++            error_body(StatusCode::UNAUTHORIZED, "missing or invalid API key"),
++            json!({"error": {"code": 401, "message": "missing or invalid API key", "status": "UNAUTHENTICATED"}})
++        );
++        assert_eq!(
++            error_body(StatusCode::BAD_REQUEST, "x")["error"]["status"],
++            "INVALID_ARGUMENT"
++        );
++        assert_eq!(
++            error_body(StatusCode::TOO_MANY_REQUESTS, "x")["error"]["status"],
++            "RESOURCE_EXHAUSTED"
++        );
++        assert_eq!(
++            error_body(StatusCode::NOT_FOUND, "x")["error"]["status"],
++            "NOT_FOUND"
++        );
++        assert_eq!(
++            error_body(StatusCode::SERVICE_UNAVAILABLE, "x")["error"]["status"],
++            "UNAVAILABLE"
++        );
++        assert_eq!(
++            error_body(StatusCode::INTERNAL_SERVER_ERROR, "x")["error"]["status"],
++            "INTERNAL"
++        );
++    }
++
++    #[test]
++    fn requests_lower_contents_tools_and_generation_settings() {
++        let request = json!({
++            "systemInstruction": "Be brief.",
++            "contents": [
++                {"role": "user", "parts": [
++                    {"text": "Weather in "},
++                    {"text": "Paris?"},
++                    {"inlineData": {"mimeType": "image/png", "data": "AAEC"}},
++                ]},
++                {"role": "model", "parts": [
++                    {"thought": true, "thoughtSignature": "c2ln", "text": "Call the tool."},
++                    {"thoughtSignature": "c2ln"},
++                    {"functionCall": {"id": "call_1", "name": "weather", "args": {"city": "Paris"}}},
++                ]},
++                {"role": "user", "parts": [
++                    {"functionResponse": {"name": "weather", "response": {"output": "18 C"}}},
++                    {"functionResponse": {"name": "radar", "id": "call_9", "response": {"error": "offline"}}},
++                ]},
++            ],
++            "tools": [{"functionDeclarations": [{
++                "name": "weather",
++                "description": "City weather",
++                "parameters": {"type": "OBJECT", "properties": {"city": {"type": "STRING"}}, "required": ["city"]},
++            }]}],
++            "toolConfig": {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["weather"]}},
++            "generationConfig": {
++                "temperature": 0.2, "topP": 0.9, "topK": 40, "maxOutputTokens": 256, "stopSequences": ["END"],
++                "thinkingConfig": {"includeThoughts": true, "thinkingLevel": "low"},
++            },
++        });
++        let (chat, reply) = chat_request("served", false, &request).unwrap();
++        assert_eq!(
++            chat,
++            json!({
++                "model": "served",
++                "stream": false,
++                "messages": [
++                    {"role": "system", "content": "Be brief."},
++                    {"role": "user", "content": [
++                        {"type": "text", "text": "Weather in Paris?"},
++                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAEC"}},
++                    ]},
++                    {"role": "assistant", "content": null, "reasoning_content": "Call the tool.", "tool_calls": [{
++                        "id": "call_1", "type": "function",
++                        "function": {"name": "weather", "arguments": "{\"city\":\"Paris\"}"},
++                    }]},
++                    {"role": "tool", "name": "weather", "is_error": false, "tool_call_id": "call_1", "content": "18 C"},
++                    {"role": "tool", "name": "radar", "is_error": true, "tool_call_id": "call_9", "content": "offline"},
++                ],
++                "tools": [{"type": "function", "function": {
++                    "name": "weather",
++                    "description": "City weather",
++                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
++                }}],
++                "tool_choice": {"type": "function", "function": {"name": "weather"}},
++                "temperature": 0.2,
++                "top_p": 0.9,
++                "top_k": 40,
++                "max_tokens": 256,
++                "stop": ["END"],
++                "reasoning_effort": "low",
++            })
++        );
++        assert_eq!(reply, Reply { thoughts: true });
++    }
++
++    #[test]
++    fn function_responses_without_ids_pair_by_name_then_position() {
++        let (chat, _) = chat_request(
++            "served",
++            false,
++            &json!({"contents": [
++                {"role": "model", "parts": [
++                    {"functionCall": {"name": "clock", "args": {}}},
++                    {"functionCall": {"name": "weather", "args": {}}},
++                ]},
++                {"role": "user", "parts": [
++                    {"functionResponse": {"name": "weather", "response": {"output": "18 C"}}},
++                    {"functionResponse": {"name": "clock", "response": {"output": "12:00"}}},
++                    {"functionResponse": {"name": "radar", "response": {"error": "offline"}}},
++                ]},
++            ]}),
++        )
++        .unwrap();
++        let calls = chat["messages"][0]["tool_calls"].as_array().unwrap();
++        assert_eq!(calls[0]["id"], "call_1");
++        assert_eq!(calls[1]["id"], "call_2");
++        let tools: Vec<&Value> = chat["messages"]
++            .as_array()
++            .unwrap()
++            .iter()
++            .filter(|message| message["role"] == "tool")
++            .collect();
++        assert_eq!(tools[0]["tool_call_id"], "call_2");
++        assert_eq!(tools[1]["tool_call_id"], "call_1");
++        assert!(tools[2].get("tool_call_id").is_none());
++    }
++
++    #[test]
++    fn streaming_requests_ask_for_usage_and_plain_turns_lower_to_text() {
++        let (chat, reply) = chat_request(
++            "served",
++            true,
++            &json!({"contents": {"role": "user", "parts": [{"text": "Hi"}, {"functionResponse": {"name": "f", "response": {"output": {"rows": 3}}}}]}}),
++        )
++        .unwrap();
++        assert_eq!(chat["stream"], true);
++        assert_eq!(chat["stream_options"], json!({"include_usage": true}));
++        assert_eq!(
++            chat["messages"],
++            json!([
++                {"role": "user", "content": "Hi"},
++                {"role": "tool", "name": "f", "is_error": false, "content": "{\"rows\":3}"},
++            ])
++        );
++        assert_eq!(reply, Reply::default());
++        let (chat, _) = chat_request(
++            "served",
++            false,
++            &json!({"contents": [{"role": "model", "parts": [{"text": "Done"}]}]}),
++        )
++        .unwrap();
++        assert_eq!(
++            chat["messages"],
++            json!([{"role": "assistant", "content": "Done"}])
++        );
++    }
++
++    #[test]
++    fn function_results_keep_images_and_every_tool_mode_maps() {
++        let (chat, _) = chat_request(
++            "served",
++            false,
++            &json!({
++                "contents": [{"role": "user", "parts": [{"functionResponse": {"name": "look", "response": {"output": "see"}, "parts": [{"inlineData": {"mimeType": "image/jpeg", "data": "AAEC"}}]}}]}],
++                "tools": [{"functionDeclarations": [{"name": "look"}]}, {"functionDeclarations": [{"name": "fetch", "parametersJsonSchema": {"type": "OBJECT"}}]}],
++                "toolConfig": {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["look", "fetch"]}},
++            }),
++        )
++        .unwrap();
++        assert_eq!(
++            chat["messages"][0]["content"],
++            json!([
++                {"type": "text", "text": "see"},
++                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAEC"}},
++            ])
++        );
++        assert_eq!(chat["tool_choice"], "required");
++        assert_eq!(
++            chat["tools"][1]["function"],
++            json!({"name": "fetch", "parameters": {"type": "object"}})
++        );
++        for (mode, names, expected) in [
++            ("AUTO", json!(null), json!("auto")),
++            ("NONE", json!(null), json!("none")),
++            (
++                "ANY",
++                json!(["one"]),
++                json!({"type": "function", "function": {"name": "one"}}),
++            ),
++            ("ANY", json!(["one", "two"]), json!("required")),
++            ("VALIDATED", json!(null), json!("required")),
++            (
++                "VALIDATED",
++                json!(["one"]),
++                json!({"type": "function", "function": {"name": "one"}}),
++            ),
++        ] {
++            let (chat, _) = chat_request(
++                "served",
++                false,
++                &json!({"contents": [{"role": "user", "parts": [{"text": "Hi"}]}], "toolConfig": {"functionCallingConfig": {"mode": mode, "allowedFunctionNames": names}}}),
++            )
++            .unwrap();
++            assert_eq!(chat["tool_choice"], expected);
++        }
++    }
++
++    #[test]
++    fn json_output_and_thinking_settings_lower() {
++        let (chat, reply) = chat_request(
++            "served",
++            false,
++            &json!({"contents": [{"role": "user", "parts": [{"text": "Hi"}]}], "generationConfig": {
++                "responseMimeType": "application/json",
++                "responseSchema": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"name": {"type": "STRING"}}}},
++                "thinkingConfig": {"thinkingBudget": 0},
++            }}),
++        )
++        .unwrap();
++        assert_eq!(
++            chat["response_format"],
++            json!({"type": "json_schema", "json_schema": {"schema": {
++                "type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}}},
++            }}})
++        );
++        assert_eq!(chat["reasoning_effort"], "none");
++        assert_eq!(reply.thoughts, false);
++        let (chat, _) = chat_request(
++            "served",
++            false,
++            &json!({"contents": [{"role": "user", "parts": [{"text": "Hi"}]}], "generationConfig": {"responseMimeType": "application/json", "thinkingConfig": {"thinkingBudget": 2048}}}),
++        )
++        .unwrap();
++        assert_eq!(chat["response_format"], json!({"type": "json_object"}));
++        assert_eq!(chat["thinking_token_budget"], 2048);
++        let (chat, _) = chat_request(
++            "served",
++            false,
++            &json!({"contents": [{"role": "user", "parts": [{"text": "Hi"}]}], "generationConfig": {"thinkingConfig": {"thinkingBudget": -1}}}),
++        )
++        .unwrap();
++        assert!(chat.get("thinking_token_budget").is_none());
++        assert!(chat.get("reasoning_effort").is_none());
++    }
++
++    #[test]
++    fn unsupported_requests_name_what_was_asked() {
++        let user = json!([{"role": "user", "parts": [{"text": "Hi"}]}]);
++        for (request, expected) in [
++            (
++                json!({"contents": user, "cachedContent": "cachedContents/1"}),
++                "cachedContent is not supported",
++            ),
++            (
++                json!({"contents": user, "tools": [{"googleSearch": {}}]}),
++                "tools.googleSearch is not supported",
++            ),
++            (
++                json!({"contents": user, "generationConfig": {"candidateCount": 2}}),
++                "candidateCount must be 1",
++            ),
++            (
++                json!({"contents": user, "generationConfig": {"responseModalities": ["IMAGE"]}}),
++                "responseModalities supports only TEXT",
++            ),
++            (
++                json!({"contents": user, "generationConfig": {"responseLogprobs": true}}),
++                "responseLogprobs is not supported",
++            ),
++            (
++                json!({"contents": user, "generationConfig": {"responseMimeType": "audio/wav"}}),
++                "unsupported responseMimeType",
++            ),
++            (
++                json!({"contents": user, "generationConfig": {"thinkingConfig": {"thinkingLevel": "extreme"}}}),
++                "thinkingLevel must be",
++            ),
++            (
++                json!({"contents": user, "toolConfig": {"functionCallingConfig": {"mode": "MODE"}}}),
++                "unsupported function calling mode",
++            ),
++            (
++                json!({"contents": [{"role": "assistant", "parts": [{"text": "Hi"}]}]}),
++                "contents roles must be user or model",
++            ),
++            (
++                json!({"contents": [{"role": "user", "parts": [{"text": "Hi"}, {"functionCall": {"name": "f"}}]}]}),
++                UNSUPPORTED_PART,
++            ),
++            (
++                json!({"contents": [{"role": "user", "parts": [{"text": "Hi"}, {"fileData": {"fileUri": "gs://x"}}]}]}),
++                UNSUPPORTED_PART,
++            ),
++            (
++                json!({"contents": [{"role": "model", "parts": [{"functionCall": {"name": "f", "args": 3}}]}]}),
++                "functionCall.args must be a JSON object",
++            ),
++            (
++                json!({"contents": [{"role": "user", "parts": [{"functionResponse": {"response": {"output": "x"}}}]}]}),
++                "name must be a string",
++            ),
++            (
++                json!({"contents": []}),
++                "contents must hold at least one Content",
++            ),
++        ] {
++            let error = chat_request("served", false, &request).unwrap_err();
++            assert!(error.contains(expected), "{error:?} lacks {expected:?}");
++        }
++    }
++
++    #[test]
++    fn responses_raise_message_tool_calls_and_usage() {
++        let completion = json!({
++            "id": "chatcmpl-1",
++            "choices": [{"index": 0, "message": {
++                "role": "assistant",
++                "reasoning_content": "Think",
++                "content": null,
++                "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "weather", "arguments": "{\"city\":\"Paris\"}"}}],
++            }, "finish_reason": "tool_calls"}],
++            "usage": usage(),
++        });
++        let response = Stream::response(
++            "served",
++            "chatcmpl-1",
++            Reply { thoughts: true },
++            &completion,
++        );
++        assert_eq!(
++            response,
++            json!({
++                "modelVersion": "served",
++                "responseId": "chatcmpl-1",
++                "candidates": [{"content": {"role": "model", "parts": [
++                    {"thought": true, "text": "Think"},
++                    {"functionCall": {"name": "weather", "args": {"city": "Paris"}, "id": "call_1"}},
++                ]}, "finishReason": "STOP", "index": 0}],
++                "usageMetadata": {
++                    "promptTokenCount": 10, "candidatesTokenCount": 5, "thoughtsTokenCount": 2,
++                    "cachedContentTokenCount": 4, "totalTokenCount": 17,
++                },
++            })
++        );
++        let hidden = Stream::response("served", "chatcmpl-1", Reply::default(), &completion);
++        assert_eq!(
++            hidden["candidates"][0]["content"]["parts"]
++                .as_array()
++                .unwrap()
++                .len(),
++            1
++        );
++        let cut = Stream::response(
++            "served",
++            "x",
++            Reply { thoughts: true },
++            &json!({"choices": [{"message": {"role": "assistant", "content": "Par"}, "finish_reason": "length"}], "usage": usage()}),
++        );
++        assert_eq!(cut["candidates"][0]["finishReason"], "MAX_TOKENS");
++        assert_eq!(
++            cut["candidates"][0]["content"]["parts"],
++            json!([{"text": "Par"}])
++        );
++    }
++
++    #[test]
++    fn stream_chunks_raise_text_thoughts_tools_finish_and_usage() {
++        let mut stream = Stream::new("served", "chatcmpl-2", Reply { thoughts: true });
++        let role = json!({"choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}], "usage": null});
++        assert!(stream.push(&role).is_empty());
++        let thought = stream.push(&json!({"choices": [{"index": 0, "delta": {"reasoning_content": "Think"}, "finish_reason": null}]}));
++        assert_eq!(
++            thought[0]["candidates"][0]["content"]["parts"],
++            json!([{"thought": true, "text": "Think"}])
++        );
++        assert_eq!(thought[0]["modelVersion"], "served");
++        assert_eq!(thought[0]["responseId"], "chatcmpl-2");
++        assert!(thought[0]["candidates"][0].get("finishReason").is_none());
++        let text = stream.push(
++            &json!({"choices": [{"index": 0, "delta": {"content": "Hel"}, "finish_reason": null}]}),
++        );
++        assert_eq!(
++            text[0]["candidates"][0]["content"]["parts"],
++            json!([{"text": "Hel"}])
++        );
++        assert!(stream.push(&json!({"choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": null}]})).is_empty());
++        for call in [
++            json!({"index": 0, "id": "call_a", "type": "function", "function": {"name": "weather", "arguments": ""}}),
++            json!({"index": 0, "function": {"arguments": "{\"city\":"}}),
++            json!({"index": 0, "function": {"arguments": "\"Paris\"}"}}),
++            json!({"index": 1, "id": "call_b", "type": "function", "function": {"name": "clock", "arguments": "{}"}}),
++        ] {
++            assert!(stream.push(&json!({"choices": [{"index": 0, "delta": {"tool_calls": [call]}, "finish_reason": null}]})).is_empty());
++        }
++        let finish = stream
++            .push(&json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}));
++        assert_eq!(
++            finish,
++            vec![json!({
++                "modelVersion": "served", "responseId": "chatcmpl-2",
++                "candidates": [{"content": {"role": "model", "parts": [
++                    {"functionCall": {"name": "weather", "args": {"city": "Paris"}, "id": "call_a"}},
++                    {"functionCall": {"name": "clock", "args": {}, "id": "call_b"}},
++                ]}, "finishReason": "STOP", "index": 0}],
++            })]
++        );
++        let billed = stream.push(&json!({"choices": [], "usage": usage()}));
++        assert_eq!(
++            billed,
++            vec![json!({
++                "modelVersion": "served", "responseId": "chatcmpl-2",
++                "candidates": [{"content": {"role": "model", "parts": []}, "index": 0}],
++                "usageMetadata": {
++                    "promptTokenCount": 10, "candidatesTokenCount": 5, "thoughtsTokenCount": 2,
++                    "cachedContentTokenCount": 4, "totalTokenCount": 17,
++                },
++            })]
++        );
++        assert!(stream.push(&Value::Null).is_empty());
++        let mut hidden = Stream::new("served", "chatcmpl-3", Reply::default());
++        let chunk = hidden.push(&json!({"choices": [{"index": 0, "delta": {"reasoning_content": "Think", "content": "Yes"}, "finish_reason": null}]}));
++        assert_eq!(
++            chunk[0]["candidates"][0]["content"]["parts"],
++            json!([{"text": "Yes"}])
++        );
++    }
++}
+diff --git a/helios/src/server/protocol/mod.rs b/helios/src/server/protocol/mod.rs
+index a053e91a..ca3c92fd 100644
+--- a/helios/src/server/protocol/mod.rs
++++ b/helios/src/server/protocol/mod.rs
+@@ -9,6 +9,7 @@
+ mod decode;
+ pub(in crate::server) mod decisions;
+ mod encode;
++pub(in crate::server) mod gemini;
+ use super::{inference, observation::ObservationOptions};
+ pub(super) use decode::{attach_raw_strict_tool_parameters, decode};
+ pub(super) use encode::{Encoder, Frame, PromptUsage};
+-- 
+2.34.1
+
