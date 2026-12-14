@@ -737,6 +737,7 @@ impl OrbitPush {
             host: "127.0.0.1".parse().unwrap(),
             port: 8000,
             served_model_name: None,
+            served_model_aliases: Vec::new(),
             core_parameter: Vec::new(),
             no_advertise: false,
             roce_ring: self.roce_ring,
@@ -863,6 +864,11 @@ pub struct OrbitRun {
     #[arg(long, value_name = "ALIAS", value_parser = served_model_name, help_heading = "Serving options")]
     pub served_model_name: Option<String>,
 
+    /// Extra serving aliases (repeatable); every alias resolves to the loaded model
+    /// while the advertised name stays the first --served-model-name or the canonical ID.
+    #[arg(long = "served-model-alias", value_name = "ALIAS", value_parser = served_model_name, help_heading = "Serving options")]
+    pub served_model_aliases: Vec<String>,
+
     /// Override the default value of a core-declared parameter for requests that omit it (repeatable; last wins).
     #[arg(
         long,
@@ -942,6 +948,9 @@ impl OrbitRun {
         if let Some(name) = &self.served_model_name {
             options.extend(["--served-model-name".into(), name.clone()]);
         }
+        for alias in &self.served_model_aliases {
+            options.extend(["--served-model-alias".into(), alias.clone()]);
+        }
         for (name, value) in core_parameter_map(&self.core_parameter) {
             options.extend(["--core-parameter".into(), format!("{name}={value}")]);
         }
@@ -981,6 +990,7 @@ impl OrbitRun {
             host: self.host.unwrap_or_else(|| "127.0.0.1".parse().unwrap()),
             port: self.port.unwrap_or(8000),
             served_model_name: self.served_model_name.clone(),
+            served_model_aliases: self.served_model_aliases.clone(),
             core_parameter: self.core_parameter.clone(),
             no_advertise: self.no_advertise,
             roce_ring: self.roce_ring,
@@ -1059,6 +1069,11 @@ pub struct Run {
     /// Replace the core's serving alias; the canonical model ID remains accepted.
     #[arg(long, value_name = "ALIAS", value_parser = served_model_name, help_heading = "Serving options")]
     pub served_model_name: Option<String>,
+
+    /// Extra serving aliases (repeatable); every alias resolves to the loaded model
+    /// while the advertised name stays the first --served-model-name or the canonical ID.
+    #[arg(long = "served-model-alias", value_name = "ALIAS", value_parser = served_model_name, help_heading = "Serving options")]
+    pub served_model_aliases: Vec<String>,
 
     /// Override the default value of a core-declared parameter for requests that omit it (repeatable; last wins).
     #[arg(
