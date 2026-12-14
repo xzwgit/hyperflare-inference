@@ -737,6 +737,7 @@ impl OrbitPush {
             host: "127.0.0.1".parse().unwrap(),
             port: 8000,
             served_model_name: None,
+            served_model_aliases: Vec::new(),
             no_advertise: false,
             roce_ring: self.roce_ring,
             roce_chain: self.roce_chain,
@@ -862,6 +863,11 @@ pub struct OrbitRun {
     #[arg(long, value_name = "ALIAS", value_parser = served_model_name, help_heading = "Serving options")]
     pub served_model_name: Option<String>,
 
+    /// Extra serving aliases (repeatable); every alias resolves to the loaded model
+    /// while the advertised name stays the first --served-model-name or the canonical ID.
+    #[arg(long = "served-model-alias", value_name = "ALIAS", value_parser = served_model_name, help_heading = "Serving options")]
+    pub served_model_aliases: Vec<String>,
+
     /// Do not advertise rank zero's HTTP server over mDNS; a non-loopback --host is
     /// advertised unless rank zero's server.advertise is false.
     #[arg(long, help_heading = "Serving options")]
@@ -931,6 +937,9 @@ impl OrbitRun {
         if let Some(name) = &self.served_model_name {
             options.extend(["--served-model-name".into(), name.clone()]);
         }
+        for alias in &self.served_model_aliases {
+            options.extend(["--served-model-alias".into(), alias.clone()]);
+        }
         if self.no_advertise {
             options.push("--no-advertise".into());
         }
@@ -967,6 +976,7 @@ impl OrbitRun {
             host: self.host.unwrap_or_else(|| "127.0.0.1".parse().unwrap()),
             port: self.port.unwrap_or(8000),
             served_model_name: self.served_model_name.clone(),
+            served_model_aliases: self.served_model_aliases.clone(),
             no_advertise: self.no_advertise,
             roce_ring: self.roce_ring,
             roce_chain: self.roce_chain,
@@ -1044,6 +1054,11 @@ pub struct Run {
     /// Replace the core's serving alias; the canonical model ID remains accepted.
     #[arg(long, value_name = "ALIAS", value_parser = served_model_name, help_heading = "Serving options")]
     pub served_model_name: Option<String>,
+
+    /// Extra serving aliases (repeatable); every alias resolves to the loaded model
+    /// while the advertised name stays the first --served-model-name or the canonical ID.
+    #[arg(long = "served-model-alias", value_name = "ALIAS", value_parser = served_model_name, help_heading = "Serving options")]
+    pub served_model_aliases: Vec<String>,
 
     /// Do not advertise the HTTP server over mDNS; a non-loopback --host is advertised
     /// unless server.advertise is false.

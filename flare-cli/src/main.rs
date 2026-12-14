@@ -450,8 +450,10 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             config["wake_on_request_from_config"] = true.into();
         }
     }
-    if let Some(name) = args.served_model_name {
-        config["served_names"] = serde_json::json!([name]);
+    let mut served_names: Vec<String> = args.served_model_name.into_iter().collect();
+    served_names.extend(args.served_model_aliases);
+    if !served_names.is_empty() {
+        config["served_names"] = serde_json::json!(served_names);
     }
     config["api_key"] = key.into();
     config["thinking_token_budget"] = serde_json::json!(configuration.thinking_token_budget());
