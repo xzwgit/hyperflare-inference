@@ -127,7 +127,10 @@ jobs:
           cargo test --locked --release --manifest-path helios/Cargo.toml --features runtime-core,server --lib -- \
             --test-threads=1 \
             async_transfer::worker::cuda_tests \
-            runtime_core::payload::tests
+            runtime_core::payload::tests \
+            runtime_core::sleep::tests \
+            execution::transport::confidence_tests::video_nv12_graph_encodes_on_gpu_and_muxes_with_coemitted_audio \
+            offload::transfer::gpu_codec::imp::tests::live_cuda_gpu_codec_sleep_release_and_wake_reallocate_round_trips_bit_exact
           cargo test --locked --release --manifest-path helios/Cargo.toml --features runtime-core,server --lib -- \
             --ignored --exact --test-threads=1 \
             cuda::tests::host_registration_unregisters_when_dropped_on_another_thread \
@@ -242,13 +245,14 @@ jobs:
           sudo prlimit --pid $$ --memlock=67108864:67108864
           cargo test --locked --release --manifest-path helios/Cargo.toml --features runtime-core,server --lib -- \
             --ignored --exact --test-threads=1 \
-            offload::transfer::tests::split_pools_cost_each_device_its_part_and_round_trip_units
+            offload::transfer::tests::split_pools_cost_each_device_its_part_and_round_trip_units \
+            execution::threaded::cuda_tests::two_gpu_reclaimed_kv_masking_cuda_tests::two_gpu_local_threaded_and_parallel_mask_0xff_reclaimed_kv_pages_in_place
       - name: Run Python 2-GPU TP CUDA tests
         env:
           CUDA_VISIBLE_DEVICES: "0,1"
           FLARE_RUN_CUDA_TESTS: "1"
           FLARE_RUN_TP_CUDA_TESTS: "1"
         run: |
-          .venv/bin/python -m pytest tests/preparation/test_peer_storage_cuda.py -q
+          .venv/bin/python -m pytest tests/preparation/test_peer_storage_cuda.py tests/preparation/test_peer_slab_cuda.py -q
           .venv/bin/python -m pytest tests/direct/test_startup_tuning_cuda.py -k "[2]" -q
           .venv/bin/torchrun --standalone --nproc_per_node=2 -m pytest tests/preparation/test_staged_compilation.py -k test_staged_compilation_tp2_distributed -q

@@ -80,7 +80,11 @@ live ranges. Entering `CoreStorage` binds
 `b12x._lib.device_constants.persistent_constant_allocator` (when present) to
 route immutable b12x device constants into persistent VMM storage
 (`persistent_empty`), clearing the scope before unmapping in
-`CoreStorage.close()`. Callers with asymmetric auxiliary-stream forks may pass
+`CoreStorage.close()`. Recipes that allocate many small symmetric peer-IPC
+buffers on tight-VRAM topologies may pack them into a single VMM granule via
+`PeerSlab` (`ignition/preparation/peer_storage.py`), either carving explicit
+`PeerSlabSlice` views or passing the slab directly as an `ipc=` provider, and
+wrap raw device byte buffers with `CudaByteBufferView`. Callers with asymmetric auxiliary-stream forks may pass
 a `compile_options` override (for example, `{'reorder_for_peak_memory': False}`)
 through `capture_forwards` to `ForwardCache`, merging over defaults without
 mutating them.
@@ -215,6 +219,20 @@ across TP ranks; uncompiled forwards follow in catalog order). Escaping values
 belong in explicit storage, and pools, kernel owners, graph executables, and
 library allocations must survive drain.
 
+Graphs returned by `capture_forwards` on the same `(device, stream)` share a
+process-local cuBLAS/cuBLASLt workspace lifetime group (direct `capture_graph()`
+and raw `torch.cuda.CUDAGraph` captures outside `capture_forwards` are not
+tracked). Reset sibling graphs together via `reset_captured_graphs(...)` (or
+`close_captured_graphs(...)`), or isolate independent capture groups with
+`isolated_capture_stream(...)`; resetting a subset while live siblings remain
+raises `RuntimeError`, and once a shared stream is
+invalidated by reset or un-reset sibling garbage collection, surviving
+`graph.replay()` calls and new captures on that stream fail closed with
+`RuntimeError` until all siblings on that stream are torn down. If a multi-graph
+capture fails on a stream that already holds live siblings, partially captured
+graphs are retained as orphans (blocking stream destruction) until the surviving
+group tears down.
+
 Every serving graph writes scratch before reading it; export zeros disposable
 storage and omits preparation contents. Derive constants from geometry, rewrite
 them per graph, or store them persistently, and validate native replay with
@@ -247,6 +265,30 @@ Mutable allocations that must outlive an enclosing `CoreStorage.transient()`
 scope (such as `RecordedPreparationSession.tune()` finalization and retained
 scratch) allocate inside `CoreStorage.retained_storage()`, which routes them to
 a distinct core-backed preparation pool registered with `CoreStorage`.
+
+For tight-VRAM exports where resident weights approach GPU capacity:
+- `Recipe.host_offload_bytes(world_size)` subtracts per-rank weights parked in
+  device-visible host memory from `Recipe.base_weights_bytes()` (clamped at `0`).
+- `ScratchPool.retire(discard_unbacked=True)` runs GC, frees all-inactive
+  unbacked segments at zero VRAM cost via `empty_cache()`, and only remaps
+  remaining live segments; calling `ScratchPool.retire()` without
+  `discard_unbacked=True` raises `RuntimeError` while backing is released (and
+  both paths re-raise any sticky `storage.error`). `ScratchPool.materialize()`
+  reconciles against segments still owned by the pool before remapping, forwards
+  `gpudirect`, and synchronizes after async zeroing.
+- `set_declaration_pool(examples, pool, exclude_prefixes=())`,
+  `flush_declaration_pool(examples, next_pool=..., retire=...)`, and
+  `retire_declaration_pools(examples)` route declaration tensors into
+  explicitly flushed and retired `ScratchPool` instances at phase boundaries
+  (passing `pool=None` unbinds future allocations while retaining prior pools
+  for `retire_declaration_pools()`).
+- `worker_device_bytes_override(nbytes)` and `tuning_growth_bytes_override(nbytes)`
+  scope tighter per-worker and tuning-growth estimates without changing defaults.
+- `RecordedPreparationSession.add_auxiliary_streams(streams)` registers extra
+  side streams for cuBLAS workspace seeding outside transient pools, and
+  `set_graph_instantiation_flags(graph, flags)` / `graph_instantiation_flags(graph)`
+  manage validated CUDA graph instantiation flag overrides on recorded retained
+  graph templates.
 
 ## Tensor-parallel compilation
 

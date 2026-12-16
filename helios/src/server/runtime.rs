@@ -7,14 +7,17 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     sync::{
-        Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
 };
 
 use tokio::sync::{mpsc as async_mpsc, oneshot};
+
+#[cfg(all(feature = "runtime-core", target_os = "linux"))]
+mod cost_cache;
 
 use crate::{
     AdmissionError, Error, ExecutionError, Failure, Result, Shutdown,
@@ -24,8 +27,10 @@ use crate::{
     scheduler::{
         RequestHandle, RequestPhase, RequestScheduler, RequestSpec, ScheduledPlan, ScheduledStep,
     },
+    server::metrics::FinishReason,
 };
 
+#[derive(Clone)]
 pub struct Prompt {
     pub tokens: Vec<u32>,
     /// Sorted token counts of exact rendered message prefixes.
@@ -40,12 +45,12 @@ pub struct Prompt {
     pub stop_sequences: Vec<Vec<u32>>,
     pub stop_strings: Vec<String>,
     pub grammar: Option<crate::grammar::RequestGrammar>,
-    /// Output framing used to track open reasoning while `grammar` is active.
-    pub grammar_reasoning: Option<crate::output::OutputConfig>,
     /// Lazy O(1) TMLv0 frame-protocol guard for unconstrained TMLv0 requests.
     pub(crate) tml_guard: Option<crate::output::tml::TmlFrameGuard>,
     /// Generate through end-of-sequence tokens until the output limit, as vLLM's `ignore_eos`.
     pub ignore_eos: bool,
+    /// Optional namespace key isolating prefix-cache reuse between requests, as vLLM's `cache_salt`.
+    pub cache_salt: Option<String>,
     pub logprobs: bool,
     pub logprob_token_ids: Vec<u32>,
     pub prompt_logprobs: bool,
@@ -65,7 +70,33 @@ pub struct ReasoningCut {
     pub output: Option<crate::output::OutputConfig>,
 }
 
+fn fanout_prompt_hash(prompt: &Prompt) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    prompt.tokens.hash(&mut hasher);
+    prompt.conditioning.len().hash(&mut hasher);
+    for event in &prompt.conditioning {
+        event.position.hash(&mut hasher);
+        event.identity.hash(&mut hasher);
+    }
+    prompt.core_parameters.len().hash(&mut hasher);
+    for (name, value) in &prompt.core_parameters {
+        name.hash(&mut hasher);
+        let bits = if *value == 0.0 {
+            0.0f32.to_bits()
+        } else {
+            value.to_bits()
+        };
+        bits.hash(&mut hasher);
+    }
+    prompt.cache_salt().hash(&mut hasher);
+    hasher.finish()
+}
+
 impl Prompt {
+    pub(crate) fn cache_salt(&self) -> Option<&str> {
+        self.cache_salt.as_deref().filter(|s| !s.is_empty())
+    }
     fn output_event_capacity(&self, minimum: usize, observed: bool) -> Result<usize> {
         // Each generated token produces at most one presentation event and one
         // optional observation. A reasoning cut's forced tokens are part of `after`.
@@ -87,6 +118,15 @@ impl Prompt {
             })?;
         Ok(events)
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RequestTimings {
+    pub first_step_ns: Option<u64>,
+    pub first_token_ns: Option<u64>,
+    pub last_token_ns: Option<u64>,
+    pub offered_drafts: u64,
+    pub accepted_drafts: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -118,12 +158,17 @@ const OUTCOME_COMPLETED: u8 = 3;
 const OUTCOME_CANCELLED: u8 = 4;
 const OUTCOME_FAILED: u8 = 5;
 
+struct DeliveryState {
+    outcome: AtomicU8,
+    completion: OnceLock<(RequestTimings, FinishReason)>,
+}
+
 /// Atomic outcome state shared between the model worker (`Incoming`) and the
 /// response consumer (`Generation`). Each request increments at most one of
 /// `completed`, `cancelled`, or `failed` without decrementing counters.
 #[derive(Clone)]
 struct RequestOutcome {
-    state: Arc<AtomicU8>,
+    state: Arc<DeliveryState>,
     metrics: Arc<super::metrics::Metrics>,
     /// When true, normal worker completion parks in `OUTCOME_GENERATED` until
     /// the response consumer confirms output processing succeeded, rejects
@@ -134,24 +179,27 @@ struct RequestOutcome {
 impl RequestOutcome {
     fn new(metrics: Arc<super::metrics::Metrics>, defer_completion: bool) -> Self {
         Self {
-            state: Arc::new(AtomicU8::new(OUTCOME_PENDING)),
+            state: Arc::new(DeliveryState {
+                outcome: AtomicU8::new(OUTCOME_PENDING),
+                completion: OnceLock::new(),
+            }),
             metrics,
             defer_completion,
         }
     }
 
-    fn transition<'a>(&'a self, next: impl Fn(u8) -> Option<(u8, Option<&'a AtomicU64>)>) {
-        let mut current = self.state.load(Ordering::Acquire);
-        while let Some((target, counter)) = next(current) {
-            match self.state.compare_exchange_weak(
+    fn transition(&self, next: impl Fn(u8) -> Option<(u8, Option<FinishReason>)>) {
+        let mut current = self.state.outcome.load(Ordering::Acquire);
+        while let Some((target, reason)) = next(current) {
+            match self.state.outcome.compare_exchange_weak(
                 current,
                 target,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    if let Some(counter) = counter {
-                        counter.fetch_add(1, Ordering::Relaxed);
+                    if let Some(reason) = reason {
+                        self.metrics.finish_request(reason);
                     }
                     return;
                 }
@@ -160,23 +208,20 @@ impl RequestOutcome {
         }
     }
 
-    fn record_generated(&self) {
+    fn record_generated(&self, reason: FinishReason) {
         self.transition(|current| match current {
             OUTCOME_PENDING if self.defer_completion => Some((OUTCOME_GENERATED, None)),
-            OUTCOME_PENDING => Some((OUTCOME_COMPLETED, Some(&self.metrics.completed))),
             OUTCOME_READER_DROPPED if self.defer_completion => {
-                Some((OUTCOME_CANCELLED, Some(&self.metrics.cancelled)))
+                Some((OUTCOME_CANCELLED, Some(FinishReason::Abort)))
             }
-            OUTCOME_READER_DROPPED => Some((OUTCOME_COMPLETED, Some(&self.metrics.completed))),
+            OUTCOME_PENDING | OUTCOME_READER_DROPPED => Some((OUTCOME_COMPLETED, Some(reason))),
             _ => None,
         });
     }
 
-    fn record_completed(&self) {
+    fn record_completed(&self, reason: FinishReason) {
         self.transition(|current| match current {
-            OUTCOME_PENDING | OUTCOME_GENERATED => {
-                Some((OUTCOME_COMPLETED, Some(&self.metrics.completed)))
-            }
+            OUTCOME_PENDING | OUTCOME_GENERATED => Some((OUTCOME_COMPLETED, Some(reason))),
             _ => None,
         });
     }
@@ -184,7 +229,7 @@ impl RequestOutcome {
     fn record_cancelled(&self) {
         self.transition(|current| match current {
             OUTCOME_PENDING | OUTCOME_READER_DROPPED => {
-                Some((OUTCOME_CANCELLED, Some(&self.metrics.cancelled)))
+                Some((OUTCOME_CANCELLED, Some(FinishReason::Abort)))
             }
             _ => None,
         });
@@ -193,7 +238,7 @@ impl RequestOutcome {
     fn record_failed(&self) {
         self.transition(|current| match current {
             OUTCOME_PENDING | OUTCOME_GENERATED | OUTCOME_READER_DROPPED => {
-                Some((OUTCOME_FAILED, Some(&self.metrics.failed)))
+                Some((OUTCOME_FAILED, Some(FinishReason::Error)))
             }
             _ => None,
         });
@@ -202,10 +247,10 @@ impl RequestOutcome {
     fn on_reader_drop(&self) {
         self.transition(|current| match current {
             OUTCOME_PENDING => Some((OUTCOME_READER_DROPPED, None)),
-            // Deferred consumers explicitly call `complete_output()` on validated
-            // delivery; dropping in `OUTCOME_GENERATED` means the response was
+            // Deferred consumers confirm validated delivery explicitly;
+            // dropping in `OUTCOME_GENERATED` means the response was
             // aborted or disconnected before validation.
-            OUTCOME_GENERATED => Some((OUTCOME_CANCELLED, Some(&self.metrics.cancelled))),
+            OUTCOME_GENERATED => Some((OUTCOME_CANCELLED, Some(FinishReason::Abort))),
             _ => None,
         });
     }
@@ -217,6 +262,7 @@ pub struct Generation {
     // releases them. GPU request slots and cache pages have a separate lifetime.
     _capacity: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     admission: oneshot::Receiver<Result<()>>,
+    admission_resolved: bool,
     /// Completes before stop matching or decoding can hide the first token,
     /// carrying the request's finalized reused prompt token count.
     first_token: Option<oneshot::Receiver<Result<u64>>>,
@@ -241,11 +287,22 @@ pub(super) async fn await_admission(generations: &mut [Generation]) -> Result<()
             {
                 return Poll::Ready(Err(error));
             }
-            match Pin::new(&mut generation.admission).poll(cx) {
-                Poll::Ready(Ok(Ok(()))) => admitted = true,
-                Poll::Ready(Ok(Err(error))) => return Poll::Ready(Err(error)),
-                Poll::Ready(Err(_)) => return Poll::Ready(Err(generation.failure())),
-                Poll::Pending => {}
+            if !generation.admission_resolved {
+                match Pin::new(&mut generation.admission).poll(cx) {
+                    Poll::Ready(Ok(Ok(()))) => {
+                        generation.admission_resolved = true;
+                        admitted = true;
+                    }
+                    Poll::Ready(Ok(Err(error))) => {
+                        generation.admission_resolved = true;
+                        return Poll::Ready(Err(error));
+                    }
+                    Poll::Ready(Err(_)) => {
+                        generation.admission_resolved = true;
+                        return Poll::Ready(Err(generation.failure()));
+                    }
+                    Poll::Pending => {}
+                }
             }
         }
         if admitted {
@@ -262,8 +319,24 @@ impl Generation {
         self.cancelled.store(true, Ordering::Release);
     }
 
+    /// Scoring consumers validate the native output without a protocol encoder.
     pub(super) fn complete_output(&self) {
-        self.outcome.record_completed();
+        let &(_, reason) = self
+            .outcome
+            .state
+            .completion
+            .get()
+            .expect("validated worker completion");
+        self.outcome.record_completed(reason);
+    }
+
+    pub(super) fn complete_response(&self, termination: crate::output::Termination, tool_calls: bool) {
+        let reason = if tool_calls {
+            FinishReason::ToolCalls
+        } else {
+            termination.into()
+        };
+        self.outcome.record_completed(reason);
     }
 
     pub(super) fn fail_output(&self) {
@@ -273,15 +346,66 @@ impl Generation {
         self.cancel();
     }
 
-    pub(super) async fn wait_for_first_token(&mut self) -> Result<u64> {
-        match self.first_token.take() {
-            Some(receiver) => receiver.await.unwrap_or_else(|_| Err(self.failure())),
-            None => Ok(0),
+    /// Polls worker admission without consuming output events and without
+    /// re-polling a resolved oneshot receiver.
+    pub(super) fn poll_admitted(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<bool> {
+        use std::{future::Future, pin::Pin, task::Poll};
+        if self.admission_resolved {
+            return Poll::Ready(false);
         }
+        match Pin::new(&mut self.admission).poll(cx) {
+            Poll::Ready(result) => {
+                self.admission_resolved = true;
+                Poll::Ready(matches!(result, Ok(Ok(()))))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    pub(super) async fn wait_for_first_token_with_admission<F>(
+        &mut self,
+        mut on_admitted: F,
+    ) -> Result<u64>
+    where
+        F: FnMut(),
+    {
+        use std::{future::Future, pin::Pin, task::Poll};
+        let mut receiver = self.first_token.take();
+        std::future::poll_fn(|cx| {
+            if matches!(self.poll_admitted(cx), Poll::Ready(true)) {
+                on_admitted();
+            }
+            match receiver.as_mut() {
+                Some(rx) => match Pin::new(rx).poll(cx) {
+                    Poll::Ready(result) => {
+                        receiver = None;
+                        if matches!(self.poll_admitted(cx), Poll::Ready(true)) {
+                            on_admitted();
+                        }
+                        Poll::Ready(result.unwrap_or_else(|_| Err(self.failure())))
+                    }
+                    Poll::Pending => Poll::Pending,
+                },
+                None => Poll::Ready(Ok(0)),
+            }
+        })
+        .await
     }
 
     pub(super) fn has_pending_first_token(&self) -> bool {
         self.first_token.is_some()
+    }
+
+    pub(super) fn request_timings(&self) -> RequestTimings {
+        self.outcome
+            .state
+            .completion
+            .get()
+            .map(|c| c.0)
+            .unwrap_or_default()
     }
 
     pub(super) fn take_reused_prompt_tokens(&mut self) -> Option<u64> {
@@ -332,6 +456,8 @@ struct Incoming {
     outcome: RequestOutcome,
     metrics: Arc<super::metrics::Metrics>,
     observation: Option<bool>,
+    // The worker owns these counters across requeues. Publish only the final snapshot.
+    timings: std::cell::Cell<RequestTimings>,
     /// Consult the host prefix store at admission; cleared after a failed restore.
     host_lookup: bool,
     /// Admitted once already, so the admission counter is not advanced again.
@@ -353,15 +479,13 @@ struct Incoming {
     host_lookup_outcome: Option<crate::offload::LookupOutcome>,
     pool_plan: Option<crate::scheduler::AdmissionPlan>,
     restore_wait: RestoreWait,
-    /// Device grammar-enforcement mode when `prompt.grammar` is present.
-    /// `None` derives the initial mode from `prompt.grammar_reasoning`;
-    /// `Some(true)` validates reasoning tokens on the host so speculation and
-    /// two-frame pipelining stay enabled; `Some(false)` enforces masks on GPU.
-    grammar_reasoning_mode: Option<bool>,
     /// Single-step vocabulary bitmask requested by `prompt.tml_guard` after a
     /// multi-token header/protocol violation. Consumed on the next generated token
     /// so the request immediately returns to unconstrained pipelined decoding.
     one_shot_mask: Option<Vec<i32>>,
+    /// Non-empty when this request is the prefill leader for an intra-batch
+    /// shared-prompt fan-out group. Cleared once its prompt-end state is ready.
+    fanout_leader: Option<u64>,
 }
 
 /// Reason an [`Incoming`] request is parked until admission can make progress.
@@ -372,14 +496,21 @@ enum AdmissionBlock {
     /// Waiting on a host-store inbound restore slot; wakes only on `StoreEvent::Fetched`,
     /// restore-wait deadline expiry, or pool-lookup completion.
     StoreInbound,
+    /// Waiting for an intra-batch shared-prompt leader to finish prompt preparation
+    /// and publish its prompt-end checkpoint before admitting into `Restore`.
+    GroupLeader(u64),
 }
 
 impl AdmissionBlock {
     fn is_blocked(self, resources: (crate::cache::Fence, usize, usize, usize)) -> bool {
         match self {
             Self::Capacity(saved) => saved == resources,
-            Self::StoreInbound => true,
+            Self::StoreInbound | Self::GroupLeader(_) => true,
         }
+    }
+
+    fn is_resource_pressure(self) -> bool {
+        matches!(self, Self::Capacity(_) | Self::StoreInbound)
     }
 }
 
@@ -510,40 +641,51 @@ impl Drop for Incoming {
 }
 
 impl Incoming {
-    fn speculative_grammar_reasoning(&self) -> bool {
-        self.prompt.grammar.is_some()
-            && self.grammar_reasoning_mode.unwrap_or_else(|| {
-                self.prompt.grammar_reasoning.as_ref().is_some_and(|out| {
-                    out.content.start == crate::output::tagged::OutputStart::Reasoning
-                })
-            })
+    fn record_submission(&self, at_ns: u64) {
+        let mut timings = self.timings.get();
+        if timings.first_step_ns.is_none() {
+            timings.first_step_ns = Some(at_ns);
+            self.timings.set(timings);
+        }
     }
 
-    fn allow_reasoning_reentry(&self) -> bool {
-        self.prompt.grammar.is_some()
-            && self.prompt.grammar_reasoning.as_ref().is_some_and(|out| {
-                matches!(
-                    out.syntax.tools.as_ref().map(|t| t.kind),
-                    Some(
-                        crate::model::contract::ToolParserKind::Atem
-                            | crate::model::contract::ToolParserKind::TmlJson
-                    )
-                )
-            })
+    fn clear_pre_token_submission(&self) {
+        let mut timings = self.timings.get();
+        if timings.first_token_ns.is_none() {
+            timings.first_step_ns = None;
+            self.timings.set(timings);
+        }
     }
 
-    fn spec(&self, speculative: bool) -> RequestSpec {
+    fn record_generated(&self, at_ns: u64) {
+        let mut timings = self.timings.get();
+        timings.first_token_ns.get_or_insert(at_ns);
+        timings.last_token_ns = Some(at_ns);
+        self.timings.set(timings);
+    }
+
+    fn record_drafts(&self, offered: u64, accepted: u64) {
+        let mut timings = self.timings.get();
+        timings.offered_drafts = timings.offered_drafts.saturating_add(offered);
+        timings.accepted_drafts = timings.accepted_drafts.saturating_add(accepted);
+        self.timings.set(timings);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn is_group_follower(&self) -> bool {
+        matches!(self.blocked, Some(AdmissionBlock::GroupLeader(_)))
+    }
+
+    fn spec(&self) -> RequestSpec {
         RequestSpec {
             message_boundaries: self.prompt.message_boundaries.clone(),
             prompt: self.prompt.tokens.clone(),
             conditioning: self.prompt.conditioning.clone(),
             max_new_tokens: self.prompt.max_new_tokens,
-            // Non-speculative models gain no multi-token verification from unmasked
-            // reasoning; disabling two-frame pipelining avoids in-flight overshoot at
-            // `</think>` and lets the grammar mask toggle in place without parking.
-            grammar_constrained: self.one_shot_mask.is_some()
-                || (self.prompt.grammar.is_some()
-                    && (!speculative || !self.speculative_grammar_reasoning())),
+            grammar_constrained: self.one_shot_mask.is_some() || self.prompt.grammar.is_some(),
             prompt_logprobs: self.prompt_scored < self.prompt_score_end,
             growable_output: true,
             preserve_message_anchor: self.prompt.preserve_message_anchor,
@@ -564,14 +706,18 @@ impl Incoming {
             })
         {
             self.pool_lookup_started = None;
-            self.blocked = None;
+            if !self.is_group_follower() {
+                self.blocked = None;
+            }
         }
     }
 
     fn poll_restore_wait(&mut self, now: std::time::Instant) {
         if self.restore_wait.retry_at.is_some_and(|deadline| now >= deadline) {
             self.restore_wait.retry_at = None;
-            self.blocked = None;
+            if !self.is_group_follower() {
+                self.blocked = None;
+            }
         }
     }
 
@@ -590,6 +736,11 @@ impl Incoming {
     }
 
     fn finish_cancelled(&self, carried: Carried) {
+        let _ = self
+            .outcome
+            .state
+            .completion
+            .set((self.timings.get(), FinishReason::Abort));
         self.outcome.record_cancelled();
         self.emit(GenerationEvent::Finished {
             prompt_tokens: carried.prompt_tokens.unwrap_or(self.prompt.tokens.len()),
@@ -629,19 +780,28 @@ impl Incoming {
         {
             return;
         }
+        let GenerationEvent::Finished { termination, .. } = &event else {
+            unreachable!("only a terminal completion can finish a generation");
+        };
+        let reason = FinishReason::from(*termination);
         match self.events.try_reserve() {
             Ok(permit) => {
                 // Record worker completion after reserving the channel slot so
                 // an event-budget overflow fails instead of marking completed,
                 // and before sending so the consumer observes the settled state.
-                self.outcome.record_generated();
+                let _ = self
+                    .outcome
+                    .state
+                    .completion
+                    .set((self.timings.get(), reason));
+                self.outcome.record_generated(reason);
                 permit.send(event);
             }
             Err(async_mpsc::error::TrySendError::Closed(())) => {
                 self.cancelled.store(true, Ordering::Release);
                 // Settles `READER_DROPPED -> CANCELLED` when `defer_completion` is true
                 // and preserves `READER_DROPPED -> COMPLETED` for direct `generate`/`generate_many` callers.
-                self.outcome.record_generated();
+                self.outcome.record_generated(reason);
             }
             Err(async_mpsc::error::TrySendError::Full(())) => {
                 self.event_budget_exceeded();
@@ -715,42 +875,10 @@ impl Incoming {
     }
 }
 
-struct GrammarPark {
+struct OneShotPark {
     exact_len: usize,
     emitted: u32,
     remaining: u32,
-    speculative_reasoning: bool,
-    drop_reasoning: bool,
-}
-
-enum GrammarTransitionAction {
-    ToggleInPlace,
-    CheckpointPark { pause_for_drain: bool },
-    Rollback,
-}
-
-fn decide_grammar_transition(
-    live: &crate::scheduler::LiveRequest,
-    skipped: u32,
-    extra: u32,
-    can_toggle_in_place: bool,
-) -> GrammarTransitionAction {
-    let can_toggle_live = skipped == 0
-        && live.pending() == 0
-        && extra == 0
-        && live.error_code.is_none()
-        && can_toggle_in_place
-        && !matches!(live.phase, RequestPhase::Inbound | RequestPhase::Finishing)
-        && !(live.phase == RequestPhase::Snapshot && live.terminal_snapshot.is_some());
-    if can_toggle_live {
-        GrammarTransitionAction::ToggleInPlace
-    } else if skipped == 0 && live.error_code.is_none() && !live.deferred_prefill() {
-        GrammarTransitionAction::CheckpointPark {
-            pause_for_drain: live.pending() > 0,
-        }
-    } else {
-        GrammarTransitionAction::Rollback
-    }
 }
 
 fn sampling_graphs_bind_grammar_enabled(config: &ModelConfig) -> bool {
@@ -795,7 +923,9 @@ struct Active<'a> {
     held_logprobs: VecDeque<Option<crate::execution::TokenLogprobs>>,
     // The client decoder runs on another thread; the worker needs reasoning state at the cut.
     reasoning: Option<super::output::Decoder<'a, crate::output::OutputPipeline>>,
-    pending_grammar_park: Option<GrammarPark>,
+    pending_one_shot_park: Option<OneShotPark>,
+    /// True when this slot's `RequestGrammar` is owned by the asynchronous `flare-grammar` worker.
+    async_grammar: bool,
 }
 
 /// Output accounting retained across admissions.
@@ -869,8 +999,9 @@ fn trim_incomplete_utf8_tail(
     }
 }
 
-/// The output state of a preempted request whose history waits for readmission.
+/// Output state retained across readmission, including non-preemptive continuations.
 struct Parked<'a> {
+    swapped: Option<super::metrics::SwappedRequest<'a>>,
     last_token: Option<u32>,
     stops: super::stops::TokenStops,
     text_stops: Option<super::stops::TextStops<'a>>,
@@ -1202,7 +1333,7 @@ fn collect_async_transfer_health(
     checks
 }
 
-fn apply_sleep_undrained_shutdown(
+pub(super) fn apply_sleep_undrained_shutdown(
     shutdown: &mut Shutdown,
     controller: Option<&Arc<dyn crate::execution::SleepController>>,
 ) {
@@ -1232,7 +1363,7 @@ pub(super) fn check_async_transfers_health(metrics: &super::metrics::Metrics) ->
 /// While the runtime is in VMM sleep or a sleep/wake transition, `AsyncTransfer` channels may
 /// intentionally be `Draining` or `Idle`. Still fail health immediately if any channel latched
 /// a fatal fault or entered `Stopped` / `FailedDrain`.
-fn check_async_transfers_fatal_only(metrics: &super::metrics::Metrics) -> Result<()> {
+pub(super) fn check_async_transfers_fatal_only(metrics: &super::metrics::Metrics) -> Result<()> {
     for health in &metrics.async_transfer_health {
         health.check_allowing_paused()?;
     }
@@ -1330,6 +1461,51 @@ impl ModelRuntime {
         diffusion_policy: crate::scheduler::DiffusionPolicyConfig,
         log_to_stderr: bool,
     ) -> std::result::Result<Self, super::StartFailure> {
+        unsafe {
+            Self::start_with_graph_cost_cache(
+                manifest,
+                config,
+                queue_capacity,
+                event_capacity,
+                frontend,
+                peers,
+                policy,
+                diffusion_policy,
+                log_to_stderr,
+                None,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn start_with_graph_cost_cache(
+        manifest: ExecutionManifest,
+        config: ModelConfig,
+        queue_capacity: usize,
+        event_capacity: usize,
+        frontend: Arc<crate::frontend::Frontend>,
+        peers: Option<crate::execution::RankPeers>,
+        policy: crate::scheduler::PolicyConfig,
+        diffusion_policy: crate::scheduler::DiffusionPolicyConfig,
+        log_to_stderr: bool,
+        graph_cost_cache: Option<super::GraphCostCacheLocation>,
+    ) -> std::result::Result<Self, super::StartFailure> {
+        #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+        let graph_cost_cache = match &peers {
+            None => graph_cost_cache.map(|location| (location, vec![manifest.device])),
+            Some(crate::execution::RankPeers::Threads(ranks)) => {
+                let devices: Vec<i32> = std::iter::once(manifest.device)
+                    .chain(ranks.iter().map(|r| r.device))
+                    .collect();
+                graph_cost_cache.map(|location| (location, devices))
+            }
+            Some(crate::execution::RankPeers::Processes(_)) => None,
+        };
+        #[cfg(not(all(feature = "runtime-core", target_os = "linux")))]
+        let graph_cost_cache: Option<(super::GraphCostCacheLocation, Vec<i32>)> = {
+            let _ = graph_cost_cache;
+            None
+        };
         let engram = collect_engram_stats(&manifest, peers.as_ref());
         let async_transfer_health = collect_async_transfer_health(&manifest, peers.as_ref());
         let persistent_worker = manifest
@@ -1352,6 +1528,8 @@ impl ModelRuntime {
             async_transfer_health,
             persistent_worker,
             input_store,
+            log_to_stderr,
+            graph_cost_cache,
             move |manifest, worker_metrics| {
                 validate_rank_process_offload(peers.as_ref(), manifest.offload.as_ref())?;
                 // Open the host prefix store before RankExecutor::new starts any
@@ -1363,11 +1541,12 @@ impl ModelRuntime {
                     .as_ref()
                     .and_then(|binding| {
                         let copy_gate = binding.copy_gate();
+                        let gpu_codecs = binding.gpu_codecs();
                         binding
                             .take()
-                            .map(|(prepared, gpu_cubins)| (prepared, gpu_cubins, copy_gate))
+                            .map(|(prepared, gpu_cubins)| (prepared, gpu_cubins, copy_gate, gpu_codecs))
                     })
-                    .map(|(prepared, gpu_cubins, copy_gate)| {
+                    .map(|(prepared, gpu_cubins, copy_gate, gpu_codecs)| {
                         if let Some(rank) = prepared.geometry.first() {
                             worker_metrics.codec_placement(rank.placement);
                         }
@@ -1376,7 +1555,12 @@ impl ModelRuntime {
                                 eprintln!("warning: {warning}");
                             }
                         }
-                        crate::offload::open(prepared, gpu_cubins, copy_gate)
+                        crate::offload::open_with_shared_gpu_codecs(
+                            prepared,
+                            gpu_cubins,
+                            copy_gate,
+                            gpu_codecs,
+                        )
                     })
                     .transpose()?;
                 // SAFETY: start's caller retains all prepared resources through
@@ -1426,6 +1610,8 @@ impl ModelRuntime {
             Vec::new(),
             None,
             None,
+            false,
+            None,
             move |manifest, _| Ok((make_executor(manifest)?, None)),
         )
     }
@@ -1443,6 +1629,8 @@ impl ModelRuntime {
         async_transfer_health: Vec<crate::execution::AsyncTransferHealth>,
         persistent_worker: Option<crate::execution::PersistentWorkerReader>,
         input_store: Option<flare_selene::input::InputStore>,
+        log_to_stderr: bool,
+        graph_cost_cache: Option<(super::GraphCostCacheLocation, Vec<i32>)>,
         make_executor: F,
     ) -> std::result::Result<Self, super::StartFailure>
     where
@@ -1454,6 +1642,8 @@ impl ModelRuntime {
             + Send
             + 'static,
     {
+        #[cfg(not(all(feature = "runtime-core", target_os = "linux")))]
+        let _ = (log_to_stderr, graph_cost_cache);
         crate::model::catalog::validate(&config, &manifest)?;
         super::observation::initialize_clock();
         if queue_capacity == 0 || queue_capacity > 1024 || !(2..=4096).contains(&event_capacity) {
@@ -1499,7 +1689,8 @@ impl ModelRuntime {
             config.decode_weight_bytes,
             config.completion_token_capacity,
         )
-        .with_device_pages(config.device_pages.unwrap_or(config.limits.pages));
+        .with_device_pages(config.device_pages.unwrap_or(config.limits.pages))
+        .with_speculation(&config, &manifest.graphs);
         metrics.engram = engram;
         metrics.async_transfer_health = async_transfer_health;
         metrics.persistent_worker = persistent_worker;
@@ -1645,6 +1836,42 @@ impl ModelRuntime {
                 } else {
                     None
                 };
+                #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+                let graph_cost_cache = graph_cost_cache.and_then(|((root, core), rank_devices)| {
+                    match cost_cache::Cache::new(
+                        root,
+                        core,
+                        &rank_devices,
+                        &worker_config,
+                        executor.manifest(),
+                    ) {
+                        Ok(cache) => {
+                            let restored = match cache.load(&mut scheduler) {
+                                Ok(n) => {
+                                    if n > 0 && log_to_stderr {
+                                        eprintln!("Scheduler graph costs restored: {n}");
+                                    }
+                                    n
+                                }
+                                Err(error) => {
+                                    if log_to_stderr {
+                                        eprintln!(
+                                            "warning: scheduler graph cost cache: {error}"
+                                        );
+                                    }
+                                    0
+                                }
+                            };
+                            Some((cache, restored))
+                        }
+                        Err(error) => {
+                            if log_to_stderr {
+                                eprintln!("warning: scheduler graph cost cache: {error}");
+                            }
+                            None
+                        }
+                    }
+                });
                 let mut worker = Worker::new(
                     &worker_config,
                     &frontend,
@@ -1658,6 +1885,10 @@ impl ModelRuntime {
                     queue_capacity,
                 );
                 worker.omni = omni_diffusion;
+                #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+                if let Some((cache, _restored)) = graph_cost_cache {
+                    worker.attach_cost_cache(cache);
+                }
                 worker.attach_store(store);
                 worker.attach_health(&worker_health);
                 worker.attach_sleep_transitioning(&worker_sleep_transitioning);
@@ -1698,6 +1929,20 @@ impl ModelRuntime {
                 );
                 worker.close_store(&mut shutdown);
                 if shutdown.drained {
+                    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+                    if error.is_none() && shutdown.error.is_none() {
+                        if let Some(cache) = worker.take_cost_cache() {
+                            match cache.save(&worker.scheduler) {
+                                Ok(n) if n > 0 && log_to_stderr => {
+                                    eprintln!("Scheduler graph costs saved: {n}")
+                                }
+                                Err(error) if log_to_stderr => {
+                                    eprintln!("warning: scheduler graph cost cache: {error}")
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     let _ = worker.scheduler.release_after_shutdown(&shutdown);
                     worker.update_metrics();
                 }
@@ -1878,6 +2123,24 @@ impl ModelRuntime {
     /// Current VMM sleep state sampled without blocking the model worker loop.
     pub fn sleep_status(&self) -> crate::execution::SleepStatus {
         *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Whether a VMM sleep controller is attached to this runtime.
+    pub fn has_sleep_controller(&self) -> bool {
+        self.sleep_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+    /// Preferred sleep level for this runtime's hardware topology (`Level2` on integrated GPUs,
+    /// `Level1` on discrete GPUs).
+    pub fn default_sleep_level(&self) -> crate::execution::SleepLevel {
+        self.sleep_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(crate::execution::SleepLevel::Level1, |c| {
+                c.default_sleep_level()
+            })
     }
     /// Pre-validate sleep feasibility before pausing HTTP admission.
     pub fn validate_sleep(&self, level: crate::execution::SleepLevel) -> Result<()> {
@@ -2062,6 +2325,7 @@ impl ModelRuntime {
                 outcome: outcome.clone(),
                 metrics: self.metrics.clone(),
                 observation,
+                timings: Default::default(),
                 host_lookup: true,
                 readmitted: false,
                 blocked: None,
@@ -2071,8 +2335,8 @@ impl ModelRuntime {
                 host_lookup_outcome: None,
                 pool_plan: None,
                 restore_wait: RestoreWait::default(),
-                grammar_reasoning_mode: None,
                 one_shot_mask: None,
+                fanout_leader: None,
             };
             let enqueue_ns = observation
                 .filter(|timestamps| *timestamps)
@@ -2082,6 +2346,7 @@ impl ModelRuntime {
                 events: receiver,
                 _capacity: Some(capacity.clone()),
                 admission: admitted,
+                admission_resolved: false,
                 first_token: Some(first_token_ready),
                 cancelled,
                 failure,
@@ -2221,12 +2486,55 @@ impl Drop for ImagePreparation {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CopyoutResources {
     completed: crate::cache::Fence,
-    scheduler: crate::scheduler::SchedulerStats,
+    active_requests: usize,
+    free_slots: usize,
+    retiring_slots: usize,
+    free_pages: usize,
+    free_device_pages: usize,
+    free_host_pages: usize,
+    free_snapshots: usize,
+    snapshot_backing_pages: usize,
+    cached_checkpoints: usize,
+    cached_pages: usize,
+    inbound_waiting: usize,
+    checkpoint_anchor_guards: usize,
     exports: usize,
     next: Option<(usize, u32, bool)>,
+}
+
+impl CopyoutResources {
+    fn capture(
+        scheduler: &RequestScheduler,
+        exports: usize,
+        parked: &VecDeque<(Incoming, Parked<'_>)>,
+        pending: &VecDeque<Incoming>,
+    ) -> Self {
+        // Project only copy-out-relevant resource fields so observational gauges
+        // (such as cached_pages_pinned, request_kv_pages, reserved_kv_pages, or
+        // future telemetry fields) never spuriously re-trigger deferred_copyouts.
+        let stats = scheduler.stats();
+        Self {
+            completed: scheduler.completed(),
+            active_requests: stats.active_requests,
+            free_slots: stats.free_slots,
+            retiring_slots: stats.retiring_slots,
+            free_pages: stats.free_pages,
+            free_device_pages: stats.free_device_pages,
+            free_host_pages: stats.free_host_pages,
+            free_snapshots: stats.free_snapshots,
+            snapshot_backing_pages: stats.snapshot_backing_pages,
+            cached_checkpoints: stats.cached_checkpoints,
+            cached_pages: stats.cached_pages,
+            inbound_waiting: stats.inbound_waiting,
+            checkpoint_anchor_guards: stats.checkpoint_anchor_guards,
+            exports,
+            next: next_admission(scheduler, parked, pending)
+                .map(|next| (next.prompt_tokens, next.max_new_tokens, next.growable)),
+        }
+    }
 }
 
 struct Worker<'a> {
@@ -2252,6 +2560,8 @@ struct Worker<'a> {
     inputs: Option<crate::model::Inputs>,
     queue_capacity: usize,
     store: Option<Box<dyn flare_selene::HostStore>>,
+    store_pooled: bool,
+    store_in_flight: bool,
     deferred_stores: Vec<(crate::cache::CheckpointId, flare_selene::StoreReason)>,
     queue_retry_seq: HashMap<crate::cache::CheckpointId, u64>,
     next_queue_retry_seq: u64,
@@ -2272,8 +2582,93 @@ struct Worker<'a> {
     preparing_image: Option<RequestHandle>,
     image_preparation_cursor: usize,
     can_toggle_grammar_in_place: bool,
+    grammar_delivery: Option<Arc<crate::grammar_delivery::Controller>>,
+    async_grammar_covers_standard: bool,
+    async_grammar_covers_scored: bool,
     store_outbound_in_flight: usize,
     offload_background_urgent: bool,
+    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+    graph_cost_cache: Option<cost_cache::Cache>,
+    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+    last_saved_cost_revision: u64,
+    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+    idle_since: Option<std::time::Instant>,
+    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+    cost_cache_retry_after: Option<std::time::Instant>,
+    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+    cost_cache_backoff: std::time::Duration,
+    next_fanout_group: u64,
+}
+
+fn async_grammar_coverage(manifest: &ExecutionManifest) -> (bool, bool) {
+    if manifest.grammar_delivery.is_none() {
+        return (false, false);
+    }
+    let has_paired_terminal_prefill = |prefill: &crate::execution::GraphDescriptor| {
+        manifest.graphs.iter().any(|g| {
+            g.kind == GraphKind::TerminalPrefill
+                && g.batch_capacity == prefill.batch_capacity
+                && g.token_capacity == prefill.token_capacity
+                && g.packed_token_capacity == prefill.packed_token_capacity
+        })
+    };
+    let has_async_decode = manifest.graphs.iter().any(|g| {
+        matches!(g.kind, GraphKind::Decode | GraphKind::Speculative) && g.grammar_delivery
+    });
+    let standard = has_async_decode
+        && manifest
+            .graphs
+            .iter()
+            .filter(|g| {
+                matches!(
+                    g.kind,
+                    GraphKind::TerminalPrefill
+                        | GraphKind::Resume
+                        | GraphKind::Decode
+                        | GraphKind::Speculative
+                ) || (g.kind == GraphKind::Prefill && !has_paired_terminal_prefill(g))
+            })
+            .all(|g| g.grammar_delivery);
+    let scored = standard
+        && manifest
+            .graphs
+            .iter()
+            .filter(|g| g.kind == GraphKind::ScoredPrefill)
+            .all(|g| g.grammar_delivery);
+    (standard, scored)
+}
+
+fn reclaim_async_grammar(
+    controller: Option<&Arc<crate::grammar_delivery::Controller>>,
+    slot: usize,
+    generation: u64,
+) -> Result<crate::grammar::RequestGrammar> {
+    let controller = controller.ok_or_else(|| {
+        Error::execution(
+            ExecutionError::State,
+            "async grammar controller missing during slot reclamation",
+        )
+    })?;
+    let Some((evaluator, err)) = controller.take_slot(slot, generation)? else {
+        return Err(Error::execution(
+            ExecutionError::State,
+            "async grammar evaluator missing during slot reclamation",
+        ));
+    };
+    if let Some(error) = err {
+        return Err(error);
+    }
+    let mut grammar = evaluator
+        .into_any()
+        .downcast::<crate::grammar::RequestGrammar>()
+        .map_err(|_| {
+            Error::execution(
+                ExecutionError::State,
+                "async grammar evaluator had unexpected type during reclamation",
+            )
+        })?;
+    grammar.sync_mask()?;
+    Ok(*grammar)
 }
 
 fn close_store(store: Option<Box<dyn flare_selene::HostStore>>, shutdown: &mut Shutdown) {
@@ -2329,6 +2724,8 @@ impl<'a> Worker<'a> {
             draining_for_sleep: false,
             queue_capacity,
             store: None,
+            store_pooled: false,
+            store_in_flight: false,
             deferred_stores: Vec::new(),
             queue_retry_seq: HashMap::new(),
             next_queue_retry_seq: 0,
@@ -2350,8 +2747,22 @@ impl<'a> Worker<'a> {
             image_preparation_cursor: 0,
             can_toggle_grammar_in_place: config.speculative_widths.is_empty()
                 || sampling_graphs_bind_grammar_enabled(config),
+            grammar_delivery: None,
+            async_grammar_covers_standard: false,
+            async_grammar_covers_scored: false,
             store_outbound_in_flight: 0,
             offload_background_urgent: false,
+            #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+            graph_cost_cache: None,
+            #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+            last_saved_cost_revision: 0,
+            #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+            idle_since: None,
+            #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+            cost_cache_retry_after: None,
+            #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+            cost_cache_backoff: std::time::Duration::from_secs(10),
+            next_fanout_group: 0,
         }
     }
 
@@ -2367,12 +2778,25 @@ impl<'a> Worker<'a> {
             return;
         }
         let outbound_active = self.store_outbound_in_flight > 0 || !self.exports.is_empty();
-        let urgent = outbound_active
-            && self.scheduler.has_pinned_checkpoints()
-            && (!self.deferred_copyouts.is_empty()
-                || self.scheduler.has_pinned_eviction_pressure()
-                || self.pending.iter().any(|r| r.blocked.is_some())
-                || self.parked.iter().any(|(r, _)| r.blocked.is_some()));
+        let store_backpressure = self.deferred_stores.iter().any(|(_, reason)| {
+            matches!(
+                reason,
+                flare_selene::StoreReason::Queue | flare_selene::StoreReason::Slabs
+            )
+        });
+        let trigger = !self.exports.is_empty()
+            || store_backpressure
+            || !self.deferred_copyouts.is_empty()
+            || self.scheduler.has_pinned_eviction_pressure()
+            || self.pending.iter().any(|r| {
+                r.blocked.is_some_and(AdmissionBlock::is_resource_pressure)
+            })
+            || self.parked.iter().any(|(r, _)| {
+                r.blocked.is_some_and(AdmissionBlock::is_resource_pressure)
+            });
+        let sustain = self.offload_background_urgent && self.store_outbound_in_flight > 0;
+        let urgent =
+            outbound_active && self.scheduler.has_pinned_checkpoints() && (trigger || sustain);
         if urgent != self.offload_background_urgent {
             self.offload_background_urgent = urgent;
             executor.set_offload_background_urgent(urgent);
@@ -2408,6 +2832,14 @@ impl<'a> Worker<'a> {
     fn run<E: RuntimeExecutor>(&mut self, executor: &mut E) -> Result<()> {
         // Input construction stays inside the worker's unwind and drain boundary.
         self.inputs = Some(crate::model::Inputs::new(self.config, executor.manifest())?);
+        self.grammar_delivery = executor
+            .manifest()
+            .grammar_delivery
+            .as_ref()
+            .map(|binding| Arc::clone(&binding.controller));
+        let (covers_standard, covers_scored) = async_grammar_coverage(executor.manifest());
+        self.async_grammar_covers_standard = covers_standard;
+        self.async_grammar_covers_scored = covers_scored;
         while !self.stop.load(Ordering::Acquire) {
             if self.sleeping_level().is_some() {
                 if self.sleep_step(executor)?.is_break() {
@@ -2432,7 +2864,10 @@ impl<'a> Worker<'a> {
                 progress = true;
             }
             progress |= self.publish()?;
-            progress |= self.service_store()?;
+            let defer_store = self.store.is_some() && !self.store_needs_pre_plan();
+            if self.store.is_some() && !defer_store {
+                progress |= self.service_store()?;
+            }
             progress |= self.admit_waiting(Some(executor))?;
             let (step, planned) = self.plan_unified()?;
             progress |= planned;
@@ -2449,6 +2884,9 @@ impl<'a> Worker<'a> {
                     }
                 };
                 progress |= submitted;
+            }
+            if defer_store {
+                progress |= self.service_store()?;
             }
             if progress {
                 self.update_metrics();
@@ -2475,19 +2913,38 @@ impl<'a> Worker<'a> {
                     }),
                 }
             });
-            if !progress {
+            if progress {
+                #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+                {
+                    self.idle_since = None;
+                }
+            } else {
                 if executor.outstanding() > 0 {
-                    // A park is bounded; the yield keeps the old loop's cooperative handoff.
+                    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+                    {
+                        self.idle_since = None;
+                    }
+                    // A park already yielded to the kernel or hardware wait; only fall back to
+                    // cooperative spin-yield when the executor did not park.
                     if !executor.park() {
                         std::hint::spin_loop();
+                        thread::yield_now();
                     }
-                    thread::yield_now();
                 } else {
                     self.scheduler.assert_idle()?;
                     let wait = self.idle_wait();
                     match self.receiver.recv_timeout(wait) {
-                        Ok(message) => self.enqueue_message(message),
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Ok(message) => {
+                            #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+                            {
+                                self.idle_since = None;
+                            }
+                            self.enqueue_message(message);
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+                            self.maybe_flush_cost_cache_idle();
+                        }
                         Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                     }
                 }
@@ -2755,6 +3212,13 @@ impl<'a> Worker<'a> {
         // refusing new export pins so GPU KV cache can be evicted completely without UAF.
         if self.store.is_some() {
             self.draining_for_sleep = true;
+            // Discard pending/deferred outbound publications before draining so in-flight
+            // completions never trigger new outbound store submissions during sleep drain.
+            let _ = self.scheduler.take_publications();
+            self.deferred_stores.clear();
+            self.queue_retry_seq.clear();
+            self.deferred_copyouts.clear();
+            self.yield_capture_priority = false;
             loop {
                 let _ = self.service_store()?;
                 let stats = self.store.as_ref().unwrap().stats();
@@ -2972,6 +3436,8 @@ impl<'a> Worker<'a> {
     }
 
     fn attach_store(&mut self, store: Option<Box<dyn flare_selene::HostStore>>) {
+        self.store_pooled = store.as_ref().is_some_and(|store| store.pooled());
+        self.store_in_flight = false;
         if store.is_some() {
             self.scheduler.enable_publications();
             self.scheduler.enable_evictions();
@@ -3007,11 +3473,182 @@ impl<'a> Worker<'a> {
         }
     }
 
-    /// Queue arriving requests, starting each one's pool lookup so its answer is
-    /// ready by admission.
+    /// True iff `service_store()` may pin/unpin checkpoints or wake an inbound request before
+    /// `plan()`/`submit()`. When false, `service_store()` can safely run immediately after
+    /// `submit()` overlapped behind GPU execution with identical scheduler semantics.
+    fn store_needs_pre_plan(&self) -> bool {
+        self.store.is_some()
+            && (self.store_pooled
+                || self.store_in_flight
+                || !self.exports.is_empty()
+                || !self.deferred_stores.is_empty()
+                || !self.deferred_copyouts.is_empty()
+                || self.scheduler.has_pending_publications()
+                || self.scheduler.has_inbound_waiting())
+    }
+
+    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+    fn attach_cost_cache(&mut self, cache: cost_cache::Cache) {
+        self.graph_cost_cache = Some(cache);
+        self.last_saved_cost_revision = self.scheduler.graph_cost_revision();
+        self.cost_cache_retry_after = None;
+        self.cost_cache_backoff = std::time::Duration::from_secs(10);
+    }
+
+    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+    fn take_cost_cache(&mut self) -> Option<cost_cache::Cache> {
+        self.graph_cost_cache.take()
+    }
+
+    /// Atomically persist newly measured graph durations once the server has been
+    /// completely idle for 2 seconds, with exponential backoff on `save()` errors so idle
+    /// polling never busy-loops at 500 Hz.
+    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+    fn maybe_flush_cost_cache_idle(&mut self) {
+        const IDLE_FLUSH_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+        const INITIAL_BACKOFF: std::time::Duration = std::time::Duration::from_secs(10);
+        const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(300);
+        let Some(cache) = self.graph_cost_cache.as_ref() else {
+            return;
+        };
+        if !self.pending.is_empty()
+            || !self.parked.is_empty()
+            || self.active.iter().any(Option::is_some)
+            || self.omni.as_ref().is_some_and(|omni| {
+                !omni.waiting.is_empty() || omni.active.iter().any(Option::is_some)
+            })
+            || self.scheduler.diffusion_active_count() > 0
+            || self.scheduler.diffusion_retiring_count() > 0
+        {
+            self.idle_since = None;
+            return;
+        }
+        let revision = self.scheduler.graph_cost_revision();
+        if revision == self.last_saved_cost_revision {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self.cost_cache_retry_after.is_some_and(|retry| now < retry) {
+            return;
+        }
+        let since = *self.idle_since.get_or_insert(now);
+        if now.saturating_duration_since(since) < IDLE_FLUSH_GRACE {
+            return;
+        }
+        match cache.save(&self.scheduler) {
+            Ok(_) => {
+                self.last_saved_cost_revision = revision;
+                self.idle_since = None;
+                self.cost_cache_retry_after = None;
+                self.cost_cache_backoff = INITIAL_BACKOFF;
+            }
+            Err(_) => {
+                let backoff = self.cost_cache_backoff.max(INITIAL_BACKOFF);
+                self.cost_cache_retry_after = Some(now + backoff);
+                self.cost_cache_backoff = (backoff * 2).min(MAX_BACKOFF);
+                self.idle_since = None;
+            }
+        }
+    }
+
+    /// Queue arriving requests, grouping intra-batch shared-prompt siblings behind
+    /// their first live request when the scheduler has snapshot capacity, and
+    /// starting pool lookups for eligible entries.
     fn enqueue(&mut self, mut requests: Vec<Incoming>) {
+        self.group_fanout_batch(&mut requests);
         self.begin_pool_lookups(&mut requests);
         self.pending.extend(requests);
+    }
+
+    /// Groups identical multi-token prompts arriving in the same batch so one leader
+    /// runs prompt prefill (and publishes its prompt-end checkpoint) before
+    /// siblings admit and restore directly into `Restore -> Resume`.
+    fn group_fanout_batch(&mut self, requests: &mut [Incoming]) {
+        if requests.len() < 2 || self.scheduler.snapshot_capacity() == 0 {
+            return;
+        }
+        let mut leaders: std::collections::HashMap<u64, Vec<(usize, Option<u64>)>> =
+            std::collections::HashMap::with_capacity(requests.len());
+        for i in 0..requests.len() {
+            // A 1-token prompt has no multi-token prefix to amortize over Snapshot + Restore.
+            if requests[i].is_cancelled() || requests[i].prompt.tokens.len() < 2 {
+                continue;
+            }
+            let hash = fanout_prompt_hash(&requests[i].prompt);
+            let bucket = leaders.entry(hash).or_default();
+            if !requests[i].prompt.prompt_logprobs
+                && let Some(entry) = bucket.iter_mut().find(|(leader_idx, _)| {
+                    let leader = &requests[*leader_idx];
+                    leader.prompt.tokens == requests[i].prompt.tokens
+                        && leader.prompt.conditioning == requests[i].prompt.conditioning
+                        && leader.prompt.core_parameters == requests[i].prompt.core_parameters
+                        && leader.prompt.cache_salt() == requests[i].prompt.cache_salt()
+                })
+            {
+                let group = *entry.1.get_or_insert_with(|| {
+                    self.next_fanout_group += 1;
+                    self.next_fanout_group
+                });
+                requests[entry.0].fanout_leader = Some(group);
+                requests[i].blocked = Some(AdmissionBlock::GroupLeader(group));
+                continue;
+            }
+            bucket.push((i, None));
+        }
+    }
+
+    /// Releases intra-batch fan-out followers once their leader has finished
+    /// prompt preparation and any prompt-end snapshot (or left the pipeline via
+    /// cancellation, rejection, or error).
+    fn reconcile_fanout_groups(&mut self) {
+        if !self.pending.iter().any(Incoming::is_group_follower)
+            && !self
+                .active
+                .iter()
+                .flatten()
+                .any(|active| active.incoming.fanout_leader.is_some())
+        {
+            return;
+        }
+        let mut live_leaders = std::collections::HashSet::new();
+        for incoming in &self.pending {
+            if let Some(group) = incoming.fanout_leader
+                && !incoming.is_cancelled()
+            {
+                live_leaders.insert(group);
+            }
+        }
+        for (incoming, _) in &self.parked {
+            if let Some(group) = incoming.fanout_leader
+                && !incoming.is_cancelled()
+            {
+                live_leaders.insert(group);
+            }
+        }
+        for active in self.active.iter_mut().flatten() {
+            let Some(group) = active.incoming.fanout_leader else {
+                continue;
+            };
+            let still_preparing = !active.incoming.is_cancelled()
+                && self.scheduler.request(active.request).is_ok_and(|live| {
+                    live.error_code.is_none()
+                        && live.phase != RequestPhase::Finishing
+                        && (live.consumed_tokens < live.prompt_tokens as u64
+                            || matches!(live.phase, RequestPhase::Inbound | RequestPhase::Snapshot))
+                });
+            if still_preparing {
+                live_leaders.insert(group);
+            } else {
+                active.incoming.fanout_leader = None;
+            }
+        }
+        for incoming in &mut self.pending {
+            if let Some(AdmissionBlock::GroupLeader(group)) = incoming.blocked
+                && (incoming.is_cancelled() || !live_leaders.contains(&group))
+            {
+                incoming.blocked = None;
+            }
+        }
     }
 
     /// Starts a pool lookup for each request that will consult the store. Nothing
@@ -3021,6 +3658,9 @@ impl<'a> Worker<'a> {
             return;
         };
         for incoming in requests {
+            if incoming.is_group_follower() {
+                continue;
+            }
             begin_pool_lookup(&mut self.scheduler, store.as_mut(), incoming);
         }
     }
@@ -3030,12 +3670,18 @@ impl<'a> Worker<'a> {
     }
 
     fn clear_active_slot(&mut self, slot: usize) -> Option<Active<'a>> {
-        clear_active_entry(
+        let removed = clear_active_entry(
             &mut self.active,
             &mut self.admissions,
             &mut self.preparing_image,
             slot,
-        )
+        )?;
+        if removed.async_grammar
+            && let Some(controller) = &self.grammar_delivery
+        {
+            controller.unregister_slot(slot, removed.request.generation);
+        }
+        Some(removed)
     }
 
     fn complete_image_preparation(&mut self) -> Result<bool> {
@@ -3154,7 +3800,7 @@ impl<'a> Worker<'a> {
                 let active = self.clear_active_slot(slot).unwrap();
                 let live = self.scheduler.request(active.request)?;
                 let generated = active
-                    .pending_grammar_park
+                    .pending_one_shot_park
                     .as_ref()
                     .map_or(live.generated_tokens, |park| park.emitted);
                 active.incoming.finish_cancelled(Carried {
@@ -3254,10 +3900,15 @@ impl<'a> Worker<'a> {
         &mut self,
         mut executor: Option<&mut E>,
     ) -> Result<(bool, bool)> {
+        self.reconcile_fanout_groups();
         let mut progress = false;
         while self.scheduler.has_available_slot() {
+            self.reconcile_fanout_groups();
             let now = std::time::Instant::now();
             for incoming in self.pending.iter_mut().chain(self.parked.iter_mut().map(|(incoming, _)| incoming)) {
+                if incoming.is_group_follower() {
+                    continue;
+                }
                 if incoming.pool_plan.is_none()
                     && let Some(store) = self.store.as_mut().filter(|store| store.pooled())
                 {
@@ -3326,15 +3977,16 @@ impl<'a> Worker<'a> {
                 matches!(ticket.state(), flare_selene::pool::LookupState::Pending)
             });
             let checkpoint_accounting = parked.as_ref().map(|parked| parked.checkpoint_accounting.clone());
-            let speculative = !self.config.speculative_widths.is_empty();
-            let spec = incoming.spec(speculative);
-            let unmasked_reasoning = incoming.speculative_grammar_reasoning();
-            let grammar_mask_active = incoming.prompt.grammar.is_some() && !unmasked_reasoning;
-            // Non-speculative cores do not gate verification width on `grammar_enabled`, so
-            // initializing `grammar_enabled = 1` with a cached all-ones mask allows in-place
-            // mask toggling at `</think>` and reasoning re-entry without re-running `Restore`.
-            let device_grammar_enabled =
-                incoming.prompt.grammar.is_some() && (!unmasked_reasoning || !speculative);
+            let async_grammar_available = if incoming.prompt.prompt_logprobs {
+                self.async_grammar_covers_scored
+            } else {
+                self.async_grammar_covers_standard
+            };
+            let use_async_grammar = async_grammar_available
+                && incoming.prompt.grammar.is_some()
+                && incoming.one_shot_mask.is_none();
+            let spec = incoming.spec();
+            let grammar_mask_active = incoming.prompt.grammar.is_some() && !use_async_grammar;
             self.scheduler
                 .advance_to(super::observation::monotonic_ns())?;
             let mut moved_any = false;
@@ -3374,6 +4026,7 @@ impl<'a> Worker<'a> {
                         prefill_spans: &incoming.prompt.data.spans,
                         conditioned_images: &incoming.prompt.conditioned_inputs,
                         core_parameters: &incoming.prompt.core_parameters,
+                        cache_salt: incoming.prompt.cache_salt(),
                         pool_lookup: incoming.pool_lookup.as_ref(),
                         queued_plan: incoming.pool_plan.as_ref(),
                         plan_refreshed,
@@ -3390,6 +4043,7 @@ impl<'a> Worker<'a> {
                     &mut self.scheduler,
                     spec,
                     &incoming.prompt.core_parameters,
+                    incoming.prompt.cache_salt(),
                     checkpoint_accounting,
                     migrate,
                 )
@@ -3429,6 +4083,12 @@ impl<'a> Worker<'a> {
                 }
             };
             incoming.blocked = None;
+            if self.scheduler.request(handle)?.phase == RequestPhase::Inbound {
+                self.store_in_flight = true;
+            }
+            if incoming.fanout_leader.is_some() {
+                self.scheduler.require_prompt_endpoint_checkpoint(handle)?;
+            }
             self.scheduler.set_arrival(
                 handle,
                 incoming.arrival_ns,
@@ -3484,7 +4144,6 @@ impl<'a> Worker<'a> {
                 initial_prompt_tokens,
                 incoming.prompt.ignore_eos,
                 grammar_mask_active,
-                device_grammar_enabled,
                 incoming.one_shot_mask.clone(),
             ) {
                 Ok(admission) => admission,
@@ -3532,38 +4191,45 @@ impl<'a> Worker<'a> {
                         }
                     };
                     Parked {
+                        swapped: None,
                         stops,
                         text_stops,
                         last_token: None,
                         carried: Carried::default(),
                         checkpoint_accounting: Default::default(),
-                        reasoning: incoming
-                            .prompt
-                            .reasoning_cut
-                            .as_mut()
-                            .map(|cut| {
-                                super::output::Decoder::new(
-                                    self.frontend,
-                                    &self.config.eos_token_ids,
-                                    cut.output
-                                        .take()
-                                        .or_else(|| incoming.prompt.grammar_reasoning.clone()),
-                                )
-                            })
-                            .or_else(|| {
-                                incoming.prompt.grammar_reasoning.as_ref().map(|output| {
-                                    super::output::Decoder::new(
-                                        self.frontend,
-                                        &self.config.eos_token_ids,
-                                        Some(output.clone()),
-                                    )
-                                })
-                            }),
+                        reasoning: incoming.prompt.reasoning_cut.as_mut().map(|cut| {
+                            super::output::Decoder::new(
+                                self.frontend,
+                                &self.config.eos_token_ids,
+                                cut.output.take(),
+                            )
+                        }),
                         held_logprobs: VecDeque::new(),
                     }
                 }
             };
             self.admissions[slot] = Some(request_admission);
+            if let Err(error) = self.scheduler.set_grammar_async(handle, use_async_grammar) {
+                self.admissions[slot] = None;
+                self.scheduler.cancel(handle)?;
+                incoming.fail(error);
+                progress = true;
+                continue;
+            }
+            if use_async_grammar
+                && let Some(controller) = &self.grammar_delivery
+                && let Some(grammar) = incoming.prompt.grammar.take()
+            {
+                if let Err(error) =
+                    controller.register_slot(slot, handle.generation, Box::new(grammar))
+                {
+                    self.admissions[slot] = None;
+                    self.scheduler.cancel(handle)?;
+                    incoming.fail(error);
+                    progress = true;
+                    continue;
+                }
+            }
             if !incoming.readmitted {
                 self.metrics.admitted.fetch_add(1, Ordering::Relaxed);
             }
@@ -3585,7 +4251,8 @@ impl<'a> Worker<'a> {
                 checkpoint_accounting: self.scheduler.request(handle)?.checkpoint_accounting(),
                 held_logprobs: parked.held_logprobs,
                 reasoning: parked.reasoning,
-                pending_grammar_park: None,
+                pending_one_shot_park: None,
+                async_grammar: use_async_grammar,
             });
             return Ok((true, true));
         }
@@ -3755,8 +4422,13 @@ impl<'a> Worker<'a> {
                             (vector.offered_drafts as usize).min(lane.tokens.saturating_sub(1));
                         verification_drafts += offered as u64;
                         if offered > 0 {
-                            accepted += (vector.accepted_drafts as usize).min(offered) as u64;
+                            let accepted_drafts =
+                                (vector.accepted_drafts as usize).min(offered) as u64;
+                            accepted += accepted_drafts;
                             draft_rounds += 1;
+                            if let Some(active) = self.active(lane.request) {
+                                active.incoming.record_drafts(offered as u64, accepted_drafts);
+                            }
                         }
                     }
                 }
@@ -3904,19 +4576,21 @@ impl<'a> Worker<'a> {
             });
         };
         let mut stopped = Vec::new();
-        let mut transitions: Vec<(usize, RequestHandle, GrammarPark)> = Vec::new();
-        let mut checkpoint_parks: Vec<(usize, RequestHandle, GrammarPark, bool)> = Vec::new();
+        let mut checkpoint_parks: Vec<(usize, RequestHandle, OneShotPark)> = Vec::new();
         let mut guard_transitions: Vec<GuardTransition> = Vec::new();
-        let speculative = !self.config.speculative_widths.is_empty();
         let can_toggle_in_place = self.can_toggle_grammar_in_place;
         let mut positions = [0usize; crate::execution::REQUEST_LANES];
+        let mut async_committed_gen = [0u64; crate::execution::REQUEST_LANES];
+        let mut async_committed_tokens: [crate::grammar_delivery::CommittedTokens;
+            crate::execution::REQUEST_LANES] =
+            std::array::from_fn(|_| crate::grammar_delivery::CommittedTokens::default());
+        let mut async_committed_mask = 0u64;
         for token in generated {
             let slot = token.request.slot as usize;
             let position = positions[slot];
             positions[slot] += 1;
             if stopped.contains(&token.request)
-                || transitions.iter().any(|(_, h, _)| *h == token.request)
-                || checkpoint_parks.iter().any(|(_, h, _, _)| *h == token.request)
+                || checkpoint_parks.iter().any(|(_, h, _)| *h == token.request)
                 || guard_transitions.iter().any(|t| t.handle == token.request)
             {
                 continue;
@@ -3925,8 +4599,19 @@ impl<'a> Worker<'a> {
                 .as_mut()
                 .filter(|a| a.request == token.request)
             {
-                if request.pending_grammar_park.is_some() {
+                if request.pending_one_shot_park.is_some() {
                     continue;
+                }
+                if request.async_grammar {
+                    let bit = 1u64 << slot;
+                    if async_committed_mask & bit == 0
+                        || async_committed_gen[slot] != token.request.generation
+                    {
+                        async_committed_mask |= bit;
+                        async_committed_gen[slot] = token.request.generation;
+                        async_committed_tokens[slot].clear();
+                    }
+                    async_committed_tokens[slot].push(token.token);
                 }
                 let was_one_shot_mask = request.incoming.one_shot_mask.take().is_some();
                 if let Some(decision) = request
@@ -3992,6 +4677,7 @@ impl<'a> Worker<'a> {
                                         continue;
                                     }
                                 };
+                                request.incoming.record_generated(completed_at_ns);
                                 if request.incoming.publications.get() != before {
                                     self.scheduler
                                         .advance_to(super::observation::monotonic_ns())?;
@@ -4101,75 +4787,6 @@ impl<'a> Worker<'a> {
                         }
                     }
                 }
-                let speculative_grammar = request.incoming.speculative_grammar_reasoning();
-                if speculative_grammar {
-                    let allowed = match request
-                        .incoming
-                        .prompt
-                        .grammar
-                        .as_mut()
-                        .unwrap()
-                        .try_advance_unmasked(token.token)
-                    {
-                        Ok(allowed) => allowed,
-                        Err(error) => {
-                            request.incoming.fail(
-                                ExecutionError::Completion(Failure::caused_by(
-                                    format!("grammar advancement failed: {error}"),
-                                    error,
-                                ))
-                                .into(),
-                            );
-                            stopped.push(token.request);
-                            continue;
-                        }
-                    };
-                    if !allowed {
-                        if let Err(error) = request
-                            .incoming
-                            .prompt
-                            .grammar
-                            .as_mut()
-                            .unwrap()
-                            .sync_mask()
-                        {
-                            request.incoming.fail(
-                                ExecutionError::Completion(Failure::caused_by(
-                                    format!("grammar advancement failed: {error}"),
-                                    error,
-                                ))
-                                .into(),
-                            );
-                            stopped.push(token.request);
-                            continue;
-                        }
-                        let live = self.scheduler.request(token.request)?;
-                        let skipped = burst_counts[slot].saturating_sub(position as u32);
-                        let emitted = live.generated_tokens.saturating_sub(skipped);
-                        let remaining = request.incoming.prompt.max_new_tokens.saturating_sub(emitted);
-                        let exact_len = live.prompt_tokens + emitted as usize;
-                        if remaining > 0 && exact_len < self.config.limits.max_sequence_tokens {
-                            transitions.push((
-                                slot,
-                                token.request,
-                                GrammarPark {
-                                    exact_len,
-                                    emitted,
-                                    remaining,
-                                    speculative_reasoning: false,
-                                    drop_reasoning: false,
-                                },
-                            ));
-                        } else {
-                            request.incoming.fail(Error::execution(
-                                ExecutionError::Completion,
-                                "grammar rejected token with no remaining output capacity",
-                            ));
-                            stopped.push(token.request);
-                        }
-                        continue;
-                    }
-                }
                 request.incoming.observe_token_with(token.token, || {
                     Ok(match request.carried.reused_prompt_tokens {
                         Some(reused) => reused,
@@ -4177,10 +4794,6 @@ impl<'a> Worker<'a> {
                     })
                 })?;
                 request.last_token = Some(token.token);
-                let was_open = request
-                    .reasoning
-                    .as_ref()
-                    .is_some_and(|reasoning| reasoning.reasoning_open());
                 if let Some(reasoning) = &mut request.reasoning {
                     if let Err(error) = reasoning.push(token.token) {
                         // The budget tracker surfaces errors the client decoder would also report.
@@ -4189,13 +4802,7 @@ impl<'a> Worker<'a> {
                         continue;
                     }
                 }
-                let is_open = request
-                    .reasoning
-                    .as_ref()
-                    .is_some_and(|reasoning| reasoning.reasoning_open());
-                if !speculative_grammar
-                    && let Some(grammar) = &mut request.incoming.prompt.grammar
-                {
+                if let Some(grammar) = &mut request.incoming.prompt.grammar {
                     if let Err(error) = grammar.advance(token.token) {
                         request.incoming.fail(
                             ExecutionError::Completion(Failure::caused_by(
@@ -4239,6 +4846,8 @@ impl<'a> Worker<'a> {
                         continue;
                     }
                 };
+                // Only count a token after reasoning, grammar, logprob, and output checks accept it.
+                request.incoming.record_generated(completed_at_ns);
                 if request.incoming.publications.get() != before {
                     self.scheduler
                         .advance_to(super::observation::monotonic_ns())?;
@@ -4260,39 +4869,38 @@ impl<'a> Worker<'a> {
                         && remaining > 0
                         && exact_len < self.config.limits.max_sequence_tokens
                     {
-                        match decide_grammar_transition(live, skipped, 0, can_toggle_in_place) {
-                            GrammarTransitionAction::ToggleInPlace => {
-                                self.scheduler
-                                    .set_grammar_constrained(token.request, false)?;
-                                self.admissions[slot]
-                                    .as_mut()
-                                    .unwrap()
-                                    .set_grammar(crate::model::AdmissionGrammar::Disabled);
-                            }
-                            GrammarTransitionAction::CheckpointPark { pause_for_drain } => {
-                                checkpoint_parks.push((
-                                    slot,
-                                    token.request,
-                                    GrammarPark {
-                                        exact_len,
-                                        emitted,
-                                        remaining,
-                                        speculative_reasoning: false,
-                                        drop_reasoning: false,
-                                    },
-                                    pause_for_drain,
-                                ));
-                            }
-                            GrammarTransitionAction::Rollback => {
-                                guard_transitions.push(GuardTransition {
-                                    slot,
-                                    handle: token.request,
+                        let can_toggle_live = skipped == 0
+                            && live.pending() == 0
+                            && can_toggle_in_place
+                            && !matches!(live.phase, RequestPhase::Inbound | RequestPhase::Finishing)
+                            && !(live.phase == RequestPhase::Snapshot
+                                && live.terminal_snapshot.is_some());
+                        if can_toggle_live {
+                            self.scheduler
+                                .set_grammar_constrained(token.request, false)?;
+                            self.admissions[slot]
+                                .as_mut()
+                                .unwrap()
+                                .set_grammar(crate::model::AdmissionGrammar::Disabled);
+                        } else if skipped == 0 && live.pending() == 0 && !live.deferred_prefill() {
+                            checkpoint_parks.push((
+                                slot,
+                                token.request,
+                                OneShotPark {
                                     exact_len,
                                     emitted,
                                     remaining,
-                                    action: GuardAction::Mask(None),
-                                });
-                            }
+                                },
+                            ));
+                        } else {
+                            guard_transitions.push(GuardTransition {
+                                slot,
+                                handle: token.request,
+                                exact_len,
+                                emitted,
+                                remaining,
+                                action: GuardAction::Mask(None),
+                            });
                         }
                     }
                 }
@@ -4320,220 +4928,29 @@ impl<'a> Worker<'a> {
                                 .and_then(|s| s.matched().map(str::to_owned)),
                         });
                     stopped.push(token.request);
-                } else if speculative_grammar && !is_open {
-                    let grammar_stopped = request
-                        .incoming
-                        .prompt
-                        .grammar
-                        .as_ref()
-                        .is_some_and(|grammar| grammar.is_stopped());
-                    let live = self.scheduler.request(token.request)?;
-                    let skipped = burst_counts[slot].saturating_sub(positions[slot] as u32);
-                    let emitted = live.generated_tokens.saturating_sub(skipped);
-                    let exact_len = live.prompt_tokens + emitted as usize;
-                    // If reasoning closed on the final token of a thinking-budget pass
-                    // with no overshoot, let `publish()` publish the terminal checkpoint
-                    // and transition with KV reuse.
-                    let let_publish_cut = skipped == 0
-                        && emitted == request.incoming.prompt.max_new_tokens
-                        && request.incoming.prompt.reasoning_cut.is_some();
-                    if !terminating_eos && !grammar_stopped && !let_publish_cut {
-                        let extra = request
-                            .incoming
-                            .prompt
-                            .reasoning_cut
-                            .as_ref()
-                            .map_or(0, |cut| cut.after);
-                        let remaining = request
-                            .incoming
-                            .prompt
-                            .max_new_tokens
-                            .saturating_sub(emitted)
-                            .saturating_add(extra);
-                        if remaining > 0 && exact_len < self.config.limits.max_sequence_tokens {
-                            if let Err(error) = request
-                                .incoming
-                                .prompt
-                                .grammar
-                                .as_mut()
-                                .unwrap()
-                                .sync_mask()
-                            {
-                                request.incoming.fail(
-                                    ExecutionError::Completion(Failure::caused_by(
-                                        format!("grammar advancement failed: {error}"),
-                                        error,
-                                    ))
-                                    .into(),
-                                );
-                                stopped.push(token.request);
-                                continue;
-                            }
-                            request.incoming.prompt.reasoning_cut = None;
-                            let drop_reasoning = !request.incoming.allow_reasoning_reentry();
-                            match decide_grammar_transition(
-                                live,
-                                skipped,
-                                extra,
-                                can_toggle_in_place,
-                            ) {
-                                GrammarTransitionAction::ToggleInPlace => {
-                                    let mask = request
-                                        .incoming
-                                        .prompt
-                                        .grammar
-                                        .as_ref()
-                                        .unwrap()
-                                        .mask()
-                                        .to_vec();
-                                    self.scheduler
-                                        .set_grammar_constrained(token.request, true)?;
-                                    request.incoming.grammar_reasoning_mode = Some(false);
-                                    if drop_reasoning {
-                                        request.reasoning = None;
-                                    }
-                                    self.admissions[slot]
-                                        .as_mut()
-                                        .unwrap()
-                                        .set_grammar(crate::model::AdmissionGrammar::Masked(mask));
-                                }
-                                GrammarTransitionAction::CheckpointPark { pause_for_drain } => {
-                                    checkpoint_parks.push((
-                                        slot,
-                                        token.request,
-                                        GrammarPark {
-                                            exact_len,
-                                            emitted,
-                                            remaining,
-                                            speculative_reasoning: false,
-                                            drop_reasoning,
-                                        },
-                                        pause_for_drain,
-                                    ));
-                                }
-                                GrammarTransitionAction::Rollback => {
-                                    transitions.push((
-                                        slot,
-                                        token.request,
-                                        GrammarPark {
-                                            exact_len,
-                                            emitted,
-                                            remaining,
-                                            speculative_reasoning: false,
-                                            drop_reasoning,
-                                        },
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                } else if !speculative_grammar
-                    && request.incoming.allow_reasoning_reentry()
-                    && !was_open
-                    && is_open
+                }
+            }
+        }
+        if let Some(controller) = &self.grammar_delivery {
+            let mut mask = async_committed_mask;
+            while mask != 0 {
+                let slot = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let generation = async_committed_gen[slot];
+                if !stopped
+                    .iter()
+                    .any(|h| h.slot as usize == slot && h.generation == generation)
                 {
-                    let grammar_ready = request
-                        .incoming
-                        .prompt
-                        .grammar
-                        .as_ref()
-                        .is_some_and(|grammar| !grammar.is_stopped() && !grammar.is_accepting());
-                    let live = self.scheduler.request(token.request)?;
-                    let skipped = burst_counts[slot].saturating_sub(positions[slot] as u32);
-                    let emitted = live.generated_tokens.saturating_sub(skipped);
-                    let remaining = request.incoming.prompt.max_new_tokens.saturating_sub(emitted);
-                    let exact_len = live.prompt_tokens + emitted as usize;
-                    if !terminating_eos
-                        && grammar_ready
-                        && remaining > 1
-                        && exact_len + 1 < self.config.limits.max_sequence_tokens
-                    {
-                        match decide_grammar_transition(live, skipped, 0, can_toggle_in_place) {
-                            GrammarTransitionAction::ToggleInPlace => {
-                                if speculative {
-                                    self.scheduler
-                                        .set_grammar_constrained(token.request, false)?;
-                                    self.admissions[slot].as_mut().unwrap().set_grammar(
-                                        crate::model::AdmissionGrammar::Disabled,
-                                    );
-                                } else {
-                                    self.admissions[slot].as_mut().unwrap().set_grammar(
-                                        crate::model::AdmissionGrammar::UnmaskedEnabled,
-                                    );
-                                }
-                                request.incoming.grammar_reasoning_mode = Some(true);
-                            }
-                            GrammarTransitionAction::CheckpointPark { pause_for_drain } => {
-                                checkpoint_parks.push((
-                                    slot,
-                                    token.request,
-                                    GrammarPark {
-                                        exact_len,
-                                        emitted,
-                                        remaining,
-                                        speculative_reasoning: true,
-                                        drop_reasoning: false,
-                                    },
-                                    pause_for_drain,
-                                ));
-                            }
-                            GrammarTransitionAction::Rollback => {
-                                transitions.push((
-                                    slot,
-                                    token.request,
-                                    GrammarPark {
-                                        exact_len,
-                                        emitted,
-                                        remaining,
-                                        speculative_reasoning: true,
-                                        drop_reasoning: false,
-                                    },
-                                ));
-                            }
-                        }
-                    }
+                    let tokens = std::mem::take(&mut async_committed_tokens[slot]);
+                    let _ =
+                        controller.confirm_committed(slot, generation, completion.fence.0, tokens);
                 }
             }
         }
         self.retire(&stopped)?;
-        for lane in &measured_step.lanes {
-            let slot = lane.request.slot as usize;
-            let Some(active) = self.active[slot].as_ref() else {
-                continue;
-            };
-            if active.request != lane.request || active.pending_grammar_park.is_none() {
-                continue;
-            }
-            let live = self.scheduler.request(lane.request)?;
-            if !live.paused_for_park() || live.pending() != 0 {
-                continue;
-            }
-            let exact_len = active.pending_grammar_park.as_ref().unwrap().exact_len;
-            if live.error_code.is_some() {
-                self.active[slot].as_mut().unwrap().pending_grammar_park = None;
-                self.scheduler.finish_for_park(lane.request)?;
-            } else if live.consumed_tokens <= exact_len as u64 && !live.deferred_prefill() {
-                self.scheduler.finish_for_park(lane.request)?;
-            } else {
-                let park = self.active[slot]
-                    .as_mut()
-                    .unwrap()
-                    .pending_grammar_park
-                    .take()
-                    .unwrap();
-                transitions.push((slot, lane.request, park));
-            }
-        }
-        for (slot, handle, park, pause_for_drain) in checkpoint_parks {
-            if pause_for_drain {
-                self.scheduler.pause_for_park(handle)?;
-            } else {
-                self.scheduler.finish_for_park(handle)?;
-            }
-            self.active[slot].as_mut().unwrap().pending_grammar_park = Some(park);
-        }
-        for (slot, _, park) in transitions {
-            self.park_grammar_transition(slot, &park)?;
+        for (slot, handle, park) in checkpoint_parks {
+            self.scheduler.finish_for_park(handle)?;
+            self.active[slot].as_mut().unwrap().pending_one_shot_park = Some(park);
         }
         for transition in guard_transitions {
             let mut tokens =
@@ -4552,8 +4969,6 @@ impl<'a> Worker<'a> {
                 transition.emitted,
                 transition.remaining,
                 false,
-                None,
-                false,
                 one_shot_mask,
             )?;
         }
@@ -4571,11 +4986,34 @@ impl<'a> Worker<'a> {
                     .request(active.request)?
                     .conditioned_window_ready()
                 {
-                    active.request = self.scheduler.resume_conditioned_window(active.request)?;
+                    let old_handle = active.request;
+                    let next_handle = self.scheduler.resume_conditioned_window(old_handle)?;
+                    active.request = next_handle;
                     self.admissions[slot]
                         .as_mut()
                         .ok_or("conditioned window lacks admission")?
-                        .handle = active.request;
+                        .handle = next_handle;
+                    if active.async_grammar {
+                        let rekey_result = match &self.grammar_delivery {
+                            Some(controller) => controller.rekey_slot(
+                                slot,
+                                old_handle.generation,
+                                next_handle.generation,
+                            ),
+                            None => Err(Error::execution(
+                                ExecutionError::State,
+                                "async grammar controller missing during conditioned-window resume",
+                            )),
+                        };
+                        if let Err(error) = rekey_result {
+                            active.async_grammar = false;
+                            active.incoming.fail(error);
+                            self.scheduler.cancel(next_handle)?;
+                            self.clear_active_slot(slot);
+                            progress = true;
+                            continue;
+                        }
+                    }
                     progress = true;
                 }
             }
@@ -4583,8 +5021,7 @@ impl<'a> Worker<'a> {
                 let live = self.scheduler.request(request.request)?;
                 if live.phase == RequestPhase::Finishing
                     && live.last_use() <= self.scheduler.completed()
-                    && !live.paused_for_park()
-                    && let Some(park) = request.pending_grammar_park.take()
+                    && let Some(park) = request.pending_one_shot_park.take()
                 {
                     if let Some(error) = live.error_code {
                         let handle = request.request;
@@ -4601,8 +5038,6 @@ impl<'a> Worker<'a> {
                             park.emitted,
                             park.remaining,
                             true,
-                            Some(park.speculative_reasoning),
-                            park.drop_reasoning,
                         )?;
                     }
                     progress = true;
@@ -4638,6 +5073,26 @@ impl<'a> Worker<'a> {
                                 }))
                         {
                             let cut = request.incoming.prompt.reasoning_cut.take().unwrap();
+                            if request.async_grammar {
+                                request.async_grammar = false;
+                                match reclaim_async_grammar(
+                                    self.grammar_delivery.as_ref(),
+                                    slot,
+                                    request.request.generation,
+                                ) {
+                                    Ok(grammar) => {
+                                        request.incoming.prompt.grammar = Some(grammar);
+                                    }
+                                    Err(error) => {
+                                        let handle = request.request;
+                                        request.incoming.fail(error);
+                                        self.scheduler.cancel(handle)?;
+                                        self.clear_active_slot(slot);
+                                        progress = true;
+                                        continue;
+                                    }
+                                }
+                            }
                             if let Some(grammar) = &mut request.incoming.prompt.grammar {
                                 if let Err(error) = grammar.sync_mask() {
                                     let handle = request.request;
@@ -4705,6 +5160,11 @@ impl<'a> Worker<'a> {
                                     .reasoning_budget_cuts
                                     .fetch_add(1, Ordering::Relaxed);
                                 self.metrics.progress(0, injected.len(), 0, 0, 0, 0);
+                                if !injected.is_empty() {
+                                    request.incoming.record_generated(
+                                        super::observation::monotonic_ns(),
+                                    );
+                                }
                             }
                             if !abandon && request.incoming.cancelled.load(Ordering::Acquire) {
                                 continue;
@@ -4718,9 +5178,6 @@ impl<'a> Worker<'a> {
                             }
                             let remaining = cut.after.saturating_sub(injected.len() as u32);
                             if remaining > 0 && !budget_stop {
-                                if request.incoming.prompt.grammar.is_some() {
-                                    request.incoming.grammar_reasoning_mode = Some(false);
-                                }
                                 let appended: &[u32] = if forced { &injected } else { &[] };
                                 self.park(slot, appended, remaining)?;
                                 progress = true;
@@ -4813,7 +5270,7 @@ impl<'a> Worker<'a> {
         let Some(active) = self.active[slot].as_ref() else {
             return Ok(false);
         };
-        if active.pending_grammar_park.is_some() {
+        if active.pending_one_shot_park.is_some() {
             return Ok(false);
         }
         let handle = active.request;
@@ -4845,25 +5302,9 @@ impl<'a> Worker<'a> {
         }
         tokens.extend_from_slice(appended);
         let generated = live.generated_tokens;
-        self.park_with_tokens(slot, tokens, generated, remaining, true, None, false)
+        self.park_with_tokens(slot, tokens, generated, remaining, true)
     }
 
-    fn park_grammar_transition(&mut self, slot: usize, park: &GrammarPark) -> Result<()> {
-        let handle = self.active[slot].as_ref().unwrap().request;
-        let live = self.scheduler.request(handle)?;
-        let tokens = live.tokens()[..park.exact_len].to_vec();
-        self.park_with_tokens(
-            slot,
-            tokens,
-            park.emitted,
-            park.remaining,
-            false,
-            Some(park.speculative_reasoning),
-            park.drop_reasoning,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn park_with_tokens(
         &mut self,
         slot: usize,
@@ -4871,22 +5312,10 @@ impl<'a> Worker<'a> {
         generated: u32,
         remaining: u32,
         publish_terminal: bool,
-        grammar_reasoning_mode: Option<bool>,
-        drop_reasoning: bool,
     ) -> Result<()> {
-        self.park_with_tokens_and_mask(
-            slot,
-            tokens,
-            generated,
-            remaining,
-            publish_terminal,
-            grammar_reasoning_mode,
-            drop_reasoning,
-            None,
-        )
+        self.park_with_tokens_and_mask(slot, tokens, generated, remaining, publish_terminal, None)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn park_with_tokens_and_mask(
         &mut self,
         slot: usize,
@@ -4894,8 +5323,6 @@ impl<'a> Worker<'a> {
         generated: u32,
         remaining: u32,
         publish_terminal: bool,
-        grammar_reasoning_mode: Option<bool>,
-        drop_reasoning: bool,
         one_shot_mask: Option<Vec<i32>>,
     ) -> Result<()> {
         let handle = self.active[slot].as_ref().unwrap().request;
@@ -4903,30 +5330,47 @@ impl<'a> Worker<'a> {
         let (prompt_tokens, reused) = (live.prompt_tokens, live.reused_prompt_tokens());
         let checkpoint_accounting = live.checkpoint_accounting();
         let live_last_output_ns = live.accounting().last_output_ns;
+        let preempted = live.preempted();
         if publish_terminal {
             self.scheduler.finish(handle)?;
         } else {
             self.scheduler.cancel(handle)?;
         }
-        let mut active = self.clear_active_slot(slot).unwrap();
+        let mut reclaimed_grammar: Option<crate::grammar::RequestGrammar> = None;
+        if let Some(active) = self.active[slot].as_mut()
+            && active.async_grammar
+        {
+            active.async_grammar = false;
+            match reclaim_async_grammar(
+                self.grammar_delivery.as_ref(),
+                slot,
+                handle.generation,
+            ) {
+                Ok(grammar) => reclaimed_grammar = Some(grammar),
+                Err(error) => {
+                    let active = self.clear_active_slot(slot).unwrap();
+                    active.incoming.fail(error);
+                    return Ok(());
+                }
+            }
+        }
+        let active = self.clear_active_slot(slot).unwrap();
         let last_output_ns = live_last_output_ns
             .into_iter()
             .chain(active.carried.last_output_ns)
             .max();
-        if drop_reasoning {
-            active.reasoning = None;
-        }
         let mut incoming = active.incoming;
+        if let Some(grammar) = reclaimed_grammar {
+            incoming.prompt.grammar = Some(grammar);
+        }
         crate::model::prompt_metadata(&mut incoming.prompt.data)
             .extend_text(incoming.prompt.tokens.len(), tokens.len())?;
         incoming.prompt.tokens = tokens;
         incoming.prompt.max_new_tokens = remaining;
-        if let Some(mode) = grammar_reasoning_mode {
-            incoming.grammar_reasoning_mode = Some(mode);
-        }
         incoming.one_shot_mask = one_shot_mask;
         incoming.readmitted = true;
         incoming.blocked = None;
+        incoming.fanout_leader = None;
         incoming.clear_pool_lookup();
         incoming.restore_wait = RestoreWait::default();
         self.begin_pool_lookups(std::slice::from_mut(&mut incoming));
@@ -4934,6 +5378,7 @@ impl<'a> Worker<'a> {
         let generated_tokens = active.carried.generated_tokens + generated;
         incoming.prompt.sampling.seed = continuation_seed(seed, generated_tokens);
         let parked = Parked {
+            swapped: preempted.then(|| self.metrics.swap_request()),
             checkpoint_accounting,
             last_token: active.last_token,
             stops: active.stops,
@@ -4953,6 +5398,19 @@ impl<'a> Worker<'a> {
     }
 
     fn retire(&mut self, stopped: &[RequestHandle]) -> Result<()> {
+        if let Some(controller) = &self.grammar_delivery {
+            for &handle in stopped {
+                let slot = handle.slot as usize;
+                if self
+                    .active
+                    .get(slot)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|a| a.request == handle && a.async_grammar)
+                {
+                    controller.unregister_slot(slot, handle.generation);
+                }
+            }
+        }
         cancel_stopped(
             stopped,
             &mut self.scheduler,
@@ -5152,19 +5610,53 @@ impl<'a> Worker<'a> {
                 });
             }
         }
-        if executor.submit_step(
+        let submitted_ns = super::observation::monotonic_ns();
+        let staged_grammar_hint = if let Some(controller) = &self.grammar_delivery
+            && executor.manifest().graphs[graph].grammar_delivery
+        {
+            let constrained_rows: usize = step
+                .lanes
+                .iter()
+                .enumerate()
+                .filter(|(_, lane)| {
+                    self.active
+                        .get(lane.request.slot as usize)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|a| a.request == lane.request && a.async_grammar)
+                })
+                .map(|(row, lane)| async_grammar_lane_rows(step.lane_kind(row), lane.tokens))
+                .sum();
+            controller.stage_step_hint(fence.0, constrained_rows);
+            true
+        } else {
+            false
+        };
+        let submitted = executor.submit_step(
             graph,
             &uploads,
             empty_queue,
             feedback,
-        )? != Some(fence)
+        );
+        if staged_grammar_hint
+            && !matches!(submitted, Ok(Some(returned)) if returned == fence)
+            && let Some(controller) = &self.grammar_delivery
         {
+            controller.clear_step_hint(fence.0);
+        }
+        if submitted? != Some(fence) {
             return Err("executor refused a reserved scheduler submission".into());
         }
         observe_submission(self.metrics, &self.scheduler, step, executor.outstanding())?;
+        if step.kind.is_text_forward() || step.kind == GraphKind::Vision {
+            for lane in &step.lanes {
+                if let Some(active) = self.active(lane.request) {
+                    active.incoming.record_submission(submitted_ns);
+                }
+            }
+        }
         self.metrics
             .scheduler_trace
-            .submitted(super::observation::monotonic_ns(), graph, step, feedback);
+            .submitted(submitted_ns, graph, step, feedback);
         Ok(true)
     }
 
@@ -5191,8 +5683,10 @@ impl<'a> Worker<'a> {
             self.scheduler.clear_host_restore_hints();
         }
         let estimate_restore_ns = |bytes: u64| -> u64 {
-            let rate_bps = if poll_stats.inbound_rate.is_finite() && poll_stats.inbound_rate > 0.0 {
-                poll_stats.inbound_rate
+            let rate_bps = if poll_stats.active_inbound_rate.is_finite()
+                && poll_stats.active_inbound_rate > 0.0
+            {
+                poll_stats.active_inbound_rate
             } else if poll_stats.slots_total > poll_stats.intake_slots {
                 flare_selene::INITIAL_MEMORY_RATE
             } else {
@@ -5232,7 +5726,13 @@ impl<'a> Worker<'a> {
                 StoreEvent::Deferred { checkpoint, reason } => {
                     self.scheduler.unpin_checkpoint(checkpoint)?;
                     released = true;
-                    if !self.deferred_stores.iter().any(|(id, _)| *id == checkpoint) {
+                    if let Some((_, existing)) = self
+                        .deferred_stores
+                        .iter_mut()
+                        .find(|(id, _)| *id == checkpoint)
+                    {
+                        *existing = reason;
+                    } else {
                         self.deferred_stores.push((checkpoint, reason));
                     }
                 }
@@ -5305,7 +5805,7 @@ impl<'a> Worker<'a> {
                 let clear = match incoming.blocked {
                     Some(AdmissionBlock::Capacity(_)) => released,
                     Some(AdmissionBlock::StoreInbound) => fetched,
-                    None => false,
+                    Some(AdmissionBlock::GroupLeader(_)) | None => false,
                 };
                 if clear {
                     incoming.blocked = None;
@@ -5361,6 +5861,14 @@ impl<'a> Worker<'a> {
         self.store_outbound_in_flight = store_stats.outbound_in_flight;
         let retry = current_progress != self.store_progress;
         self.store_progress = current_progress;
+        if self.draining_for_sleep {
+            let _ = self.scheduler.take_publications();
+            self.metrics.store(store.stats());
+            for handle in requeued {
+                self.requeue(handle, false);
+            }
+            return Ok(progress);
+        }
         let mut pending = Pending::new();
         for publication in self.scheduler.take_publications() {
             pending.claim(publication, None, true);
@@ -5379,7 +5887,12 @@ impl<'a> Worker<'a> {
                 continue;
             }
             if let Some(publication) = self.scheduler.publication(id) {
-                if retry {
+                // Rolling back a streamed write releases its pin, budget, and queue slot,
+                // not disk space. Hold Budget and Queue retries until backoff expires.
+                if retry
+                    && !(matches!(reason, StoreReason::Budget | StoreReason::Queue)
+                        && store_stats.disk_write_backoff)
+                {
                     pending.claim(publication, Some(reason), false);
                 } else {
                     blocked_ancestors.insert(publication.key, Some(reason));
@@ -5393,13 +5906,12 @@ impl<'a> Worker<'a> {
                     .fetch_add(1, Ordering::Relaxed);
             }
         }
-        let resources = CopyoutResources {
-            completed: self.scheduler.completed(),
-            scheduler: self.scheduler.stats(),
-            exports: self.exports.len(),
-            next: next_admission(&self.scheduler, &self.parked, &self.pending)
-                .map(|next| (next.prompt_tokens, next.max_new_tokens, next.growable)),
-        };
+        let resources = CopyoutResources::capture(
+            &self.scheduler,
+            self.exports.len(),
+            &self.parked,
+            &self.pending,
+        );
         let retry_copyouts = retry || progress || self.copyout_resources != Some(resources);
         self.copyout_resources = Some(resources);
         let deferred_copyouts = std::mem::take(&mut self.deferred_copyouts);
@@ -5693,7 +6205,9 @@ impl<'a> Worker<'a> {
             .retain(|id, _| active_queue_retries.contains(id) || seen_copyouts.contains(id));
         self.deferred_stores = waiting;
         // Store gauges change without events, so they are refreshed every pass.
-        self.metrics.store(store.stats());
+        let stats = store.stats();
+        self.store_in_flight = stats.inbound_in_flight > 0 || stats.outbound_in_flight > 0;
+        self.metrics.store(stats);
         for handle in requeued {
             self.requeue(handle, false);
         }
@@ -5749,25 +6263,52 @@ impl<'a> Worker<'a> {
         Ok(progress)
     }
 
+    fn active(&self, handle: RequestHandle) -> Option<&Active<'_>> {
+        self.active
+            .get(handle.slot as usize)
+            .and_then(Option::as_ref)
+            .filter(|active| active.request == handle)
+    }
+
     /// Return a retired request to the front of the queue for another admission.
     fn requeue(&mut self, handle: RequestHandle, host_lookup: bool) {
-        let slot = handle.slot as usize;
-        if !self.active[slot]
-            .as_ref()
-            .is_some_and(|active| active.request == handle)
-        {
+        if self.active(handle).is_none() {
             return;
+        }
+        let slot = handle.slot as usize;
+        let mut reclaimed_grammar: Option<crate::grammar::RequestGrammar> = None;
+        if let Some(active) = self.active[slot].as_mut()
+            && active.async_grammar
+        {
+            active.async_grammar = false;
+            match reclaim_async_grammar(
+                self.grammar_delivery.as_ref(),
+                slot,
+                handle.generation,
+            ) {
+                Ok(grammar) => reclaimed_grammar = Some(grammar),
+                Err(error) => {
+                    let active = self.clear_active_slot(slot).unwrap();
+                    active.incoming.fail(error);
+                    return;
+                }
+            }
         }
         let active = self.clear_active_slot(slot).unwrap();
         let mut incoming = active.incoming;
+        if let Some(grammar) = reclaimed_grammar {
+            incoming.prompt.grammar = Some(grammar);
+        }
         incoming.host_lookup = host_lookup;
         if !host_lookup {
             incoming.clear_pool_lookup();
         }
+        incoming.clear_pre_token_submission();
         incoming.readmitted = true;
         self.parked.push_front((
             incoming,
             Parked {
+                swapped: None,
                 checkpoint_accounting: active.checkpoint_accounting,
                 last_token: active.last_token,
                 stops: active.stops,
@@ -5808,7 +6349,8 @@ impl<'a> Worker<'a> {
         for request in self.active.iter().flatten() {
             request.incoming.fail(error.clone());
         }
-        for (request, _) in &self.parked {
+        for (request, parked) in &mut self.parked {
+            parked.swapped = None;
             request.fail(error.clone());
         }
         for request in &self.pending {
@@ -5980,9 +6522,10 @@ fn begin_pool_lookup(
             return false;
         }
     } else {
-        let Ok(plan) = scheduler.plan_admission_with_core_parameters(
-            &incoming.spec(false),
+        let Ok(plan) = scheduler.plan_admission_with_core_parameters_and_salt(
+            &incoming.spec(),
             &incoming.prompt.core_parameters,
+            incoming.prompt.cache_salt(),
         ) else {
             return false;
         };
@@ -6088,10 +6631,15 @@ fn admit_with_checkpoint_accounting<'m>(
     scheduler: &mut RequestScheduler,
     spec: RequestSpec,
     core_parameters: &crate::model::CoreParameters,
+    cache_salt: Option<&str>,
     accounting: Option<crate::scheduler::CheckpointAccounting>,
     migrate: Option<KvMigrateFn<'_, 'm>>,
 ) -> Result<RequestHandle> {
-    let plan = scheduler.plan_admission_with_core_parameters(&spec, core_parameters)?;
+    let plan = scheduler.plan_admission_with_core_parameters_and_salt(
+        &spec,
+        core_parameters,
+        cache_salt,
+    )?;
     Ok(admit_planned_with_device_tiering(scheduler, spec, plan, None, accounting, migrate)?.handle)
 }
 
@@ -6162,6 +6710,7 @@ struct HostAdmissionProbe<'a> {
     prefill_spans: &'a [std::ops::Range<usize>],
     conditioned_images: &'a [crate::frontend::images::PreparedImageInput],
     core_parameters: &'a crate::model::CoreParameters,
+    cache_salt: Option<&'a str>,
     pool_lookup: Option<&'a flare_selene::pool::LookupTicket>,
     queued_plan: Option<&'a crate::scheduler::AdmissionPlan>,
     plan_refreshed: bool,
@@ -6186,6 +6735,7 @@ fn admit_with_host_store<'m>(
         prefill_spans,
         conditioned_images,
         core_parameters,
+        cache_salt,
         pool_lookup,
         queued_plan,
         plan_refreshed,
@@ -6198,7 +6748,11 @@ fn admit_with_host_store<'m>(
             scheduler.refresh_admission_plan_in_place(&mut plan)?;
             plan
         }
-        (None, _) => scheduler.plan_admission_with_core_parameters(&spec, core_parameters)?,
+        (None, _) => scheduler.plan_admission_with_core_parameters_and_salt(
+            &spec,
+            core_parameters,
+            cache_salt,
+        )?,
     };
     let reused = (plan.resident_tokens() != 0)
         .then(|| plan.history().key_at(plan.resident_tokens()))
@@ -6354,6 +6908,7 @@ fn admit_with_host_store<'m>(
                     scheduler,
                     spec,
                     core_parameters,
+                    cache_salt,
                     accounting.clone(),
                     migrate.as_deref_mut(),
                 )?;
@@ -6391,6 +6946,7 @@ fn admit_with_host_store<'m>(
                 scheduler,
                 spec,
                 core_parameters,
+                cache_salt,
                 Some(admitted_accounting),
                 migrate,
             )
@@ -6461,6 +7017,15 @@ fn validate_sampling_admissions(
             .ok_or("sampling submission lacks its matching admission")?;
     }
     Ok(())
+}
+
+/// Number of target logit rows evaluated by asynchronous mid-graph grammar delivery for one lane.
+fn async_grammar_lane_rows(kind: GraphKind, lane_tokens: usize) -> usize {
+    if kind.is_prefill() || kind == GraphKind::Resume {
+        1
+    } else {
+        lane_tokens.max(1)
+    }
 }
 
 fn observe_submission(
@@ -6658,10 +7223,12 @@ mod tests {
                     max_images: 4,
                     patches_per_feature: 4,
                     patch_capacities: vec![256, 1024, 4096, 16384],
+                    patch_features: 0,
                 },
 
                 draft_pages_per_request: 1,
                 completion_inputs: vec![],
+                async_grammar_graphs: vec![],
 
                 state_rows_per_request: None,
                 core_parameters: vec![],
@@ -6765,8 +7332,8 @@ mod tests {
                 logprob_token_ids: vec![],
                 prompt_logprobs: false,
                 ignore_eos: false,
+                cache_salt: None,
                 grammar: None,
-                grammar_reasoning: None,
                 tml_guard: None,
                 preserve_message_anchor: false,
             },
@@ -6778,6 +7345,7 @@ mod tests {
             outcome: outcome.clone(),
             metrics,
             observation: None,
+            timings: Default::default(),
             host_lookup: true,
             readmitted: false,
             prompt_score_end: 0,
@@ -6789,8 +7357,8 @@ mod tests {
             host_lookup_outcome: None,
             pool_plan: None,
             restore_wait: RestoreWait::default(),
-            grammar_reasoning_mode: None,
             one_shot_mask: None,
+            fanout_leader: None,
         };
         (
             incoming,
@@ -6798,6 +7366,7 @@ mod tests {
                 events: receiver,
                 _capacity: None,
                 admission: admitted,
+                admission_resolved: false,
                 first_token: Some(first_token_ready),
                 cancelled,
                 failure,
@@ -6930,6 +7499,7 @@ mod tests {
 
                 draft_pages_per_request: 0,
                 completion_inputs: vec![],
+                async_grammar_graphs: vec![],
 
                 state_rows_per_request: None,
                 core_parameters: vec![],
@@ -7079,7 +7649,8 @@ mod tests {
             carried: Carried::default(),
             checkpoint_accounting: Default::default(),
             reasoning: None,
-            pending_grammar_park: None,
+            pending_one_shot_park: None,
+            async_grammar: false,
         };
         let mut active: [Option<Active<'_>>; 4] = std::array::from_fn(|_| None);
         active[failed.slot as usize] = Some(make_active(failed, incoming));
@@ -7275,7 +7846,8 @@ mod tests {
             carried: Carried::default(),
             checkpoint_accounting: Default::default(),
             reasoning: None,
-            pending_grammar_park: None,
+            pending_one_shot_park: None,
+            async_grammar: false,
         };
         request.incoming.observe_token(0, 0);
         assert!(!request.emit_output(0, &[248046], None).unwrap());
@@ -7453,6 +8025,10 @@ mod tests {
             assert_eq!(incoming.metrics.completed.load(Ordering::Relaxed), 0);
             assert_eq!(incoming.metrics.cancelled.load(Ordering::Relaxed), 0);
 
+            let finished = incoming.metrics.finished.each_ref().map(|n| n.load(Ordering::Relaxed));
+            assert_eq!(finished[FinishReason::Error as usize], 1);
+            assert_eq!(finished.iter().sum::<u64>(), 1);
+
             // Overflow on a trailing stop token just before `emit_finished` must
             // suppress the terminal `Finished` event even if space later opens.
             let (mut incoming, mut generation) = stream(1);
@@ -7476,9 +8052,9 @@ mod tests {
             let outcome = RequestOutcome::new(metrics.clone(), true);
             if drop_first {
                 outcome.on_reader_drop();
-                outcome.record_generated();
+                outcome.record_generated(FinishReason::Stop);
             } else {
-                outcome.record_generated();
+                outcome.record_generated(FinishReason::Stop);
                 outcome.on_reader_drop();
             }
             assert_eq!(metrics.cancelled.load(Ordering::Relaxed), 1);
@@ -7491,7 +8067,7 @@ mod tests {
         let metrics = Arc::new(super::super::metrics::Metrics::new(0, 0, 0, 16));
         let outcome = RequestOutcome::new(metrics.clone(), false);
         outcome.on_reader_drop();
-        outcome.record_generated();
+        outcome.record_generated(FinishReason::Stop);
         assert_eq!(metrics.completed.load(Ordering::Relaxed), 1);
         assert_eq!(metrics.cancelled.load(Ordering::Relaxed), 0);
         assert_eq!(metrics.failed.load(Ordering::Relaxed), 0);
@@ -7502,12 +8078,12 @@ mod tests {
             let metrics = Arc::new(super::super::metrics::Metrics::new(0, 0, 0, 16));
             let outcome = RequestOutcome::new(metrics.clone(), true);
             if generated_first {
-                outcome.record_generated();
+                outcome.record_generated(FinishReason::Stop);
             }
             outcome.record_failed();
-            outcome.record_generated();
+            outcome.record_generated(FinishReason::Stop);
             outcome.record_cancelled();
-            outcome.record_completed();
+            outcome.record_completed(FinishReason::Stop);
             outcome.on_reader_drop();
             assert_eq!(metrics.failed.load(Ordering::Relaxed), 1);
             assert_eq!(metrics.completed.load(Ordering::Relaxed), 0);
@@ -7548,7 +8124,9 @@ mod tests {
                             scope.spawn(move || {
                                 b1.wait();
                                 match w_op {
-                                    WorkerOp::Generated => worker_outcome.record_generated(),
+                                    WorkerOp::Generated => {
+                                        worker_outcome.record_generated(FinishReason::Stop)
+                                    }
                                     WorkerOp::Cancelled => worker_outcome.record_cancelled(),
                                     WorkerOp::Failed => worker_outcome.record_failed(),
                                 }
@@ -7558,7 +8136,9 @@ mod tests {
                             scope.spawn(move || {
                                 b2.wait();
                                 match c_op {
-                                    ConsumerOp::Complete => consumer_outcome.record_completed(),
+                                    ConsumerOp::Complete => {
+                                        consumer_outcome.record_completed(FinishReason::Stop)
+                                    }
                                     ConsumerOp::Fail => consumer_outcome.record_failed(),
                                     ConsumerOp::Drop => consumer_outcome.on_reader_drop(),
                                 }
@@ -7574,6 +8154,11 @@ mod tests {
                             1,
                             "expected exactly one counter increment for defer={defer_completion}, counts={counts:?}"
                         );
+                        let finished = metrics.finished.each_ref().map(|n| n.load(Ordering::Relaxed));
+                        assert_eq!(finished.iter().sum::<u64>(), 1);
+                        assert_eq!(finished[FinishReason::Stop as usize], counts.0);
+                        assert_eq!(finished[FinishReason::Abort as usize], counts.1);
+                        assert_eq!(finished[FinishReason::Error as usize], counts.2);
                         if defer_completion {
                             if matches!((w_op, c_op), (WorkerOp::Generated, ConsumerOp::Drop)) {
                                 assert_eq!(counts, (0, 1, 0));
@@ -7627,10 +8212,12 @@ mod tests {
                     max_images: 4,
                     patches_per_feature: 4,
                     patch_capacities: vec![256, 1024, 4096, 16384],
+                    patch_features: 0,
                 },
 
                 draft_pages_per_request: 1,
                 completion_inputs: vec![],
+                async_grammar_graphs: vec![],
 
                 state_rows_per_request: None,
                 core_parameters: vec![],
@@ -7734,8 +8321,12 @@ mod tests {
         )
         .unwrap();
         let mem_shared = mem_prep.into_shared().unwrap();
-        let mem_binding =
-            crate::offload::Binding::new(SeleneBinding::new(mem_shared, 0), Vec::new(), None);
+        let mem_binding = crate::offload::Binding::new(
+            SeleneBinding::new(mem_shared, 0),
+            Vec::new(),
+            None,
+            crate::offload::GpuCodecSleepHandle::default(),
+        );
         assert!(validate_rank_process_offload(None, Some(&mem_binding)).is_ok());
         let err = validate_rank_process_offload(Some(&peers_one), Some(&mem_binding))
             .unwrap_err()
@@ -7871,8 +8462,12 @@ mod tests {
         )
         .unwrap();
         startup.attach(prep, &NoCopies).unwrap();
-        let pool_binding =
-            crate::offload::Binding::new(startup.binding(0).unwrap(), Vec::new(), None);
+        let pool_binding = crate::offload::Binding::new(
+            startup.binding(0).unwrap(),
+            Vec::new(),
+            None,
+            crate::offload::GpuCodecSleepHandle::default(),
+        );
 
         // Before join_rank_zero: rejected with the single-process error.
         let pre_join_err = validate_rank_process_offload(Some(&peers_one), Some(&pool_binding))
@@ -7913,6 +8508,7 @@ mod tests {
 
         let empty_manifest = |device: i32, engram: Option<Binding>| ExecutionManifest {
             engram,
+            grammar_delivery: None,
             collectives: None,
             async_transfers: None,
             cache: None,
@@ -7927,7 +8523,7 @@ mod tests {
             graphs: Vec::new(),
             async_transfer_channels: 0,
             queued_upload_module: None,
-            peer_copy_graphs: Vec::new(),
+            peer_copy_graphs: Vec::new(), video_outputs: Vec::new(),
             tuning_graphs: Vec::new(),
             persistent_workers: Vec::new(),
         };
@@ -8127,6 +8723,16 @@ mod tests {
             validate_channel_health("experts", 2, ChannelState::Stopped, None)
                 .expect_err("unexpectedly stopped channel must fail step health check");
         assert!(stopped_err.to_string().contains("Stopped"));
+    }
+
+    #[test]
+    fn async_grammar_lane_rows_counts_resume_and_prefill_as_one_target_row() {
+        assert_eq!(async_grammar_lane_rows(GraphKind::Resume, 0), 1);
+        assert_eq!(async_grammar_lane_rows(GraphKind::Prefill, 256), 1);
+        assert_eq!(async_grammar_lane_rows(GraphKind::TerminalPrefill, 4096), 1);
+        assert_eq!(async_grammar_lane_rows(GraphKind::ScoredPrefill, 64), 1);
+        assert_eq!(async_grammar_lane_rows(GraphKind::Decode, 1), 1);
+        assert_eq!(async_grammar_lane_rows(GraphKind::Speculative, 6), 6);
     }
 }
 

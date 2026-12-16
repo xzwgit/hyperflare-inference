@@ -32,6 +32,7 @@ mod launch;
 #[cfg(unix)]
 mod orbit;
 mod parallax;
+mod plan_memory;
 mod trust;
 #[cfg(windows)]
 use flare::windows;
@@ -152,17 +153,21 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                         .hub_cache(&home)
                         .unwrap_or_else(|| cache_support::hub_cache_default(&home)),
                     configuration.roce_selection(),
+                    configuration.preparation_checkout(&home),
+                    !agent_args.no_mdns,
                 ),
                 Some(cli::AgentCommand::Install {
                     join_code,
                     accept_first,
                     listen,
                     core_cache,
+                    no_mdns,
                 }) => orbit::agent::install(
                     &listen,
                     join_code.as_deref(),
                     accept_first,
                     core_cache.as_deref(),
+                    no_mdns,
                 ),
                 Some(cli::AgentCommand::Pair {
                     hosts,
@@ -213,10 +218,14 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     }
     let bind = args.bind_address();
     let advertise = !args.no_advertise;
+    let cost_cache = !args.scheduler.no_scheduler_cost_cache;
     if args.rank.is_some_and(|rank| rank != 0) {
         args.serving.select_gpus(1);
     }
-    if !args.gpus.is_empty() {
+    let skip_env_for_offline_plan = args.plan_memory
+        && !args.plan_free_memory.is_empty()
+        && std::env::var_os("CUDA_VISIBLE_DEVICES").is_some_and(|v| v.is_empty());
+    if !args.gpus.is_empty() && !skip_env_for_offline_plan {
         environment::configure(&args.gpus)?;
     }
     let key = configuration
@@ -244,6 +253,17 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         configuration
             .apply_model(&mut args.serving, &authorized.model_names()?)
             .map_err(|error| error.to_string())?;
+        if args.plan_memory {
+            select_plan_memory_devices(
+                &mut args,
+                &authorized,
+                &mut progress,
+                skip_env_for_offline_plan,
+            )?;
+            progress.finish_animation();
+            plan_memory::run(&args, authorized)?;
+            return Ok(std::process::ExitCode::SUCCESS);
+        }
         configure_core_devices(&mut args, &authorized, &mut progress)?;
         _lease = lease;
         if let Some((world, _)) = flare_helios::runtime_core::core_cluster(&authorized)
@@ -310,6 +330,17 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         configuration
             .apply_model(&mut args.serving, &authorized.model_names()?)
             .map_err(|error| error.to_string())?;
+        if args.plan_memory {
+            select_plan_memory_devices(
+                &mut args,
+                &authorized,
+                &mut progress,
+                skip_env_for_offline_plan,
+            )?;
+            progress.finish_animation();
+            plan_memory::run(&args, authorized)?;
+            return Ok(std::process::ExitCode::SUCCESS);
+        }
         configure_core_devices(&mut args, &authorized, &mut progress)?;
         (authorized, lease)
     };
@@ -378,8 +409,8 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let phase = progress.phase("Read model configuration", None);
     let mut config = owner.server_config().clone();
     config["bind"] = bind.to_string().into();
-    if let Some(alpha) = args.serving.mtp_adaptive_verification_alpha {
-        config["mtp_adaptive_verification_alpha"] = alpha.into();
+    if let Some(alpha) = &args.serving.mtp_adaptive_verification_alpha {
+        config["mtp_adaptive_verification_alpha"] = alpha.to_json_value();
     }
     config["scheduler_policy"] = args.scheduler_policy.into();
     if let Some(value) = args.scheduler_terminal_value {
@@ -391,18 +422,51 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if let Some(fraction) = args.scheduler_checkpoint_extra_work_fraction {
         config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
     }
+    if let Some(idle) = args.sleep_on_idle.filter(|d| !d.is_zero()) {
+        config["sleep_on_idle_seconds"] = idle.as_secs().into();
+    }
+    if let Some(level) = args.sleep_on_idle_level {
+        config["sleep_on_idle_level"] = level.to_string().into();
+    }
+    if args.wake_on_request {
+        config["wake_on_request"] = true.into();
+    }
+    args.scheduler.configure(&mut config);
     if let Some(name) = args.served_model_name {
         config["served_names"] = serde_json::json!([name]);
     }
     config["api_key"] = key.into();
     config["thinking_token_budget"] = serde_json::json!(configuration.thinking_token_budget());
+    if let Some(dir) = &args.video_dir {
+        config["video_dir"] = dir.to_string_lossy().into_owned().into();
+    }
     phase.finish(config["model_id"].as_str().unwrap_or_default());
-    serve(owner, config, progress, cluster, routing, advertise)?;
+    serve(owner, config, progress, cluster, routing, advertise, cost_cache)?;
     #[cfg(unix)]
     if let Some(peers) = launched {
         peers.finish().map_err(|e| e.to_string())?;
     }
     Ok(std::process::ExitCode::SUCCESS)
+}
+
+fn select_plan_memory_devices(
+    args: &mut cli::Run,
+    core: &flare_helios::runtime_core::AuthorizedCore,
+    progress: &mut StartupProgress,
+    skip_env: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if args.gpus.is_empty() {
+        let local_ranks = if flare_helios::runtime_core::core_cluster(core).is_some() {
+            1
+        } else {
+            flare_helios::runtime_core::rank_needs(core).len()
+        };
+        args.serving.select_gpus(local_ranks);
+        if !skip_env {
+            progress.with_animation_paused(|| environment::configure(&args.gpus))?;
+        }
+    }
+    Ok(())
 }
 
 fn configure_core_devices(
@@ -618,6 +682,39 @@ fn orbit_command(args: cli::OrbitArgs, matches: &clap::ArgMatches) -> Result<(),
             push.transfer_streams,
         ),
         cli::OrbitCommand::Cores { cluster } => controller.cores(cluster.as_deref()),
+        cli::OrbitCommand::Discover { timeout } => orbit::controller::Controller::discover(timeout),
+        cli::OrbitCommand::Check {
+            cluster,
+            roce_ring,
+            roce_chain,
+            roce_proxy,
+            roce_switch_only,
+            write,
+        } => controller
+            .check(
+                cluster.as_deref(),
+                cluster::Shape::from_flags(roce_ring, roce_chain, roce_proxy),
+                roce_switch_only,
+                write,
+            )
+            .map(|_| ()),
+        cli::OrbitCommand::Prepare {
+            recipe,
+            cluster,
+            gpu,
+            rendezvous_port,
+            export_options,
+        } => controller.prepare(
+            &recipe,
+            cluster.as_deref(),
+            gpu,
+            rendezvous_port,
+            &export_options,
+        ),
+        cli::OrbitCommand::Apply { dry_run } => {
+            let defaults = cli::Run::orbit_defaults();
+            controller.apply(dry_run, &defaults).map(|_| ())
+        }
         cli::OrbitCommand::Run(run) => {
             let run_matches = matches.subcommand_matches("run").unwrap();
             controller.run(
@@ -646,6 +743,7 @@ fn orbit_command(args: cli::OrbitArgs, matches: &clap::ArgMatches) -> Result<(),
                     detach: run.detach,
                     verify_weights: run.serving.verify_weights,
                     run_args: run.run_args(),
+                    spec_digest_override: None,
                 },
             )
         }
@@ -724,9 +822,10 @@ fn serve(
     )>,
     routing: cluster::Routing,
     advertise: bool,
+    cost_cache: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if cluster.is_none() {
-        return serve_local(owner, config, progress, advertise);
+        return serve_local(owner, config, progress, advertise, cost_cache);
     }
     // SAFETY: This executable loads a trusted core and retains its resources
     // until the native server confirms every replay stream has drained.
@@ -842,9 +941,16 @@ fn serve_local(
     config: serde_json::Value,
     mut progress: StartupProgress,
     advertise: bool,
+    cost_cache: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let phase = progress.phase("Load tokenizer", None);
     let mut loaded = flare_helios::server::LoadedSession::new(owner, config)?;
+    #[cfg(target_os = "linux")]
+    if cost_cache && let Ok(home) = environment::home_directory() {
+        loaded.set_graph_cost_cache_root(home.join(".cache/flare/scheduler-costs"));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cost_cache;
     loaded.server_config_mut().log_to_stderr = true;
     phase.finish("tokenizer ready");
     let phase = progress.phase("Start server", None);

@@ -97,6 +97,7 @@ pub struct Checkpoint {
     pins: u64,
     accessed: u64,
     role: RetentionRole,
+    preserve_boundary: bool,
     reused: bool,
     prefill_ns: u64,
     snapshot_backing_pages: usize,
@@ -151,6 +152,10 @@ impl Checkpoint {
     }
     pub fn host_restore_ns(&self) -> Option<u64> {
         self.host_restore_ns
+    }
+    #[cfg(test)]
+    pub(crate) fn preserves_boundary(&self) -> bool {
+        self.preserve_boundary
     }
     #[cfg(test)]
     pub(crate) fn last_use_fence(&self) -> Fence {
@@ -215,6 +220,8 @@ pub struct CacheStats {
     pub published_checkpoints: usize,
     pub pending_checkpoints: usize,
     pub cached_pages: usize,
+    pub pinned_cached_pages: usize,
+    pub idle_cached_pages: usize,
     pub retired_pages: usize,
     pub retired_snapshots: usize,
     pub owned_pages: usize,
@@ -248,6 +255,7 @@ pub struct PrefixCheckpointCache {
     unready_checkpoints: usize,
     tail_pages: usize,
     ready_tail_pages: usize,
+    pinned_tail_pages: usize,
     direct_pinned_checkpoints: usize,
     /// Monotonic GDSF inflation clock (ns per freed VRAM page) advanced on leaf
     /// evictions so recomputation value and recency unify without turnover cliffs.
@@ -281,6 +289,7 @@ impl PrefixCheckpointCache {
             unready_checkpoints: 0,
             tail_pages: 0,
             ready_tail_pages: 0,
+            pinned_tail_pages: 0,
             direct_pinned_checkpoints: 0,
             inflation_l: 0,
         })
@@ -288,6 +297,7 @@ impl PrefixCheckpointCache {
 
     /// Add a checkpoint entering `nodes` to the counts `stats` reports.
     fn count(&mut self, node: &Checkpoint) {
+        debug_assert_eq!(node.pins, 0);
         if node.ready {
             self.ready_checkpoints += 1;
             self.ready_tail_pages += node.tail_pages.len();
@@ -501,6 +511,15 @@ impl PrefixCheckpointCache {
         Ok(())
     }
 
+    /// Marks an interior boundary checkpoint (such as a message anchor preceding
+    /// an open reasoning block) so single-child compaction into a descendant is
+    /// not treated as role-preserving cost-zero compaction.
+    pub(crate) fn preserve_boundary(&mut self, id: CheckpointId) -> Result<()> {
+        self.checkpoint(id)?;
+        self.nodes.get_mut(&id).unwrap().preserve_boundary = true;
+        Ok(())
+    }
+
     pub fn publish_with_retention(
         &mut self,
         history: &PrefixHistory,
@@ -637,6 +656,7 @@ impl PrefixCheckpointCache {
             pins: 0,
             accessed: use_epoch,
             role,
+            preserve_boundary: false,
             reused: inherited_reuse,
             prefill_ns: cost.prefill_ns,
             snapshot_backing_pages: cost.snapshot_backing_pages,
@@ -713,7 +733,11 @@ impl PrefixCheckpointCache {
         }
         node.direct_pins += 1;
         for ancestor in chain {
-            self.nodes.get_mut(&ancestor).unwrap().pins += 1;
+            let ancestor_node = self.nodes.get_mut(&ancestor).unwrap();
+            if ancestor_node.pins == 0 {
+                self.pinned_tail_pages += ancestor_node.tail_pages.len();
+            }
+            ancestor_node.pins += 1;
         }
         Ok(())
     }
@@ -729,7 +753,11 @@ impl PrefixCheckpointCache {
             self.direct_pinned_checkpoints -= 1;
         }
         for ancestor in chain {
-            self.nodes.get_mut(&ancestor).unwrap().pins -= 1;
+            let ancestor_node = self.nodes.get_mut(&ancestor).unwrap();
+            ancestor_node.pins -= 1;
+            if ancestor_node.pins == 0 {
+                self.pinned_tail_pages -= ancestor_node.tail_pages.len();
+            }
         }
         Ok(())
     }
@@ -1023,6 +1051,8 @@ impl PrefixCheckpointCache {
         let moved_prefill_ns = node.prefill_ns;
         let moved_unoffloaded_pages = moved_pages > 0 && node.host_restore_ns.is_none();
         // The ancestor leaves the counts, while its pages stay cached in its heir.
+        // `uncount` intentionally leaves `pinned_tail_pages` unchanged because
+        // `node.pins == child.pins`, so pinned pages transfer 1:1 into `child`.
         self.uncount(&node);
         self.tail_pages += moved_pages;
         let (heir, child_ready) = {
@@ -1101,7 +1131,8 @@ impl PrefixCheckpointCache {
     }
 
     fn is_role_preserving(&self, node: &Checkpoint) -> bool {
-        node.child_count != 0
+        !node.preserve_boundary
+            && node.child_count != 0
             && (node.role == RetentionRole::Endpoint
                 || node
                     .only_child
@@ -1485,6 +1516,7 @@ impl PrefixCheckpointCache {
                 self.unready_checkpoints,
                 self.tail_pages,
                 self.ready_tail_pages,
+                self.pinned_tail_pages,
                 self.direct_pinned_checkpoints,
             ),
             (
@@ -1494,6 +1526,11 @@ impl PrefixCheckpointCache {
                 self.nodes
                     .values()
                     .filter(|node| node.ready)
+                    .map(|node| node.tail_pages.len())
+                    .sum::<usize>(),
+                self.nodes
+                    .values()
+                    .filter(|node| node.pins != 0)
                     .map(|node| node.tail_pages.len())
                     .sum::<usize>(),
                 self.nodes.values().filter(|node| node.direct_pins != 0).count(),
@@ -1515,10 +1552,13 @@ impl PrefixCheckpointCache {
                 node.id
             );
         }
+        debug_assert!(self.pinned_tail_pages <= self.tail_pages);
         CacheStats {
             published_checkpoints: self.ready_checkpoints,
             pending_checkpoints: self.unready_checkpoints,
             cached_pages: self.tail_pages,
+            pinned_cached_pages: self.pinned_tail_pages,
+            idle_cached_pages: self.tail_pages.saturating_sub(self.pinned_tail_pages),
             retired_pages: self
                 .retirement
                 .iter()

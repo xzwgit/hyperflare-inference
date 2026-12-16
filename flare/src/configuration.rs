@@ -1,6 +1,6 @@
 //! Typed host configuration independent of frontend argument parsing.
 use flare_helios::{
-    execution::roce_fabric,
+    execution::{IdleSleepLevel, parse_sleep_on_idle, roce_fabric},
     offload::{KvCompression, parse_drain_on_shutdown, parse_max_age, parse_size},
     runtime_core::{KvCacheExtend, PoolMemoryLimit},
 };
@@ -24,6 +24,7 @@ pub struct Configuration {
     pub prefix_cache: PrefixCache,
     pub paths: Paths,
     pub roce: Roce,
+    pub preparation: Preparation,
 }
 
 #[derive(Default, Deserialize)]
@@ -37,6 +38,9 @@ pub struct Server {
     pub advertise: Option<bool>,
     pub thinking_token_budget: Option<std::num::NonZeroU32>,
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
+    pub sleep_on_idle: Option<String>,
+    pub sleep_on_idle_level: Option<String>,
+    pub wake_on_request: Option<bool>,
 }
 
 #[derive(Default, Deserialize)]
@@ -84,6 +88,13 @@ pub struct Paths {
     pub core_cache: Option<String>,
     pub prefix_cache: Option<String>,
     pub hub_cache: Option<String>,
+    pub video_dir: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct Preparation {
+    pub checkout: Option<String>,
 }
 
 impl Configuration {
@@ -100,10 +111,15 @@ impl Configuration {
 
     pub fn parse(text: &str) -> Result<Self, Failure> {
         let configuration: Self = toml::from_str(text)?;
-        if configuration.server.scheduler_checkpoint_extra_work_fraction.is_some_and(|value|
-            !value.is_finite() || !(0.0..=1.0).contains(&value)) {
+        if configuration
+            .server
+            .scheduler_checkpoint_extra_work_fraction
+            .is_some_and(|value| !value.is_finite() || !(0.0..=1.0).contains(&value))
+        {
             return Err("server.scheduler_checkpoint_extra_work_fraction must be finite and between zero and one".into());
         }
+        configuration.sleep_on_idle()?;
+        configuration.sleep_on_idle_level()?;
         size(configuration.memory.reserve.as_deref(), "memory.reserve")?;
         if let Some(value) = nonempty(configuration.memory.pool_vram.as_deref()) {
             value
@@ -171,6 +187,17 @@ impl Configuration {
         nonempty(self.paths.hub_cache.as_deref()).map(|path| expand(home, Path::new(path)))
     }
 
+    /// Checkout directory whose `.venv` runs `ignition` for Orbit-managed preparation.
+    pub fn preparation_checkout(&self, home: &Path) -> Option<PathBuf> {
+        nonempty(self.preparation.checkout.as_deref())
+            .map(|path| expand(home, Path::new(path.trim())))
+    }
+
+    /// Directory storing `/v1/videos` job records and completed MP4 clips.
+    pub fn video_dir(&self, home: &Path) -> Option<PathBuf> {
+        nonempty(self.paths.video_dir.as_deref()).map(|path| expand(home, Path::new(path)))
+    }
+
     pub fn api_key(&self, file: Option<&Path>) -> Result<String, Failure> {
         match file {
             Some(path) => fs::read_to_string(path)
@@ -186,6 +213,27 @@ impl Configuration {
         self.server
             .thinking_token_budget
             .map(std::num::NonZeroU32::get)
+    }
+
+    pub fn sleep_on_idle(&self) -> Result<Option<std::time::Duration>, Failure> {
+        nonempty(self.server.sleep_on_idle.as_deref())
+            .map(parse_sleep_on_idle)
+            .transpose()
+            .map_err(|error| format!("server.sleep_on_idle: {error}").into())
+    }
+
+    pub fn sleep_on_idle_level(&self) -> Result<Option<IdleSleepLevel>, Failure> {
+        nonempty(self.server.sleep_on_idle_level.as_deref())
+            .map(|value| {
+                value
+                    .parse::<IdleSleepLevel>()
+                    .map_err(|error| format!("server.sleep_on_idle_level: {error}").into())
+            })
+            .transpose()
+    }
+
+    pub fn wake_on_request(&self) -> bool {
+        self.server.wake_on_request.unwrap_or(false)
     }
 }
 
@@ -203,5 +251,26 @@ pub fn expand(home: &Path, path: &Path) -> PathBuf {
     match path.strip_prefix("~") {
         Ok(rest) => home.join(rest),
         Err(_) => path.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preparation_checkout_trims_whitespace_before_tilde_expansion() {
+        let cfg: Configuration = toml::from_str(
+            r#"
+[preparation]
+checkout = "  ~/src/hyperflare-inference  "
+"#,
+        )
+        .unwrap();
+        let home = Path::new("/tmp/test-home");
+        assert_eq!(
+            cfg.preparation_checkout(home),
+            Some(home.join("src/hyperflare-inference"))
+        );
     }
 }

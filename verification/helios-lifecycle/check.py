@@ -38,9 +38,15 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
            "COPY_ENGINE_GATE_EDGE ", 14),
           ("KvMigration", "scheduler::kv_migration_lifecycle_tests::kv_migration_matches_model",
            "KV_MIGRATION_EDGE ", 10),
+          ("ReclaimedPageMasking",
+           "scheduler::reclaimed_masking_lifecycle_tests::reclaimed_page_masking_matches_model",
+           "RECLAIMED_PAGE_MASKING_EDGE ", 10),
           ("DiffusionLifecycle",
            "scheduler::diffusion::lifecycle_tests::diffusion_scheduler_matches_lifecycle_model",
-           "DIFFUSION_LIFECYCLE_EDGE ", 37)]
+           "DIFFUSION_LIFECYCLE_EDGE ", 37),
+          ("GrammarDelivery",
+           "grammar_delivery::lifecycle_tests::grammar_delivery_matches_tla_model",
+           "GRAMMAR_DELIVERY_EDGE ", 20)]
 MODELS = [check[0] for check in CHECKS] + ["RankDispatch"]
 
 OBSERVED_BRIDGES = {
@@ -563,6 +569,60 @@ def main():
                  "    /\\ ~before.drain\n"
                  "    /\\ ~before.peerExited",
                  "MigrationRequiresIdle"),
+                ("ReclaimedPageMasking",
+                 "    /\\ readExtent \\in 1..before.reqValid",
+                 "    /\\ readExtent \\in ValidCounts",
+                 "ReaderMaskingSafe"),
+                ("ReclaimedPageMasking",
+                 "CommitDemote(before, after) ==\n"
+                 "    /\\ before.migDir = 1\n"
+                 "    /\\ before.migDst \\in HostPages\n"
+                 "    /\\ after = [before EXCEPT\n"
+                 "           !.cpPage = before.migDst,\n"
+                 "           !.freeMask = Mask(Bits(before.freeMask) \\cup {before.cpPage}),\n"
+                 "           !.junkMask = Mask(Bits(before.junkMask) \\ {before.migDst}),",
+                 "CommitDemote(before, after) ==\n"
+                 "    /\\ before.migDir = 1\n"
+                 "    /\\ before.migDst \\in HostPages\n"
+                 "    /\\ after = [before EXCEPT\n"
+                 "           !.cpPage = before.migDst,\n"
+                 "           !.freeMask = Mask(Bits(before.freeMask) \\cup {before.cpPage}),\n"
+                 "           !.junkMask = before.junkMask,",
+                 "ReaderMaskingSafe"),
+                ("ReclaimedPageMasking",
+                 "CommitReuse(before, after, p, valid) ==\n"
+                 "    /\\ before.reqPage = NonePage\n"
+                 "    /\\ p \\in Bits(before.freeMask)",
+                 "CommitReuse(before, after, p, valid) ==\n"
+                 "    /\\ before.reqPage = NonePage\n"
+                 "    /\\ p \\in Pages",
+                 "PagePartition"),
+                ("ReclaimedPageMasking",
+                 "ReserveSnapshot(before, after, p) ==\n"
+                 "    /\\ p \\in SnapPages\n"
+                 "    /\\ p \\in Bits(before.freeMask)",
+                 "ReserveSnapshot(before, after, p) ==\n"
+                 "    /\\ p \\in SnapPages",
+                 "PagePartition"),
+                ("ReclaimedPageMasking",
+                 "    /\\ dst \\in (Bits(before.freeMask) \\cap HostPages)",
+                 "    /\\ dst \\in Bits(before.freeMask)",
+                 "MigrationAndRestoreConsistency"),
+                ("GrammarDelivery",
+                 "    /\\ before.frameStage[p] = StageQueued\n"
+                 "    /\\ EarlierFrameFinished(before, p)\n"
+                 "    /\\ after = [before EXCEPT !.mailboxSeq = before.frameSeq[p],",
+                 "    /\\ before.frameStage[p] = StageQueued\n"
+                 "    /\\ after = [before EXCEPT !.mailboxSeq = before.frameSeq[p],",
+                 "MailboxNoOverwriteWhileRead"),
+                ("GrammarDelivery",
+                 "    /\\ before.slotRegistered[s]\n"
+                 "    /\\ seq <= before.completed\n"
+                 "    /\\ after = IF ~before.slotError[s] /\\ seq > before.slotAppliedSeq[s]",
+                 "    /\\ before.slotRegistered[s]\n"
+                 "    /\\ seq <= before.submitted\n"
+                 "    /\\ after = IF ~before.slotError[s] /\\ seq > before.slotAppliedSeq[s]",
+                 "CommitSeqMonotonic"),
                 ("CacheOwnership", "!.nodes[child][6] = Max(U(before, child), Max(U(before, n), R(before, n)))]",
                  "!.nodes[child][6] = U(before, child)]", "InheritedLastUse"),
                 ("Speculation", "Advance(st, ceiling) == Min(ceiling, Geometry(st)[7])",
@@ -699,17 +759,11 @@ def main():
                 ("unconfirmed drain", "if !shutdown.drained {", "if false {",
                  "unconfirmed drain accepted resource release"),
                 ("grammar toggle with pending work",
-                 "        if request.pending != 0\n"
-                 "            || matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)\n"
-                 "            || (request.phase == RequestPhase::Snapshot && request.boundary_capture.is_none())",
-                 "        if matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)\n"
-                 "            || (request.phase == RequestPhase::Snapshot && request.boundary_capture.is_none())",
+                 "        if request.pending != 0 || phase_blocked {\n"
+                 "            return Err(message.into());",
+                 "        if phase_blocked {\n"
+                 "            return Err(message.into());",
                  "set_grammar_constrained accepted a request with pending GPU work"),
-                ("pause_for_park without pending work",
-                 "        if request.pending == 0\n"
-                 "            || matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)",
-                 "        if matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)",
-                 "pause_for_park accepted a request with no pending work"),
                 ("finish_for_park with pending work",
                  "        if request.pending != 0 || request.phase == RequestPhase::Inbound {",
                  "        if request.phase == RequestPhase::Inbound {",
@@ -719,25 +773,6 @@ def main():
                  ".is_some_and(|_step| !sub.blocks_following)",
                  "prefill tail must require empty queue behind in-flight Decode"),
             ])
-            check_mutations(cargo, ROOT / "helios/src/scheduler/policy.rs", TEST, [
-                ("paused_for_park scheduling bypass",
-                 "        if request.paused_for_park\n            || request.window_snapshot_ready",
-                 "        if request.window_snapshot_ready",
-                 "paused_for_park request was scheduled into a new plan"),
-            ])
-            check_mutations(
-                cargo,
-                ROOT / "helios/src/server/runtime.rs",
-                "server::runtime::phase_tests::preemption_coincident_with_grammar_transition_preserves_grammar_mode_and_reasoning_budget",
-                [
-                    ("preemption clobbers pending_grammar_park",
-                     "                    && !live.paused_for_park()\n"
-                     "                    && let Some(park) = request.pending_grammar_park.take()",
-                     "                    && false\n"
-                     "                    && let Some(park) = request.pending_grammar_park.take()",
-                     "publish must apply pending_grammar_park before park_if_preempted"),
-                ],
-            )
             check_mutations(
                 cargo,
                 ROOT / "helios/src/offload/copy_gate.rs",
@@ -792,6 +827,44 @@ def main():
                  "    let requires_empty_queue = requires_empty_queue || !descriptor.output_bindings.is_empty();",
                  "    let requires_empty_queue = requires_empty_queue;",
                  "DiffusionDenoise must not chain an output_bindings graph"),
+            ])
+            check_mutations(cargo, ROOT / "helios/src/execution/threaded/protocol.rs",
+                "execution::threaded::protocol_tests::rank_outputs_agree_only_when_every_all_rank_copy_is_identical", [
+                ("differing all-rank output bytes agree",
+                 "            || copy.bytes != output.bytes\n", "",
+                 "output readback \"rgb\" differs between rank zero and the peer"),
+                ("differing all-rank output layout agrees",
+                 "            || copy.dtype != output.dtype\n"
+                 "            || copy.shape != output.shape\n",
+                 "            || false\n",
+                 "output readback \"rgb\" differs between rank zero and the peer"),
+                ("absent peer output copy agrees",
+                 "    if peer.outputs.len() != all_rank_copies().count() {", "    if false {",
+                 "peer output readback count differs from the graph bindings"),
+                ("mismatched rank-zero outputs agree",
+                 "    if root.outputs.len() != host_count\n", "    if false\n",
+                 "rank-zero output readbacks differ from the graph bindings"),
+            ])
+            check_mutations(cargo, ROOT / "helios/src/execution/threaded/protocol.rs",
+                "execution::threaded::protocol_tests::rank_outputs_agree_for_nvenc_video_only_video_audio_and_video_before_all_rank", [
+                ("mismatched rank-zero video outputs agree",
+                 "    if root.video_outputs.len() != video_bindings().count()\n", "    if false\n",
+                 "rank-zero video outputs differ from the graph bindings"),
+                ("peer video outputs agree",
+                 "    if !peer.video_outputs.is_empty() {", "    if false {",
+                 "peer reported video outputs for a rank-zero-only binding"),
+            ])
+            check_mutations(cargo, ROOT / "helios/src/execution/threaded/protocol.rs",
+                "execution::threaded::protocol_tests::rank_output_digests_agree_only_when_length_and_blake2b_match", [
+                ("differing peer output digest agrees",
+                 "            || actual.digest != expected.digest\n", "",
+                 "output readback \"rgb\" differs between rank zero and the peer"),
+                ("differing peer output digest nbytes agrees",
+                 "            || actual.nbytes != expected.nbytes\n", "",
+                 "output readback \"audio\" differs between rank zero and the peer"),
+                ("absent peer output digest agrees",
+                 "    if peer_digests.len() != root_digests.len() {", "    if false {",
+                 "peer output readback count differs from the graph bindings"),
             ])
             check_mutations(cargo, ROOT / "helios/src/execution/manifest.rs", RANK_TEST, [
                 ("output_bindings graph pipelines",
@@ -1062,8 +1135,9 @@ def main():
                      "            return Ok(None);\n"
                      "        };\n"
                      "        Ok(self\n"
-                     "            .apply_snapshot_quote(&quote)?\n"
-                     "            .and_then(|rows| rows.first().copied()))",
+                     "            .apply_fresh_snapshot_quote(&quote)?\n"
+                     "            .first()\n"
+                     "            .copied())",
                      "        loop {\n"
                      "            if let Some(id) = self.reserve_snapshot(0) {\n"
                      "                return Ok(Some(id));\n"
@@ -1175,7 +1249,7 @@ def main():
                         "                        || live.preempted()\n"
                         "                        || matches!(live.phase, RequestPhase::Finishing);",
                         "                    let skip_clear = false;",
-                        "preempted one-shot mask request must not schedule a grammar park",
+                        "preempted one-shot mask request must not schedule a one-shot park",
                     ),
                 ],
             )
@@ -1423,6 +1497,29 @@ def main():
                      "        let waiting = req.last_use > completed || rgb_owner_matches;",
                      "        let waiting = false;",
                      "queued lane lost slot ownership before completion"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/cache_memory.rs",
+                "scheduler::reclaimed_masking_lifecycle_tests::reclaimed_page_masking_matches_model",
+                [
+                    ("released aliased page omitted from free_pages",
+                     "                if *count == 0 {\n"
+                     "                    self.stats.snapshot_backing_pages -= 1;\n"
+                     "                    assert!(self.insert_free_page(PageId(page)));\n"
+                     "                }",
+                     "                if *count == 0 {\n"
+                     "                    self.stats.snapshot_backing_pages -= 1;\n"
+                     "                    let _ = page;\n"
+                     "                }",
+                     "released snapshot-aliased page must return directly to free_pages"),
+                    ("reserved aliased page retained in free_pages",
+                     "                self.remove_free_page(PageId(page));\n"
+                     "                if self.page_snapshot_refs[page as usize] == 0 {",
+                     "                let _ = page;\n"
+                     "                if self.page_snapshot_refs[page as usize] == 0 {",
+                     "snapshot-aliased page must be removed from free_pages"),
                 ],
             )
             restored_bin = build_test_binary(cargo)

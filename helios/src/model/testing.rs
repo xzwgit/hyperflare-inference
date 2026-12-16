@@ -387,6 +387,7 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
             };
             GraphDescriptor { tuned_bindings: vec![], confidence_width: 0, draft_tokens: if kind == GraphKind::Speculative { width - 1 } else { 0 }, packed_token_capacity,
                 output_bindings: vec![],
+                grammar_delivery: false,
                 name: g.graph.clone(),
                 kind,
                 sampling_mode: SamplingMode::General,
@@ -435,11 +436,12 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
         graphs,
         async_transfer_channels: 0,
         queued_upload_module: None,
-        peer_copy_graphs: vec![],
+        peer_copy_graphs: vec![], video_outputs: Vec::new(),
         cache: None,
         collectives: None,
         async_transfers: None,
         engram: None,
+        grammar_delivery: None,
         offload: None,
     }
 }

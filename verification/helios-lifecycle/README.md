@@ -34,8 +34,8 @@ speculative pending bounds, and publication before checkpoint-copy completion.
 
 `Lifecycle.tla` checks two request slots, two queued submissions, four submission
 identities, and two generations per slot. Its initial state represents two
-requests ready for ordinary decode. A slot is free, live, retiring, or paused
-for a checkpoint-preserving park. Each submission retains its fence,
+requests ready for ordinary decode. A slot is free, live, or retiring. Each
+submission retains its fence,
 participating slots and generations, whether it sets a feedback barrier
 (`barrier = 1`, preventing subsequent submissions from queuing behind it), and
 whether it is a prefill step (`prefill = 1`).
@@ -47,7 +47,6 @@ Completion consumes the oldest submission.
 | `Commit` | `RequestScheduler::commit` |
 | `Complete` | `RequestScheduler::complete_inner` and `advance_retirement` |
 | `Cancel` | `RequestScheduler::cancel` and `retire` |
-| `PauseForPark` | `RequestScheduler::pause_for_park` |
 | `FinishForPark` | `RequestScheduler::finish_for_park` |
 | `ToggleGrammar` | `RequestScheduler::set_grammar_constrained` |
 | `UnconfirmedDrain`, `ConfirmedDrain` | `RequestScheduler::release_after_shutdown` |
@@ -206,7 +205,16 @@ identity remain external to these helper checks.
 
 Queue removal happens before completion agreement and timing merging. The model's
 removed fence represents bookkeeping removal, not successful publication to the
-scheduler. Tests exercise a rejected agreement after removal.
+scheduler. Tests exercise a rejected agreement after removal. After the record
+agreement, each peer's copies of the bindings every rank read back
+(`rank_zero_only = false`) must match rank zero's copies in name, dtype, shape,
+and bytes; an absent, extra, or differing copy is rejected at the same point.
+`agree_outputs` (threaded full-copy agreement) and `agree_output_digests`
+(socket compact `(nbytes, blake2b-256)` agreement, sharing rank-zero binding
+validation via `validate_root_outputs`) compare outputs sequentially and are
+outside the TLA+ projection. CPU tests cover agreement, divergence, and absent
+copies on both paths, and `check.py --mutations` breaks each of their
+comparisons.
 
 `RankDispatch.tla` separately models three ordered peer sends, local submission,
 independent rank completion, failure, publication, and release. A peer may finish
@@ -440,6 +448,10 @@ integration tests.
 
 `DiffusionLifecycle.tla` / `DiffusionLifecycle.cfg` models bounded iterative diffusion scheduling across two request slots (`Slots = {0, 1}`), a two-frame execution queue (`MaxSubmissions = 6`, `MaxGeneration = 2`, `MaxSteps = 2`), frame-parity ownership (`frameOwner`), and exclusive rank-0 RGB output-buffer ownership (`rgbBufOwner`, `rgbBufFence`, `rgbBufGen`). `CommitEncode` and `CommitDecode` require an empty queue and set `barrier = 1`; `CommitDenoise` sets `barrier = 1` on the final denoise step (`scheduledSteps + 1 = totalSteps`) and may chain a trailing barrier in queue slot 2 only behind a non-barrier `CommitDenoise`. Output-binding D2H readback completes synchronously inside `GraphExecutor::poll()` before `Complete` runs, so `rgbBufOwner` is reserved on `CommitDecode` and released on `Complete`. `scheduler::diffusion::lifecycle_tests::diffusion_scheduler_matches_lifecycle_model` checks bounded BFS conformance over a 37-integer projection covering submission/completion fences, slot phases, generations, `last_use` fences, stages, step counters, frame-parity owners, RGB buffer ownership, and both queued frames, plus rejection checks for out-of-order completions, stale generations, duplicate completions, and full-window/barrier commits.
 
+### GrammarDelivery
+
+`GrammarDelivery.tla` / `GrammarDelivery.cfg` models asynchronous mid-graph grammar delivery across two request slots (`Slots = {0, 1}`), two parity staging frames (`Parities = {0, 1}`), `MaxSeq = 4`, and `MaxGen = 2`. Actions cover slot registration/unregistration, constrained and unconstrained frame dispatch (`BeginFrame`), ordered GPU mailbox publication (`GpuPublish`), host worker depth-1 commit carryover and per-lane error isolation (`WorkerEvaluate`), GPU readiness-event completion (`GpuEventComplete`), host commit confirmation (`ConfirmCommit`), ordered frame retirement (`FinishFrame`), cancellation (`Cancel`), and cancel-safe waiter release (`CancelRelease`). Invariants require disjoint parity-frame ownership (`FrameParityDisjoint`), exclusive single-frame mailbox occupancy while the host worker reads (`MailboxNoOverwriteWhileRead`), host-staged bypass of unconstrained frames (`UnconstrainedSkipsWorker`), ordered GPU event waits (`EventWaitRequiresReady`), monotonic commit application bounded by completed GPU work (`CommitSeqMonotonic`), and clean cancellation draining (`CancellationDrainsCleanly`). `grammar_delivery::lifecycle_tests::grammar_delivery_matches_tla_model` drives the production `FrameTable` state machine and emits a 20-integer projection checked against `GrammarDelivery.AllowedEdge`. Model mutations in `check.py --mutations` verify that dropping `EarlierFrameFinished` in `GpuPublish` violates `MailboxNoOverwriteWhileRead` and relaxing `seq <= before.completed` to `seq <= before.submitted` in `ConfirmCommit` violates `CommitSeqMonotonic`.
+
 ## Assumptions and limits
 
 - Scheduler methods are serialized by one worker; the executor must supply ordered aggregate completion fences and truthful drain confirmation. These checks verify how host bookkeeping consumes those signals, not CUDA stream/kernel ordering, inactive-row GPU writes, physical memory aliasing, or live multi-GPU collectives.
@@ -469,6 +481,7 @@ Harnesses live behind `#[cfg(kani)]` beside the production code they prove (enum
 - `helios/src/async_transfer/kani_proofs.rs` (6 harnesses): control layout, extent entries, `resolve_pool_bytes`, `validate_command`, and host-RAM-aware bounce-pool bounds (including the 16 GiB threshold) against `u128` oracles.
 - `helios/src/core/schema.rs` (`core::schema::kani_proofs`, 9 harnesses, requires `--features runtime-core`): `align_up_product`, `validate_strided_source`, `checked_strided_span`, 2D/3D `validate_strided_field`, and periodic cluster collapse (`collapse_periodic_cluster`) disjointness/containment/interleaving proofs against `u128` oracles.
 - `helios/src/execution/transport/kani_proofs.rs`: completion-vector safety and reachability (lengths 0–16) plus 65-token / 63–64-draft signed copy-mask boundary.
+- `helios/src/grammar_delivery.rs` (`grammar_delivery::kani_proofs`, 3 harnesses): mapped-host proposal mailbox geometry and non-aliasing trailing flag word (`mailbox_geometry_and_lane_offsets_stay_in_bounds`), `validate_geometry` compact bitmask bounds (`descriptor_validation_bounds_compact_masks`), and zero-allocation mailbox header/lane decoding safety and bounds (`decode_mailbox_lanes_never_panics_and_enforces_bounds`).
 - `helios/src/model/kani_proofs.rs`: `model::validate_completion` soundness and completeness (lengths 0–16, `u32` vocab/cursor lag) against an `i128` oracle.
 - `helios/src/model/contract/kani_proofs.rs`: `StateView::contains`, `StateView::fits_storage` (all dtypes, empty/nonempty geometry via `u128` oracle; excludes manifest lookup covered by the `cargo test` above), and `core_parameter` validation/canonicalization.
 - `helios/src/output/tagged/kani_proofs.rs`: `partial_marker` ASCII oracle and UTF-8 char boundaries, `TaggedTools::eos_decision` (uses `mem::forget` on empty `Arc` fixture to isolate the borrowed method), and `select_candidate` up to the 1 MiB parser bound.
@@ -487,6 +500,20 @@ Automatic safety, overflow, and unwinding checks remain enabled. Vector geometri
 | `PinReader`, `UseReader`, `UnpinReader`, `Complete` | `PrefixCheckpointCache::pin`, `mark_used`, `unpin`, `advance_completed` |
 
 The invariants require exact physical page conservation and disjointness across checkpoint ownership, `free_pages`, reserved migration destinations, and unconfirmed-abort quarantined pages (`PagePartition`), checkpoint pin retention and tier direction during migration (`MigrationHoldsPinAndTier`), GPU quiescence before migration (`MigrationRequiresQuiescence`), and exclusion of snapshot-aliased pages (`AliasedPageNeverMigrated`). `scheduler::kv_migration_lifecycle_tests::kv_migration_matches_model` explores reachable scheduler transitions, asserts transactional rejection of pinned/non-quiescent `remap_tail_pages` and snapshot-aliased destinations, and emits 10-integer observed edges checked against `KvMigration.tla`.
+
+## Reclaimed snapshot-aliased KV page read-side masking
+
+`ReclaimedPageMasking.tla` / `ReclaimedPageMasking.cfg` models bounded KV page reuse after releasing snapshot-aliased pages without zeroing (`Refs #116`). Across three physical pages (`{0, 1}` device VRAM, `{2}` host VMM; snapshots `0` and `1` aliasing pages `1` and `2`), releasing a snapshot returns its aliased page directly to `free_pages` with arbitrary non-FP8 row bytes (`junkMask`, e.g. `0x7F`/`0xFF` FP8 E4M3FN NaN) left in place. Subsequent GPU request allocations (`CommitReuse`), `HostStore::fetch` prefix restores (`BeginHostRestore` / `FinishHostRestore`), and complete-page two-tier device↔host migrations (`BeginDemote`/`CommitDemote`, `BeginPromote`/`CommitPromote`) reuse dirty destinations without pre-zeroing: complete-page writes and checkpoint migrations (`cache.rs`, `GraphExecutor::migrate_kv_pages`) overwrite all destination `plane.unit_bytes` and clear the destination page's `junkMask` bit, whereas partial GPU request allocations and partial restores retain unwritten junk bytes in slots at or past the valid token length.
+
+| Model operation | Rust implementation |
+|---|---|
+| `ReleaseSnapshot`, `ReserveSnapshot` | `RequestScheduler::release_snapshot`, `reserve_snapshot_id` in `helios/src/scheduler/cache_memory.rs` |
+| `CommitReuse`, `FinishRequest` | `RequestScheduler::admit`, `commit`, `complete`, `cancel` in `helios/src/scheduler.rs` |
+| `MaskedRead` | Bounded read-extent observation (`reqReadExtent <= reqValid`) over simulated FP8 E4M3FN page buffers; shipping kernel-side masking is enforced in `local-inference-lab/flashinfer` |
+| `BeginHostRestore`, `FinishHostRestore`, `AbortHostRestore` | Direct `remove_free_page` / `insert_free_page` reservation modeling unzeroed `HostStore::fetch` inbound page reuse |
+| `BeginDemote`, `CommitDemote`, `AbortDemote`, `BeginPromote`, `CommitPromote`, `AbortPromote` | `RequestScheduler::begin_device_demotion`, `commit_device_demotion`, `begin_device_promotion`, `commit_device_promotion`, `abort_kv_migration` |
+
+The invariants require disjoint page ownership across checkpoints, active snapshot aliases, `free_pages`, active requests, host restores, and in-flight migrations (`PagePartition`), state-only read-side masking safety consulting `junkMask` (`ReaderMaskingSafe`: complete-page checkpoints and full-page requests carry no residual junk bit, active read extents satisfy `reqReadExtent <= reqValid`, and no read on any page in `Bits(junkMask)` exposes unwritten tail bytes via `JunkTailExposedAt`), and consistent migration tier directions (`MigrationAndRestoreConsistency`). `scheduler::reclaimed_masking_lifecycle_tests::reclaimed_page_masking_matches_model` drives production `RequestScheduler` transitions through depth 12 to verify page-ownership partitioning under unzeroed reuse, asserts on every active partial junk page and partial dirty host restore that the unwritten tail retains `0xFF` bytes and an unmasked `0.0 * decode_fp8_e4m3fn` reduction over that same buffer produces `NaN` while the masked read matches `1.0f32`, and emits 10-integer observed edges checked against `ReclaimedPageMasking.tla`. Kernel-side read masking itself is enforced and tested against shipping SM120 `b12x` kernels in `local-inference-lab/flashinfer` (with SM103 `inkling2` TMA V-tile masking tracked open under `#116`); `execution::threaded::cuda_tests::two_gpu_reclaimed_kv_masking_cuda_tests::two_gpu_local_threaded_and_parallel_mask_0xff_reclaimed_kv_pages_in_place` exercises a synthetic PTX FP8 masked reader across Helios's `Local`, `Threaded`, and `Parallel` executors and `HostStore` (scheduled in `.github/workflows/gpu-tests.yml`'s `gpu-2` job). Model and Rust mutations in `check.py --mutations` verify detection of unmasked out-of-range reads (`ReaderMaskingSafe`), stale destination `junkMask` on complete-page demotion (`ReaderMaskingSafe`), alias/free-page partition faults (`PagePartition`), tier mismatches (`MigrationAndRestoreConsistency`), and missing `release_snapshot`/`reserve_snapshot_id` free-page updates.
 
 ## Mutation coverage with cargo-mutants
 

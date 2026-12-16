@@ -8,7 +8,7 @@ use super::protocol::{Encoder, Frame, PromptUsage, Protocol};
 use super::websocket::CachedResponse;
 use super::*;
 use futures_util::{Stream, StreamExt};
-use std::{io::Read, pin::Pin, task::Poll};
+use std::{borrow::Cow, io::Read, pin::Pin, task::Poll};
 
 pub(super) fn error(
     protocol: Protocol,
@@ -78,26 +78,36 @@ fn rejection_details(state: &HttpState, failure: Error) -> (StatusCode, String) 
     };
     (status(&failure), message)
 }
-fn decode_json_body(
-    bytes: &[u8],
-    encoding: &str,
-    limit: usize,
-) -> std::result::Result<(Value, Vec<u8>), (StatusCode, String)> {
+pub(super) type DecodedJsonBody<'a> = std::result::Result<(Value, Cow<'a, [u8]>), (StatusCode, String)>;
+
+pub(super) fn decode_json_body<'a>(bytes: &'a [u8], encoding: &str, limit: usize) -> DecodedJsonBody<'a> {
     let invalid = |e: std::io::Error| {
         (
             StatusCode::BAD_REQUEST,
             format!("invalid compressed request: {e}"),
         )
     };
-    let reader: Box<dyn Read + '_> = match encoding {
-        "" | "identity" => Box::new(bytes),
-        "gzip" => Box::new(flate2::read::MultiGzDecoder::new(bytes)),
-        "deflate" => Box::new(flate2::read::ZlibDecoder::new(bytes)),
-        "br" => Box::new(brotli::Decompressor::new(bytes, 4096)),
-        "zstd" => {
+    let too_large = || {
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "decoded request exceeds body limit".into(),
+        )
+    };
+    let reader: Option<Box<dyn Read + '_>> = match encoding {
+        name if name.is_empty() || name.eq_ignore_ascii_case("identity") => None,
+        name if name.eq_ignore_ascii_case("gzip") => {
+            Some(Box::new(flate2::read::MultiGzDecoder::new(bytes)))
+        }
+        name if name.eq_ignore_ascii_case("deflate") => {
+            Some(Box::new(flate2::read::ZlibDecoder::new(bytes)))
+        }
+        name if name.eq_ignore_ascii_case("br") => {
+            Some(Box::new(brotli::Decompressor::new(bytes, 4096)))
+        }
+        name if name.eq_ignore_ascii_case("zstd") => {
             let mut reader = zstd::stream::read::Decoder::new(bytes).map_err(invalid)?;
             reader.window_log_max(25).map_err(invalid)?;
-            Box::new(reader)
+            Some(Box::new(reader))
         }
         _ => {
             return Err((
@@ -106,17 +116,25 @@ fn decode_json_body(
             ));
         }
     };
-    let mut decoded = Vec::new();
-    reader
-        .take(limit as u64 + 1)
-        .read_to_end(&mut decoded)
-        .map_err(invalid)?;
-    if decoded.len() > limit {
-        return Err((
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "decoded request exceeds body limit".into(),
-        ));
-    }
+    let decoded = match reader {
+        None => {
+            if bytes.len() > limit {
+                return Err(too_large());
+            }
+            Cow::Borrowed(bytes)
+        }
+        Some(reader) => {
+            let mut buf = Vec::with_capacity(bytes.len().min(limit));
+            reader
+                .take((limit as u64).saturating_add(1))
+                .read_to_end(&mut buf)
+                .map_err(invalid)?;
+            if buf.len() > limit {
+                return Err(too_large());
+            }
+            Cow::Owned(buf)
+        }
+    };
     let body = serde_json::from_slice(&decoded).map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
@@ -172,7 +190,7 @@ impl PreparationError {
     }
 }
 
-fn preparation_error(error: Error) -> PreparationError {
+pub(super) fn preparation_error(error: Error) -> PreparationError {
     match error {
         Error::Admission(AdmissionError::Invalid(_)) => {
             PreparationError::Http(StatusCode::BAD_REQUEST, error.to_string())
@@ -276,11 +294,28 @@ fn finalize_cached_response(
     )))
 }
 
+fn abort_choices(
+    decoders: &mut [output::Decoder<'_, crate::output::OutputPipeline>],
+    generations: &[Option<Generation>],
+    failed_index: usize,
+) {
+    for (i, decoder) in decoders.iter_mut().enumerate() {
+        decoder.abort(crate::output::Termination::ExecutionError);
+        if let Some(generation) = &generations[i] {
+            if i == failed_index {
+                generation.fail_output();
+            } else {
+                generation.cancel();
+            }
+        }
+    }
+}
+
 pub(super) async fn start_generation(
     state: Arc<HttpState>,
     protocol: Protocol,
     mode: StartMode,
-    bytes: Vec<u8>,
+    bytes: axum::body::Bytes,
     encoding: String,
     ingress: Arc<OwnedSemaphorePermit>,
     ws_local_cache: Option<Arc<CachedResponse>>,
@@ -403,27 +438,39 @@ pub(super) async fn start_generation(
         .map_err(preparation_error)?;
         let capture_prefix = protocol == Protocol::Responses && is_websocket;
         let warmup_only = protocol == Protocol::Responses && !decoded.generate;
+        let choices = decoded.request.choices;
+        let prompt_count = size / choices;
         let mut prepared = Vec::with_capacity(size);
-        for index in 0..size {
-            prepared.push(
-                request::prepare_validated_inference_with_prefix(
-                    &prepare_state.frontend,
-                    prepare_state.images.as_deref(),
-                    grammar,
-                    model.config(),
-                    &decoded.request,
-                    index,
-                    count || warmup_only,
-                    model.input_store(),
-                    if index == 0 {
-                        previous_prefix.as_deref()
-                    } else {
-                        None
-                    },
-                    capture_prefix && index == 0,
-                )
-                .map_err(preparation_error)?,
-            );
+        for prompt_index in 0..prompt_count {
+            let base_index = prompt_index * choices;
+            let first = request::prepare_validated_inference_with_prefix(
+                &prepare_state.frontend,
+                prepare_state.images.as_deref(),
+                grammar,
+                model.config(),
+                &decoded.request,
+                base_index,
+                count || warmup_only,
+                model.input_store(),
+                if base_index == 0 {
+                    previous_prefix.as_deref()
+                } else {
+                    None
+                },
+                capture_prefix && base_index == 0,
+            )
+            .map_err(preparation_error)?;
+            let base_seed = first.prompt.sampling.seed;
+            let clones: Vec<_> = (1..choices)
+                .map(|choice_offset| {
+                    first.clone_for_choice(
+                        base_seed.wrapping_add(choice_offset as u64),
+                        protocol == Protocol::Chat,
+                    )
+                })
+                .collect();
+            prepared.push(first);
+            prepared.extend(clones);
         }
         Ok((
             decoded,
@@ -497,6 +544,10 @@ pub(super) async fn start_generation(
     let mut zero = vec![];
     let mut echo_chars = vec![];
     let warmup_only = protocol == Protocol::Responses && !decoded.generate;
+    let sampling_clamps = prepared
+        .first()
+        .map(|p| p.sampling_clamps)
+        .unwrap_or_default();
     for (i, p) in prepared.into_iter().enumerate() {
         configs.push(p.output);
         if decoded.request.options.prompt_logprobs.is_some() {
@@ -541,7 +592,7 @@ pub(super) async fn start_generation(
     let submitted = if prompts.is_empty() {
         Ok(vec![])
     } else {
-        let observation = (continuous_usage || (observation.token_ids && size == 1))
+        let observation = (continuous_usage || (observation.token_ids && protocol == Protocol::Chat))
             .then_some(observation.timestamps);
         model.generate_for_output(prompts, observation)
     };
@@ -559,19 +610,25 @@ pub(super) async fn start_generation(
             };
         }
     };
-    if !decoded.stream
-        && let Err(e) = runtime::await_admission(&mut generation).await
-    {
-        if state.log_to_stderr {
-            log_failure(&id, "admission", &e);
+    let mut pending_clamps = if !decoded.stream {
+        if let Err(e) = runtime::await_admission(&mut generation).await {
+            if state.log_to_stderr {
+                log_failure(&id, "admission", &e);
+            }
+            let (status, body) = failure_body(&state, protocol, e);
+            return StartGenerationResult::Error {
+                status,
+                body,
+                request_id: Some(id),
+            };
         }
-        let (status, body) = failure_body(&state, protocol, e);
-        return StartGenerationResult::Error {
-            status,
-            body,
-            request_id: Some(id),
-        };
-    }
+        if !sampling_clamps.is_empty() {
+            model.metrics().sampling_clamps.record(sampling_clamps);
+        }
+        request::clamps::SamplingClamps::default()
+    } else {
+        sampling_clamps
+    };
     let enqueue_ns = generation.first().and_then(|g| g.enqueue_ns);
     let mut iter = generation.into_iter();
     let mut generations: Vec<Option<Generation>> = (0..size)
@@ -630,9 +687,9 @@ pub(super) async fn start_generation(
                 decoder
             })
             .collect();
-        let mut raw_tokens = Vec::new();
-        let mut timestamps = Vec::new();
-        let mut reused_total = 0;
+        let mut raw_tokens = vec![Vec::new(); size];
+        let mut timestamps = vec![Vec::new(); size];
+        let mut role_emitted = vec![false; size];
         // Prompt cached usage reads each prompt's first choice (`step_by(choices)`).
         // Track only representative first choices whose `first_token` is still pending.
         let mut pending_cached: Vec<usize> = if continuous_usage {
@@ -644,17 +701,24 @@ pub(super) async fn start_generation(
             Vec::new()
         };
         if streaming && protocol == Protocol::Chat {
-            // Chat has one choice and rejects streamed prompt logprobs, so no
-            // output queue needs draining before the first raw token is ready.
+            // Chat rejects streamed prompt logprobs, so no output queue needs
+            // draining before choice 0's first raw token is ready.
             if let Some(generation) = generations[0].as_mut() {
-                match generation.wait_for_first_token().await {
+                let first_token = generation
+                    .wait_for_first_token_with_admission(|| {
+                        if !pending_clamps.is_empty() {
+                            state.runtime.metrics().sampling_clamps.record(pending_clamps);
+                            pending_clamps = request::clamps::SamplingClamps::default();
+                        }
+                    })
+                    .await;
+                match first_token {
                     Ok(reused_prompt_tokens) => {
                         encoder.report_cached_tokens(0, reused_prompt_tokens);
                         pending_cached.clear();
                     }
                     Err(error) => {
-                        decoders[0].abort(crate::output::Termination::ExecutionError);
-                        generation.fail_output();
+                        abort_choices(&mut decoders, &generations, 0);
                         let frame = encoder.failure(&error);
                         yield Delivery::Failed(error, frame);
                         return;
@@ -668,6 +732,9 @@ pub(super) async fn start_generation(
             }
             yield Delivery::Frame(frame);
         }
+        if streaming && protocol == Protocol::Chat && !role_emitted.is_empty() {
+            role_emitted[0] = true;
+        }
         for (i, echo) in echoes.into_iter().enumerate() {
             if decoded.echo && !echo.is_empty() {
                 match encoder.apply(i, vec![crate::output::Event::Content(echo)]) {
@@ -677,10 +744,7 @@ pub(super) async fn start_generation(
                         }
                     }
                     Err(e) => {
-                        decoders[i].abort(crate::output::Termination::ExecutionError);
-                        if let Some(generation) = &generations[i] {
-                            generation.fail_output();
-                        }
+                        abort_choices(&mut decoders, &generations, i);
                         let frame = encoder.failure(&e);
                         yield Delivery::Failed(e, frame);
                         return;
@@ -689,6 +753,10 @@ pub(super) async fn start_generation(
             }
         }
         for i in zero {
+            if streaming && protocol == Protocol::Chat && !role_emitted[i] {
+                role_emitted[i] = true;
+                yield Delivery::Frame(encoder.start_choice(i));
+            }
             let frames = if warmup_only {
                 Ok(encoder.finish_warmup())
             } else {
@@ -722,11 +790,26 @@ pub(super) async fn start_generation(
         let mut cursor = 0;
         while generations.iter().any(Option::is_some) {
             let (index, event) = std::future::poll_fn(|cx| {
+                if !pending_clamps.is_empty() {
+                    for generation in generations.iter_mut().flatten() {
+                        if matches!(generation.poll_admitted(cx), Poll::Ready(true)) {
+                            state.runtime.metrics().sampling_clamps.record(pending_clamps);
+                            pending_clamps = request::clamps::SamplingClamps::default();
+                            break;
+                        }
+                    }
+                }
                 for offset in 0..size {
                     let i = (cursor + offset) % size;
                     if let Some(generation) = &mut generations[i] {
                         match generation.events.poll_recv(cx) {
                             Poll::Ready(Some(event)) => {
+                                if !pending_clamps.is_empty()
+                                    && matches!(generation.poll_admitted(cx), Poll::Ready(true))
+                                {
+                                    state.runtime.metrics().sampling_clamps.record(pending_clamps);
+                                    pending_clamps = request::clamps::SamplingClamps::default();
+                                }
                                 cursor = (i + 1) % size;
                                 return Poll::Ready((i, event));
                             }
@@ -740,7 +823,7 @@ pub(super) async fn start_generation(
                 Poll::Pending
             })
             .await;
-            if encoder.tool_limit_reached
+            if encoder.tool_limit_reached(index)
                 && !matches!(&event, GenerationEvent::Finished { .. }
                     | GenerationEvent::AdmissionRejected(_) | GenerationEvent::Error(_))
             {
@@ -781,15 +864,19 @@ pub(super) async fn start_generation(
                         encoder.report_reasoning_tokens(index, decoders[index].reasoning_tokens());
                     }
                     if observation.token_ids {
-                        raw_tokens.push(token);
+                        raw_tokens[index].push(token);
                         if let Some(timestamp) = timestamp_ns {
-                            timestamps.push(timestamp);
+                            timestamps[index].push(timestamp);
                         }
                     }
                     if protocol == Protocol::Chat && observation.token_ids {
+                        if streaming && !role_emitted[index] {
+                            role_emitted[index] = true;
+                            yield Delivery::Frame(encoder.start_choice(index));
+                        }
                         let mut data = super::observed_chunk(
                             &id, created, &state.response_model,
-                            token, timestamp_ns, observation.include_usage);
+                            index, token, timestamp_ns, observation.include_usage);
                         if continuous_usage {
                             data["usage"] = encoder.usage_value();
                         }
@@ -808,11 +895,13 @@ pub(super) async fn start_generation(
                     stop_sequence,
                     ..
                 } => {
-                    reused_total += reused_prompt_tokens;
                     let result = decoders[index]
-                        .finish(if encoder.tool_limit_reached { crate::output::Termination::Cancelled } else { termination })
+                        .finish(if encoder.tool_limit_reached(index) { crate::output::Termination::Cancelled } else { termination })
                         .and_then(|events| encoder.apply(index, events))
                         .and_then(|mut frames| {
+                            if let Some(generation) = &generations[index] {
+                                encoder.report_timings(index, generation.request_timings());
+                            }
                             encoder.report_reasoning_tokens(
                                 index,
                                 decoders[index].reasoning_tokens(),
@@ -824,7 +913,10 @@ pub(super) async fn start_generation(
                                 reused_prompt_tokens,
                                 stop_sequence,
                             )?;
-                            if protocol == Protocol::Chat {
+                            if protocol == Protocol::Chat
+                                && final_frames.iter().any(|frame| frame.done)
+                            {
+                                let cached = encoder.cached_tokens();
                                 for frame in &mut final_frames {
                                     if !frame.done
                                         && frame.data["choices"][0]["finish_reason"].is_string()
@@ -832,7 +924,7 @@ pub(super) async fn start_generation(
                                         observation.finish(
                                             &mut frame.data,
                                             &encoder.usage_value(),
-                                            reused_prompt_tokens,
+                                            cached,
                                             (ingress_ns, enqueue_ns),
                                             true,
                                         );
@@ -844,7 +936,10 @@ pub(super) async fn start_generation(
                         });
                     if let Some(generation) = generations[index].take() {
                         match &result {
-                            Ok(_) => generation.complete_output(),
+                            Ok(_) => generation.complete_response(
+                                termination,
+                                encoder.finished_with_tool_calls(index),
+                            ),
                             Err(_) => generation.fail_output(),
                         }
                     }
@@ -861,7 +956,7 @@ pub(super) async fn start_generation(
                 }
                 GenerationEvent::AdmissionRejected(e) | GenerationEvent::Error(e) => Err(e),
             };
-            if encoder.tool_limit_reached {
+            if encoder.tool_limit_reached(index) {
                 if let Some(generation) = &generations[index] {
                     generation.cancel();
                 }
@@ -871,34 +966,43 @@ pub(super) async fn start_generation(
                     if let Some(cached) = cached_ready {
                         yield Delivery::Cached(cached);
                     }
+                    if streaming
+                        && protocol == Protocol::Chat
+                        && !frames.is_empty()
+                        && !role_emitted[index]
+                    {
+                        role_emitted[index] = true;
+                        yield Delivery::Frame(encoder.start_choice(index));
+                    }
                     for frame in frames {
                         yield Delivery::Frame(frame)
                     }
                 }
                 Err(e) => {
-                    decoders[index].abort(crate::output::Termination::ExecutionError);
-                    if let Some(generation) = &generations[index] {
-                        generation.fail_output();
-                    }
+                    abort_choices(&mut decoders, &generations, index);
                     let frame = encoder.failure(&e);
                     yield Delivery::Failed(e, frame);
                     return;
                 }
             }
         }
-        let mut response = encoder.response();
+        let mut response = encoder.complete_response();
         if protocol == Protocol::Chat {
             if let Some(ids) = prompt_ids {
                 response["prompt_token_ids"] = json!(ids);
-                response["choices"][0]["token_ids"] = json!(raw_tokens);
+                for (i, tokens) in raw_tokens.into_iter().enumerate() {
+                    response["choices"][i]["token_ids"] = json!(tokens);
+                }
             }
             if observation.timestamps {
-                response["choices"][0]["token_timestamps_ns"] = json!(timestamps);
+                for (i, stamps) in timestamps.into_iter().enumerate() {
+                    response["choices"][i]["token_timestamps_ns"] = json!(stamps);
+                }
             }
             observation.finish(
                 &mut response,
                 &encoder.usage_value(),
-                reused_total,
+                encoder.cached_tokens(),
                 (ingress_ns, enqueue_ns),
                 false,
             );
@@ -958,7 +1062,7 @@ pub(super) async fn generate(
     )
     .await
     {
-        Ok(Ok(bytes)) => bytes.to_vec(),
+        Ok(Ok(bytes)) => bytes,
         Ok(Err(e)) => return error(protocol, StatusCode::PAYLOAD_TOO_LARGE, e),
         Err(_) => {
             return error(
@@ -1078,21 +1182,27 @@ mod tests {
             let mut writer = brotli::CompressorWriter::new(&mut brotli, 4096, 5, 22);
             writer.write_all(body).unwrap();
         }
-        for (encoding, data) in [
-            ("identity", body.to_vec()),
-            ("gzip", gzip.finish().unwrap()),
-            ("deflate", deflate.finish().unwrap()),
-            ("br", brotli),
-            ("zstd", zstd::stream::encode_all(&body[..], 1).unwrap()),
+        for (encodings, data) in [
+            (["gzip", "GZip"], gzip.finish().unwrap()),
+            (["deflate", "Deflate"], deflate.finish().unwrap()),
+            (["br", "BR"], brotli),
+            (
+                ["zstd", "Zstd"],
+                zstd::stream::encode_all(&body[..], 1).unwrap(),
+            ),
+            (["identity", "Identity"], body.to_vec()),
         ] {
-            assert_eq!(
-                decode_body(&data, encoding, 100).unwrap(),
-                json!({"input":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"})
-            );
-            assert_eq!(
-                decode_body(&data, encoding, 10).unwrap_err().0,
-                StatusCode::PAYLOAD_TOO_LARGE
-            );
+            for encoding in encodings {
+                assert_eq!(
+                    decode_body(&data, encoding, 100),
+                    Ok(json!({"input":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"})),
+                    "Content-Encoding: {encoding}"
+                );
+                assert_eq!(
+                    decode_body(&data, encoding, 10).unwrap_err().0,
+                    StatusCode::PAYLOAD_TOO_LARGE
+                );
+            }
         }
         assert_eq!(
             decode_body(b"{}", "unknown", 100).unwrap_err().0,
@@ -1105,6 +1215,36 @@ mod tests {
         assert_eq!(
             decode_body(b"{", "identity", 100).unwrap_err().0,
             StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn identity_decode_json_body_is_zero_copy_and_preserves_limits() {
+        let body = br#"{"input":"zero-copy-payload"}"#;
+        for encoding in ["", "identity", "Identity"] {
+            let (parsed, decoded) = decode_json_body(body, encoding, body.len()).unwrap();
+            assert_eq!(parsed, json!({"input":"zero-copy-payload"}));
+            assert!(matches!(decoded, Cow::Borrowed(_)));
+            assert_eq!(decoded.as_ptr(), body.as_ptr());
+            assert_eq!(
+                decode_json_body(body, encoding, body.len() - 1)
+                    .unwrap_err()
+                    .0,
+                StatusCode::PAYLOAD_TOO_LARGE
+            );
+        }
+
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gzip.write_all(body).unwrap();
+        let gzipped = gzip.finish().unwrap();
+        let (parsed, decoded) = decode_json_body(&gzipped, "gzip", body.len()).unwrap();
+        assert_eq!(parsed, json!({"input":"zero-copy-payload"}));
+        assert!(matches!(decoded, Cow::Owned(_)));
+        assert_eq!(
+            decode_json_body(&gzipped, "gzip", body.len() - 1)
+                .unwrap_err()
+                .0,
+            StatusCode::PAYLOAD_TOO_LARGE
         );
     }
 

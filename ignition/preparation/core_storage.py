@@ -507,16 +507,17 @@ class CoreStorage:
         self._weight_arenas.append(arena)
         return arena
 
-    def unused_ranges(self):
+    def unused_ranges(self, *, snapshot=None):
         """Exclude free blocks and allocator padding from retained preparation pools."""
         import torch
 
         ranges = [span for arena in self._weight_arenas for span in arena.inactive_ranges()]
-        for segment in torch.cuda.memory_snapshot(include_traces=False):
-            if (segment["device"] != self.device
-                    or tuple(segment["segment_pool_id"]) not in self._preparation_pools):
+        segments = torch.cuda.memory_snapshot(include_traces=False) if snapshot is None else snapshot
+        for segment in segments:
+            if (segment.get("device") != self.device
+                    or tuple(segment.get("segment_pool_id", ())) not in self._preparation_pools):
                 continue
-            for block in segment["blocks"]:
+            for block in segment.get("blocks", ()):
                 live = 0 if block["state"] == "inactive" else block["requested_size"]
                 if live < block["size"]:
                     ranges.append((block["address"] + live, block["address"] + block["size"]))
@@ -614,7 +615,7 @@ class CoreStorage:
         self.host_regions.append(region)
         return region
 
-    def device_allocate(self, name, shape, dtype, *, group, maximum, units=None, minimum=0):
+    def device_allocate(self, name, shape, dtype, *, group, maximum, units=None, minimum=0, pin_in_device=False):
         """Map a prefix of a stable virtual range for runtime-sized storage."""
         import torch
         from .persistent import tensor_from_pointer
@@ -625,6 +626,10 @@ class CoreStorage:
             raise ValueError("dynamic storage exceeds its virtual extent")
         if type(minimum) is not int or not 0 <= minimum <= maximum:
             raise ValueError("dynamic storage minimum must be an integer in [0, maximum]")
+        if type(pin_in_device) is not bool:
+            raise ValueError("dynamic storage pin_in_device must be a bool")
+        if pin_in_device and group != "KV_PAGES":
+            raise ValueError("dynamic storage pin_in_device is valid only for KV_PAGES")
         extent = (maximum * unit_bytes + self.granularity - 1) // self.granularity * self.granularity
         nbytes = (units * unit_bytes + self.granularity - 1) // self.granularity * self.granularity
         address = self._device_cursor
@@ -633,6 +638,7 @@ class CoreStorage:
         region = DeviceRegion(self.cuda, address, nbytes, self.device)
         region.name, region.group = name, group
         region.unit_bytes, region.maximum, region.minimum, region.extent = unit_bytes, maximum, minimum, extent
+        region.pin_in_device = pin_in_device
         self.dynamic_regions.append(region)
         self._device_cursor += extent
         return tensor_from_pointer(address, shape=shape, dtype=dtype,
@@ -822,25 +828,70 @@ class ScratchPool:
         self.pool = torch.cuda.MemPool(storage._allocator.allocator())
         self.pool_id = self.pool.id
         self.unbacked = []
+        self.scope = None
+        self._depth = 0
 
     def __enter__(self):
         import torch
 
         if self.pool is None:
             raise RuntimeError("scratch allocations are closed")
-        self.scope = torch.cuda.use_mem_pool(self.pool, device=self.storage.device)
-        self.scope.__enter__()
+        depth = getattr(self, "_depth", 0)
+        if depth > 0:
+            self._depth = depth + 1
+            return self
+        scope = torch.cuda.use_mem_pool(self.pool, device=self.storage.device)
+        scope.__enter__()
+        self.scope = scope
+        self._depth = 1
         return self
 
     def __exit__(self, *exc):
-        self.scope.__exit__(*exc)
+        depth = getattr(self, "_depth", 0)
+        if depth > 1:
+            self._depth = depth - 1
+            return False
+        self._depth = 0
+        scope = self.scope
+        self.scope = None
+        if scope is not None:
+            return scope.__exit__(*exc)
+        return False
 
-    def retire(self):
-        """Close allocations and return cached segments after all allocation contexts have exited."""
+    def retire(self, *, discard_unbacked=False):
+        """Close allocations and return cached segments after all allocation contexts have exited.
+
+        When ``discard_unbacked=True`` and every block in the pool is already inactive (all
+        referencing tensors have been released), unbacked segments can be retired directly
+        without re-allocating physical VRAM via ``materialize()``: CUDA VMM ``cuMemUnmap``
+        on an already-unmapped range is a documented no-op, so ``flare_core_free`` reclaims
+        the virtual address range at zero peak physical memory cost.
+        """
+        import gc
         import torch
 
+        if self.unbacked:
+            if not discard_unbacked:
+                raise RuntimeError("cannot retire unbacked ScratchPool; call materialize() first")
+            gc.collect()
+            torch.cuda.synchronize(self.storage.device)
+            torch.cuda.empty_cache()
+            if getattr(self.storage, "error", None) is not None:
+                raise self.storage.error
+            live_bytes = sum(
+                block["size"]
+                for segment in _pool_memory_snapshot(self.storage.device, self.pool_id)
+                for block in segment["blocks"]
+                if block["state"] != "inactive"
+            )
+            if live_bytes:
+                self.materialize()
+            else:
+                self.unbacked.clear()
         self.pool = None
         torch.cuda.empty_cache()
+        if getattr(self.storage, "error", None) is not None:
+            raise self.storage.error
 
     def release_backing(self):
         """Discard scratch contents after all GPU users have completed."""
@@ -862,10 +913,39 @@ class ScratchPool:
 
     def materialize(self):
         """Restore the scratch pool's physical storage at its original addresses."""
-        while self.unbacked:
-            address, size = self.unbacked[-1]
-            DeviceRegion(self.storage.cuda, address, size, self.storage.device)
-            self.unbacked.pop()
+        if not self.unbacked:
+            return
+        import torch
+
+        # Reconcile against segments still owned by this pool so ranges already reclaimed by
+        # torch.cuda.empty_cache() (and returned to CoreStorage's free list) are never remapped.
+        owned_segments = {
+            segment["address"]
+            for segment in _pool_memory_snapshot(self.storage.device, self.pool_id)
+        }
+        mappings = self.storage.mappings
+        remapped = False
+        try:
+            while self.unbacked:
+                address, size = self.unbacked[-1]
+                mapping = mappings.get(address)
+                if address not in owned_segments or mapping is None or mapping.nbytes != size:
+                    self.unbacked.pop()
+                    continue
+                DeviceRegion(
+                    self.storage.cuda,
+                    address,
+                    size,
+                    self.storage.device,
+                    gpudirect=self.storage.gpudirect,
+                )
+                self.unbacked.pop()
+                remapped = True
+        finally:
+            if remapped:
+                # DeviceRegion.grow zeroes via cuMemsetD8Async (async w.r.t. host on device
+                # memory); drain before any non-blocking stream access or retire() cuMemUnmap.
+                torch.cuda.synchronize(self.storage.device)
 
 
 class DeviceRegion:

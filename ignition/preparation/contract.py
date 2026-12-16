@@ -145,12 +145,13 @@ _FRAME_TELEMETRY_OUTPUT_KINDS = {
     p.LOGPROBS: "completion_logprobs",
     p.PROMPT_LOGPROBS: "prompt_logprobs",
 }
-_RATED_OUTPUT_KINDS = frozenset({p.VIDEO_RGB_U8, p.AUDIO_PCM_F32})
+_RATED_OUTPUT_KINDS = frozenset({p.VIDEO_RGB_U8, p.VIDEO_NV12_U8, p.AUDIO_PCM_F32})
 _VALID_OUTPUT_KINDS = frozenset({
     p.IMAGE_RGB_U8,
     p.IMAGE_RGBA_U8,
     p.IMAGE_PREVIEW_RGB_U8,
     p.VIDEO_RGB_U8,
+    p.VIDEO_NV12_U8,
     p.AUDIO_PCM_F32,
     p.TEXT_TOKENS,
     p.LOGPROBS,
@@ -257,6 +258,7 @@ def diffusion_inputs(kind, *, core_parameters=(), core_parameter_indexing=p.SUBM
         b("sampling_seed", p.SAMPLING_SEED),
         b("image_width", p.IMAGE_WIDTH),
         b("image_height", p.IMAGE_HEIGHT),
+        b("video_frames", p.VIDEO_FRAMES),
         b("diffusion_step_count", p.DIFFUSION_STEP_COUNT),
     ]
     if kind == "diffusion_encode":
@@ -396,6 +398,11 @@ def diffusion_frontend(*, position_dimensions=0, rejected_tokens=()):
 
 def model_contract(*, vocabulary=0, input_vocabulary=None, vision=None, page_tokens=0, page_tables=(), graphs,
                    frontend, regions=(), codec_layout=None, core_parameters=(), iteration_bounds=None):
+    """Build a version-3 `ModelContract` dict.
+
+    `Bracketed` vision recipes whose per-patch float width differs from the legacy `1176`
+    default (for example `768` for Gemma 4) must set `vision["patch_features"]`.
+    """
     resolved_input_vocabulary = vocabulary if input_vocabulary is None else input_vocabulary
     has_text = any(graph.get("kind") in _TEXT_FORWARD_GRAPH_OPS for graph in graphs)
     has_diffusion = any(graph.get("kind") in _DIFFUSION_GRAPH_OPS for graph in graphs)
@@ -414,7 +421,8 @@ def model_contract(*, vocabulary=0, input_vocabulary=None, vision=None, page_tok
     if resolved_input_vocabulary < vocabulary:
         raise ValueError("input_vocabulary must be at least vocabulary")
     result = dict(version=3, vocabulary=vocabulary, input_vocabulary=resolved_input_vocabulary,
-        vision={"feature_slots": 0, **(vision or dict(features_per_request=0, max_images=0, patches_per_feature=0, patch_capacities=[]))},
+        vision={"feature_slots": 0, "patch_features": 0,
+                **(vision or dict(features_per_request=0, max_images=0, patches_per_feature=0, patch_capacities=[]))},
         cache=dict(page_tokens=page_tokens, page_tables=list(page_tables), regions=list(regions),
                    **({"codec_layout": codec_layout} if codec_layout else {})), graphs=graphs, frontend=frontend)
     if core_parameters:

@@ -252,24 +252,6 @@ impl<'a> SnapshotQuotePool<'a> {
         }
     }
 
-    fn simulate_quote(
-        self,
-        rows: usize,
-        keep_pages: usize,
-        rank: crate::cache::RetentionRank,
-        protected_token_budget: Option<u64>,
-        allowed: Option<&BTreeSet<SnapshotId>>,
-    ) -> Option<SnapshotQuote> {
-        self.simulate_quote_after_check(
-            rows,
-            keep_pages,
-            rank,
-            protected_token_budget,
-            allowed,
-            false,
-        )
-    }
-
     fn simulate_quote_after_check(
         mut self,
         rows: usize,
@@ -797,12 +779,54 @@ impl RequestScheduler {
         protected_token_budget: Option<u64>,
         allowed: Option<&BTreeSet<SnapshotId>>,
     ) -> Option<SnapshotQuote> {
-        self.snapshot_quote_pool().simulate_quote(
+        #[cfg(test)]
+        STORAGE_SIMULATIONS.set(STORAGE_SIMULATIONS.get() + 1);
+        let keep_pages = keep_pages.max(self.decode_growth_pages());
+        let backing = self.free_backing();
+        let available_pages = self.free_pages.len();
+        // Fast path: check zero-eviction selection against `&self` BEFORE cloning
+        // `self.cache`, `self.free_snapshots`, and `self.page_snapshot_refs`.
+        let initial_candidates =
+            allowed.map(|allowed| self.free_snapshots.intersection(allowed).copied().collect());
+        let initial_active = initial_candidates.as_ref().unwrap_or(&self.free_snapshots);
+        if available_pages >= keep_pages
+            && initial_active.len() >= rows
+            && let Some(snapshots) = select_snapshots(
+                &backing,
+                &self.page_snapshot_refs,
+                &self.snapshot_pages,
+                initial_active,
+                keep_pages,
+                rows,
+            )
+        {
+            return Some(SnapshotQuote {
+                witness: snapshots.clone(),
+                snapshots,
+                victims: Vec::new(),
+                planned_rows: rows,
+                keep_pages,
+                rank,
+                protected_token_budget,
+            });
+        }
+        let pool = SnapshotQuotePool {
+            scheduler: self,
+            cache: self.cache.clone(),
+            backing,
+            available_pages,
+            free_snapshots: self.free_snapshots.clone(),
+            refs: self.page_snapshot_refs.clone(),
+        };
+        #[cfg(test)]
+        STORAGE_SIMULATIONS.set(STORAGE_SIMULATIONS.get().saturating_sub(1));
+        pool.simulate_quote_after_check(
             rows,
             keep_pages,
             rank,
             protected_token_budget,
             allowed,
+            true,
         )
     }
 
@@ -817,6 +841,48 @@ impl RequestScheduler {
             }
         }
         backing
+    }
+
+    /// Apply a quote that was just computed on the current scheduler state without
+    /// intervening mutation, skipping redundant re-simulation.
+    pub(super) fn apply_fresh_snapshot_quote(
+        &mut self,
+        quote: &SnapshotQuote,
+    ) -> Result<Vec<SnapshotId>> {
+        debug_assert!(
+            !quote.victims.is_empty()
+                || quote
+                    .snapshots
+                    .iter()
+                    .all(|id| self.free_snapshots.contains(id)),
+            "stale zero-eviction snapshot quote applied after intervening scheduler mutation"
+        );
+        let mut report = EvictionReport::default();
+        for id in &quote.victims {
+            let retired = self.cache.evict_checkpoint(*id)?;
+            report.pages_scheduled += retired.pages.len();
+            report.snapshots_scheduled += 1;
+            report.retired.push(retired);
+        }
+        self.record_evictions(&report);
+        self.stats.snapshot_evictions += report.retired.len() as u64;
+        let update = self.cache.advance_completed(self.completed)?;
+        self.apply_completion(update);
+        for id in &quote.snapshots {
+            debug_assert!(
+                self.free_snapshots.contains(id),
+                "stale snapshot quote applied after intervening scheduler mutation: snapshot {:?} is not free",
+                id
+            );
+            self.reserve_snapshot_id(*id);
+        }
+        debug_assert!(
+            self.free_pages.len() >= quote.keep_pages,
+            "stale snapshot quote applied after intervening scheduler mutation: {} free pages < keep_pages {}",
+            self.free_pages.len(),
+            quote.keep_pages
+        );
+        Ok(quote.snapshots.clone())
     }
 
     pub(super) fn apply_snapshot_quote(
@@ -836,21 +902,7 @@ impl RequestScheduler {
         {
             return Ok(None);
         }
-        let mut report = EvictionReport::default();
-        for id in &quote.victims {
-            let retired = self.cache.evict_checkpoint(*id)?;
-            report.pages_scheduled += retired.pages.len();
-            report.snapshots_scheduled += 1;
-            report.retired.push(retired);
-        }
-        self.record_evictions(&report);
-        self.stats.snapshot_evictions += report.retired.len() as u64;
-        let update = self.cache.advance_completed(self.completed)?;
-        self.apply_completion(update);
-        for id in &quote.snapshots {
-            self.reserve_snapshot_id(*id);
-        }
-        Ok(Some(quote.snapshots.clone()))
+        self.apply_fresh_snapshot_quote(quote).map(Some)
     }
 
     /// Atomically reserve an immediately usable snapshot row for early finish or
@@ -872,8 +924,9 @@ impl RequestScheduler {
             return Ok(None);
         };
         Ok(self
-            .apply_snapshot_quote(&quote)?
-            .and_then(|rows| rows.first().copied()))
+            .apply_fresh_snapshot_quote(&quote)?
+            .first()
+            .copied())
     }
 
     /// Populate `scratch` with pages free now or once every retired owner and `extra`
@@ -2320,9 +2373,11 @@ mod tests {
                     max_images: 4,
                     patches_per_feature: 4,
                     patch_capacities: vec![256, 1024, 4096, 16384],
+                    patch_features: 0,
                 },
                 draft_pages_per_request: 1,
                 completion_inputs: vec![],
+                async_grammar_graphs: vec![],
                 speculative_allocations: vec![],
                 state_rows_per_request: None,
                 core_parameters: vec![],
@@ -4150,5 +4205,70 @@ mod tests {
         assert!(!s.has_pinned_eviction_pressure());
         s.ensure_resources(1, 0).unwrap();
         assert!(!s.has_pinned_eviction_pressure());
+    }
+
+    #[test]
+    fn page_pressure_protects_preserved_boundary_anchor_ahead_of_same_epoch_endpoint() {
+        use crate::cache::RetentionRole;
+
+        for preserve in [false, true] {
+            let mut s = super::super::tests::scheduler(2, 16, 3);
+            s.share_snapshot_pages(&[8..10, 10..12, 0..0]).unwrap();
+            for snap in 0..3u32 {
+                s.reserve_snapshot_id(SnapshotId(snap));
+                s.free_pages.remove(&PageId(snap));
+            }
+
+            let hist_chain = history_fill(2, 128);
+            let parent_anchor = publish_at(
+                &mut s,
+                &hist_chain,
+                None,
+                64,
+                vec![PageId(0)],
+                SnapshotId(0),
+                RetentionRole::Anchor,
+                2,
+            );
+            if preserve {
+                s.cache.preserve_boundary(parent_anchor).unwrap();
+            }
+            let child_anchor = publish_at(
+                &mut s,
+                &hist_chain,
+                Some(parent_anchor),
+                128,
+                vec![PageId(1)],
+                SnapshotId(2),
+                RetentionRole::Anchor,
+                2,
+            );
+            s.cache.pin(child_anchor).unwrap();
+
+            let hist_leaf = history_fill(3, 64);
+            let same_epoch_leaf = publish_at(
+                &mut s,
+                &hist_leaf,
+                None,
+                64,
+                vec![PageId(2)],
+                SnapshotId(1),
+                RetentionRole::Endpoint,
+                2,
+            );
+
+            let held = std::mem::take(&mut s.free_pages);
+            let report = s.evict_for_pressure(1, 0, true);
+            assert_eq!(report.retired.len(), 1);
+            let expected = if preserve {
+                (same_epoch_leaf, None)
+            } else {
+                (parent_anchor, Some(child_anchor))
+            };
+            assert_eq!((report.retired[0].checkpoint, report.retired[0].heir), expected);
+            assert_eq!(s.cache.checkpoint(parent_anchor).is_ok(), preserve);
+            assert_eq!(s.cache.checkpoint(same_epoch_leaf).is_ok(), !preserve);
+            s.free_pages.extend(held);
+        }
     }
 }

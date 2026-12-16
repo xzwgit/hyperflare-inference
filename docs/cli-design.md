@@ -15,14 +15,21 @@ and mDNS records, see [native inference APIs](api.md).
   never in core `ignition`.
 - **Two-level precedence, no settings env layer.** Flags > `~/.config/flare/config.toml`
   > recipe/core defaults. Flare reads environment variables only for:
-  `CUDA_VISIBLE_DEVICES` (`--gpus` ordinals); non-Windows CUDA toolkit fallback
+  `CUDA_VISIBLE_DEVICES` (`--gpus` ordinals); `CUDA_DEVICE_MAX_CONNECTIONS`
+  (preserved when set to a non-empty value; `flare` defaults it to `32` before
+  CUDA initialization when selecting more than one local GPU); non-Windows
+  CUDA toolkit fallback
   when `[paths] cuda` is unset (`ignition/cli/environment.py`: non-empty
   `CUDA_HOME`, else `/usr/local/cuda`, unsetting blank `CUDA_HOME`; keeps
   pre-set `TRITON_PTXAS_PATH` and prepends `<toolkit>/include` to `CPATH`);
   Hub auth when `--token-file` is omitted (`HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN`,
   `HF_TOKEN_PATH`, `HF_HOME` — never `HF_HUB_CACHE` or `HF_ENDPOINT`);
-  `TERM=dumb` (disables styling/animation); and `TMPDIR` (fallback scratch,
-  including `kv_codec` cubins when `[paths] kernel_cache` is unset/unwritable).
+  `TERM=dumb` (disables styling/animation); `TMPDIR` (fallback scratch,
+  including `kv_codec` cubins when `[paths] kernel_cache` is unset/unwritable);
+  and on Unix, `HOME` solely as a home-directory fallback when the running UID
+  has no system user-database entry (validated as a non-empty absolute path
+  without `..` components; see
+  [serving container](packaging-and-release.md#serving-container)).
 - **Estimate before load, size from the device.** Preparation estimates GPU
   memory to pick GPUs and reject infeasible plans pre-load; page pools size
   from free device memory at load time.
@@ -48,20 +55,23 @@ See `flare-cli/src/cli.rs` for the full `flare` subcommand and flag grammar:
   aliasing `flare download`, `downloads`, `select`, `remove`, `gc`);
   `--core-cache` accepts aliases `--model-cache` and `--package-cache`.
 - Multi-host (Unix only; Windows rejects them): `agent` (`install`, `pair`,
-  `reset`), `orbit` (`pair`, `controllers`, `status`, `run`, `attach`, `stop`,
-  `sleep`, `wake`, `rm`, `forget`, `push`, `cores` aliasing `packages`, `ls`,
-  `dashboard`); see [multi-host serving](multi-host.md) and [Orbit](orbit.md).
+  `reset`; `--no-mdns` suppresses `_flare-agent._tcp.local.` broadcast), `orbit`
+  (`discover`, `pair`, `controllers`, `check`, `prepare`, `apply`, `status`,
+  `run`, `attach`, `stop`, `sleep`, `wake`, `rm`, `forget`, `push`, `cores` aliasing `packages`,
+  `ls`, `dashboard`); see [multi-host serving](multi-host.md) and
+  [Orbit](orbit.md).
 
 `flare run --hosts` runs rank 0 locally and forwards resolved options to paired
 peers. `flare orbit run` applies serving flags (including `--roce-switch-only`)
-to all ranks and rank-0 flags (`--host`, `--port`, `--served-model-name`,
-`--no-advertise`, `--scheduler-policy`, `--scheduler-terminal-value`,
-`--scheduler-terminal-age-price`, `--scheduler-checkpoint-extra-work-fraction`,
-`--api-key-file` read on rank 0) to rank 0. `--transfer-streams N` (`1..=64`,
-default `8` or saved group value) sets parallel fabric TCP streams per
-destination file on `orbit push`/`orbit run` (`flare-cli/src/orbit/controller.rs`
-also forwards it to serving ranks) and per peer on `flare run` / multi-host
-`ignition export`.
+to all ranks and rank-0 flags (`--host`, `--port`,
+`--served-model-name`, `--no-advertise`, `--scheduler-policy`,
+`--scheduler-terminal-value`, `--scheduler-terminal-age-price`,
+`--scheduler-checkpoint-extra-work-fraction`, the `--scheduler-*` utility/TTFT/
+prefill-merge overrides below, and `--api-key-file` read on rank 0) to rank 0.
+`--transfer-streams N` (`1..=64`, default `8` or saved group value) sets
+parallel fabric TCP streams per destination file on `orbit push`/`orbit run`
+(`flare-cli/src/orbit/controller.rs` also forwards it to serving ranks) and per
+peer on `flare run` / multi-host `ignition export`.
 
 ### GPU graph latency benchmark
 
@@ -127,9 +137,20 @@ errors, and resolved values serialize into `PreparationManifest`.
 - **Unified multi-TP export (`--tp`, `--fail-on-divergence`, `export` only).**
   `--tp N[,N...]` exports comma-separated tensor-parallel sizes into one signed
   core sharing canonical LCM weight shards (defaulting to a single deployment
-  sized by `--gpus`). `--fail-on-divergence` fails export if any shared or
-  partitioned view produces distinct SHA-256 bytes across deployments instead
-  of routing diverged views per-TP.
+  sized by `--gpus`, or `--ranks` on multi-host exports). When `--tuning-gpus`
+  is also supplied across multiple `--tp` sizes on single-host exports, each
+  child deployment places its serving GPUs first, truncates the remaining pool
+  to complete `tp`-sized replicas within any explicit `--compile-workers` limit,
+  and omits `--tuning-gpus` when at most one replica fits. On multi-host exports
+  (`--ranks N --rendezvous ADDR:PORT --tp ...`), the checkpoint must already be
+  cached locally on rank zero, multiple `--tp` entries require
+  `max(tp) <= N`, while a single `--tp` entry without multi-variant recipe
+  entries must equal `--ranks`; rank zero coordinates peers once and spawns
+  fresh per-TP child exports on the participating subset `0..tp-1`,
+  deduplicating peer LCM atoms into rank zero's atom store before assembling one
+  unified core. `--fail-on-divergence` fails export if any shared or partitioned
+  view produces distinct SHA-256 bytes across deployments instead of routing
+  diverged views per-TP.
 - **Speculative catalogs.** Complete programs are identified by `(B, D, W, P)`
   (request capacity, actual proposal draws, per-request width, aggregate target
   rows); standalone proposal/verification graphs are not loadable. `--no-mtp`
@@ -138,7 +159,7 @@ errors, and resolved values serialize into `PreparationManifest`.
   `--speculative-token-capacity` caps physical target rows;
   `--speculative-graph-budget` caps packed round graphs (excluding width-one
   and ordinary graphs) and must cover both physical-row endpoints per eligible
-  bucket in `BATCH_CAPACITIES` (at least 18 at concurrency 32 / 128 rows, or 20
+  bucket in `BATCH_CAPACITIES` (at least 14 at concurrency 32 / 128 rows, or 16
   at concurrency 64).
 - **Prompt scoring & tuning resources.** `--prompt-logprobs` captures scored
   prefill graphs ([prompt scoring](logprobs-design.md#prompt-scoring)).
@@ -172,8 +193,23 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   deployment directly by signed `deployment_id` from a payload-format core
   (rejected on legacy cores or with a conflicting `--tensor-parallel` size),
   skipping automatic capability selection and cluster re-negotiation.
-- **Scheduler controls.** `--scheduler-policy balanced|throughput` (default
-  `balanced`) preserves fairness. `--scheduler-terminal-value` (default `256`
+- **Offline memory planning (`--plan-memory`, `--plan-free-memory`).** `flare run
+  --plan-memory` computes the serving memory plan and KV capacity from authenticated
+  core metadata and exits without creating a CUDA context, allocating GPU
+  memory, or reading weights. `--plan-free-memory SIZE[,SIZE...]` sets the
+  assumed pre-load free memory (one size for all GPUs or one per selected GPU;
+  when omitted, uses each GPU's CUDA driver total minus the 606 MiB idle reserve;
+  when live GPUs are visible, assumed free memory cannot exceed device total;
+  when no GPU is visible, e.g. `CUDA_VISIBLE_DEVICES=""`, the explicit free size
+  also stands in for device total). The planner models discrete GPUs only (it
+  does not model integrated-GPU shared-memory budgets) and refuses prefix-cache
+  pools, multi-host cores, `--kv-cache-extend` modes other than `off`, and cores
+  declaring `Capacity::DEVICE_POOL` allocations (`--pool-vram`) or
+  `Execution.async_transfers` channels (`--pool-ram`).
+- **Scheduler controls.** `--scheduler-policy balanced|throughput|interactive`
+  (default `balanced`) preserves token-service fairness; `interactive` uses
+  `balanced` coefficients with a `50 ms` first-token wait target
+  (`ttft_target_ms = 50`). `--scheduler-terminal-value` (default `256`
   prompt-token units) and `--scheduler-terminal-age-price` (default `1`
   value/ms²) accept finite `>= 0` (`0` disables).
   `--scheduler-checkpoint-extra-work-fraction` (default `0.05`, finite `[0,1]`,
@@ -183,16 +219,44 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   `output.content.start == OutputStart::Reasoning`, otherwise only when its
   predicted split fits uncached-prefill allowance (falling back to prompt end,
   or best-effort last eligible message when timing estimates are absent and
-  fraction > 0); zero snapshot capacity disables all cuts. A distinct terminal
+  fraction > 0); zero snapshot capacity disables all cuts. An intra-batch
+  shared-prompt fan-out leader adds an uncharged prompt-end capture when
+  snapshot capacity is nonzero so waiting siblings restore directly into
+  generation even when the fraction is `0`, snapshot-copy duration is
+  unmeasured, or an interior anchor is preserved. A distinct terminal
   endpoint earns allowance from completed decode (at most one zero-priced
-  discovery copy before snapshot cost is measured).
+  discovery copy before snapshot cost is measured). Advanced utility, TTFT-guard,
+  and prefill-merge overrides (each omitted value keeps the active policy's
+  default): `--scheduler-output-token-value VALUE` (default `64`),
+  `--scheduler-token-fairness VALUE` (default `16`),
+  `--scheduler-delivery-fairness VALUE` (default `4`; `throughput: 0`),
+  `--scheduler-decode-age-price PRICE` (default `0.1`; `throughput: 0`),
+  `--scheduler-adaptation-ms MS` (default `100`),
+  `--scheduler-ttft-target-ms MS` (default `0`; `interactive: 50`),
+  `--scheduler-ttft-max-chunk TOKENS` (default `0` = largest prepared),
+  `--scheduler-ttft-decode-interleave N` (default `1`),
+  `--scheduler-ttft-order oldest|shortest` (default `oldest`),
+  `--scheduler-prefill-tail-merge true|false` (default `false`,
+  absorbs a tiny final message segment `<= chunk/16`, clamped 64–512 tokens,
+  into the prior chunk across a message-checkpoint boundary when
+  `!preserve_message_anchor`),
+  `--scheduler-prefill-tail-balance true|false` (default `false`, rebalances a
+  penultimate single-request non-terminal prefill chunk across two balanced
+  page-aligned catalog chunks when `chunk_size >= 12288` and
+  `chunk_size < remaining < chunk_size + min(4096, chunk_size / 4)`),
+  `--scheduler-prefill-merge-min-rows ROWS` (default `0` = off), and
+  `--no-scheduler-cost-cache` (disables reading and writing persistent Linux
+  graph duration priors under `~/.cache/flare/scheduler-costs`, e.g. during
+  profiling runs; forwarded to rank 0 by `flare orbit run`).
 - **Load-time capacity reductions.** `--max-concurrency` and `--mtp-draft-tokens`
   must fit prepared capacities (concurrency 3 uses batch-4). Actual `D` is
   never inferred from `W`; uncaptured draft reductions fail before GPU
   allocation. `--mtp-draft-tokens 0` disables draft execution/maintenance while
   retaining draft weights (freeing weights needs `--no-mtp` export). GPU
   confidence allocation requires adaptive verification;
-  `--mtp-adaptive-verification-alpha` (default `1.0`, finite `> 0`) scores
+  `--mtp-adaptive-verification-alpha` (default `1.0`) accepts either a single
+  finite `> 0` exponent or a comma-separated `max_batch:alpha` schedule with
+  strictly ascending positive batch limits (for example `8:0.8,16:0.55`), scoring
   joint prefix-survival `p` as `p^alpha` (`< 1` favors longer prefixes, `> 1`
   shorter). On packed adaptive catalogs, `--mtp-max-verification-token-budget N`
   retains capacities `<= N` and `--mtp-verification-token-budget N` picks one
@@ -206,34 +270,70 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   ranks). Both accept `0`, size (`12G`), reserve (`-8G`), or fraction (`0.25`)
   and are ignored when undeclared. `--kv-cache-extend off|auto|ram|<TOKENS>`
   (for example `512k`, `2M`; default `off`, or `[memory] kv_cache_extend`)
-  extends online `KV_PAGES` beyond device VRAM via host-backed CUDA VMM (`[0,
-  device_pages)` in device VRAM and `[device_pages, total_pages)` in host RAM,
-  with parked continuation snapshots aliasing the host tail). On cores with
-  `Capacity::DEVICE_POOL`, non-`off` modes reserve a device VRAM L0 floor
-  (clamped to half the surplus above `DEVICE_POOL`'s minimum when host VMM and
-  free host RAM are available); `auto` uses up to half of remaining free host
-  RAM on discrete GPUs supporting host VMM, coordinates with unpinned
-  `AsyncTransfer` host pools, respects `--kv-cache-limit` ceilings, and is a
-  no-op on integrated or unsupported devices.
+  extends unpinned online `KV_PAGES` beyond device VRAM via host-backed CUDA
+  VMM (`[0, device_pages)` in device VRAM and `[device_pages, total_pages)` in
+  host RAM, with parked continuation snapshots aliasing the host tail; planes
+  declaring `Sizing.pin_in_device = true` stay VRAM-resident across `[0,
+  total_pages)` and can cap growth with `"pinned device KV VRAM"`). On cores
+  with `Capacity::DEVICE_POOL` and at least one spillable KV plane, non-`off`
+  modes reserve a device VRAM L0 floor (clamped to half the surplus above
+  `DEVICE_POOL`'s minimum when host VMM and free host RAM are available);
+  `auto` uses up to half of remaining free host RAM on discrete GPUs supporting
+  host VMM, coordinates with unpinned `AsyncTransfer` host pools, respects
+  `--kv-cache-limit` ceilings, and is a no-op on integrated, unsupported, or
+  all-pinned cores (explicit token targets fail cleanly when all KV planes are
+  pinned and target exceeds device capacity).
 - **Auxiliary embedding tables (PLE / Engram).** `--embedding-table-storage
-  disk|ram` defaults to `disk`. `--embedding-table-workers 1|2|4|8` (disk-only;
+  disk|ram|hybrid` defaults to `disk`. `hybrid` greedily promotes complete
+  logical tables into host RAM in ascending layer order (atomically across
+  local rank groups on single-host multi-rank cores) while they fit inside
+  `--embedding-table-cache-size` (when `--embedding-table-resident-scales` is
+  active, scales are budgeted separately and only weight planes count against
+  `--embedding-table-cache-size`; `--embedding-table-cache-size 0` promotes no
+  tables and serves all tables uncached from disk). On integrated GPUs, promoted
+  tables commit as resident bytes before KV sizing while only leftover disk
+  row-cache bytes defer past KV, prefix-cache offload, and async-transfer
+  allocations; any remaining cache budget is split proportionally across
+  disk-backed tables (dropping any post-promotion leftover below `CachedReader`'s
+  minimum to uncached disk), and advisory lookahead prefetch runs only for
+  cached disk tables. `--embedding-table-workers 1|2|4|8` (disk and
+  hybrid disk-backed tables;
   default `4` Windows, `1` elsewhere) shares 128 I/O slots and 8 MiB staging
   per table (overlapping worker counters must not be subtracted from elapsed
   gather time). `--embedding-table-cache-size` defaults to `4 GiB` discrete /
   `1 GiB` unified memory (`0` disables; shared across tables and local ranks;
-  committed before KV sizing). `--embedding-table-resident-scales` /
+  in `hybrid` mode it also bounds promoted resident tables, which commit before
+  KV sizing on all GPUs, while disk row-cache bytes are budgeted before KV
+  sizing and committed before KV sizing on discrete GPUs or after KV,
+  prefix-cache offload, and async-transfer allocations on integrated GPUs). `--embedding-table-resident-scales` /
   `--no-embedding-table-resident-scales` defaults on discrete / off unified for
   tables with a scale plane (explicit enable fails without scale planes;
   additive to row cache; `flare_engram_resident_scale_bytes`). Advisory
   lookahead warming defaults on for disk tables with a row cache and
   `prefetch_buffer` mailboxes (`--no-embedding-table-prefetch` disables;
   `flare_engram_prefetch_rows_loaded_total`, `errors_total`).
-- **Served names, listener, and mDNS.** Cores embed the recipe's canonical
-  name; `--served-model-name` replaces advertised aliases while keeping the
-  canonical ID accepted and exposed as `root`. `--host` accepts numeric IPv4 or
-  unbracketed IPv6 (`::1`). Non-loopback listeners advertise
-  `_ai-gateway._tcp.local.` unless `--no-advertise` or `[server] advertise =
-  false` ([mDNS advertisement](api.md#mdns-advertisement)).
+- **Served names, listener, video storage, and mDNS.** Cores embed the recipe's
+  canonical name; `--served-model-name` replaces advertised aliases while
+  keeping the canonical ID accepted and exposed as `root`. `--host` accepts
+  numeric IPv4 or unbracketed IPv6 (`::1`). `--video-dir PATH` sets the
+  directory storing `/v1/videos` job records and completed MP4 files (default:
+  `[paths].video_dir`, else `~/.cache/flare/videos`). Non-loopback listeners
+  advertise `_ai-gateway._tcp.local.` unless `--no-advertise` or `[server]
+  advertise = false` ([mDNS advertisement](api.md#mdns-advertisement)).
+- **Idle sleep and wake-on-request.** `--sleep-on-idle DURATION|off`
+  (`[server] sleep_on_idle`, default `off`) accepts `off` or a positive
+  whole-second duration of at least `1s` (for example `5m`, `300s`, `1h`) and
+  puts a VMM-sleep-capable server to sleep automatically after that idle
+  duration with no active HTTP or WebSocket generation requests.
+  `--sleep-on-idle-level 1|2|auto` (`[server] sleep_on_idle_level`, default
+  `auto`) selects level 2 on integrated unified-memory GPUs and level 1 on
+  discrete GPUs. `--wake-on-request` / `--no-wake-on-request` (`[server]
+  wake_on_request`, default `false`) enables or disables coalescing concurrent
+  inference requests (including `GET /v1/responses` WebSocket `response.create`
+  frames) arriving while sleeping onto one serialized `wake_up()` without
+  overriding explicit admission pauses. Pure-diffusion runtimes reject
+  `--sleep-on-idle` and `--wake-on-request` at startup. `flare orbit run`
+  forwards these flags to rank zero.
 - **Host prefix cache and pool.** See
   [tiered prefix cache offload](prefix-cache-offload.md) and
   `flare-cli/src/cli.rs` for `--lossless-kv-compression off|cpu|gpu`,
@@ -301,9 +401,11 @@ Linux `MemAvailable` on integrated GPUs). Pools stay fixed during serving. On
 Linux integrated GPUs, `Plan cache` appends `/proc/meminfo` `MemFree /
 MemAvailable / Cached`, warns on stderr when memory-limited with `MemAvailable
 - MemFree > 10 GiB`, and attaches those counts (with a `drop_caches` hint above
-`4 GiB`) to `CUDA_ERROR_OUT_OF_MEMORY` during CUDA context creation. TP ranks
-agree on a shared backable capacity. Runtime memory flags are absent from
-`ignition export` and `debug-serve`.
+`4 GiB`) to `CUDA_ERROR_OUT_OF_MEMORY` during CUDA context creation. On Linux
+hosts running with a nonzero embedding row cache, startup also warns on stderr
+when `/proc/self/status` reports `VmSwap >= 1 MiB` after catalog load finishes.
+TP ranks agree on a shared backable capacity. Runtime memory flags are absent
+from `ignition export` and `debug-serve`.
 
 ### Downloading published cores
 
@@ -415,18 +517,19 @@ below; additional optional keys are accepted when added manually:
 | `[publishing]` | *(empty table header)* | `signing_key`, `namespace`, `official_source` |
 | `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_checkpoint_extra_work_fraction` |
 | `[defaults]` | `model`, `max_concurrency` | — |
-| `[preparation]` | `compile_workers`, `autotune_effort` | `checkpoint_token_file` |
+| `[preparation]` | `compile_workers`, `autotune_effort` | `checkpoint_token_file`, `checkout` |
 | `[memory]` | `reserve` | `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`), `kv_cache_extend` (`off`, `auto`, `ram`, `512k`, `2M`) |
 | `[prefix_cache]` | *(omitted)* | `memory`, `background_batch_bytes` (`1M..=16M`), `disk_limit`, `drain_on_shutdown`, `max_age`, `compression` (`deny_unknown_fields` in native Flare) |
 | `[models.<name>]` | *(omitted)* | `max_concurrency` |
-| `[paths]` | `hub_cache`, `kernel_cache`, `core_cache`, `export_staging`, `cuda` | `prefix_cache` (and alias `package_cache` only when `core_cache` is absent) |
+| `[paths]` | `hub_cache`, `kernel_cache`, `core_cache`, `export_staging`, `cuda` | `prefix_cache`, `video_dir` (and alias `package_cache` only when `core_cache` is absent) |
 | `[roce]` | *(omitted)* | `devices` (at most 4 RDMA device names; absent: every eligible device), `traffic_class` (`0..=255`, DSCP << 2 \| ECN; absent: 0) (`deny_unknown_fields` in native Flare) |
 
 Ignition enforces this static schema strictly and rejects unknown sections or
 keys. Native Flare reads `[server]`, `[memory]`, `[defaults] max_concurrency`,
 `[models.<name>] max_concurrency`, `[prefix_cache]`, `[paths]`
-(`prefix_cache`, `core_cache`, read-only `hub_cache`), and `[roce]`, ignoring unused
-keys everywhere except `[prefix_cache]` and `[roce]`, which enforce
+(`prefix_cache`, `core_cache`, `video_dir`, read-only `hub_cache`), and
+`[roce]`, ignoring unused keys everywhere except `[prefix_cache]` and `[roce]`,
+which enforce
 `deny_unknown_fields`. `[roce]` applies to multi-host serving ranks, core
 distribution, the agent's fabric transfers, `flare doctor`, and Ignition
 preparation on the host; it has no command-line flag and is never forwarded to
@@ -527,7 +630,11 @@ Compiled kernels, autotuning cache, and FlashInfer JIT builds live under
 `[paths] kernel_cache` (default `~/.cache/flare/kernels`), keyed by checkpoint
 revision, recipe version, GPU, and settings. FlashInfer workspaces hash each
 installation's resolved path (`ignition/cli/environment.py`), isolating
-editable checkouts sharing a version and architecture.
+editable checkouts sharing a version and architecture. On Linux, Helios persists
+warm graph-duration priors (including per-context speculative bins and
+prefill/mixed context slopes) under `~/.cache/flare/scheduler-costs`, scoped by
+core digest, GPU topology, executable, driver, and graph catalog
+(`--no-scheduler-cost-cache` disables reads and writes).
 
 `MODEL` resolves in order: (1) existing directory, (2) `org/name[@rev]` matched
 case-insensitively against declared Hub sources, (3) alias. With
@@ -536,10 +643,13 @@ declarations: local directories check MXFP4-CSF `manifest.json` before overlay
 manifests; remote declared overlay repos at non-pinned revisions check their
 declared overlay manifest filenames first and match parsed manifests against
 every declared overlay sharing that filename, while undeclared repos probe root
-`config.json` and `model.safetensors.index.json` first and check overlays only
-when root metadata is absent, matches an architecture whose recipes declare
-overlays, or names an architecture no plain recipe supports (so supported plain
-architectures make no extra Hub requests). Missing repositories or revisions
+`config.json` and `model.safetensors.index.json` first (falling back to root
+`model_index.json` for plain Diffusers checkpoints only when `config.json` is
+absent; a root `config.json` always takes precedence and disables Diffusers
+component aggregation) and check overlays only when root metadata is absent,
+matches an architecture whose recipes declare overlays, or names an
+architecture no plain recipe supports (so supported plain architectures make no
+extra Hub requests). Missing repositories or revisions
 fail immediately without overlay probes; when an unpinned or mutable revision
 resolves its first metadata file to a 40-hex commit SHA, subsequent metadata
 downloads in that resolution pin to that commit. Matching overlay manifests
@@ -552,6 +662,16 @@ the overlay root holding `overlay.manifest`), and conflicting `assets_subdir`,
 omitted `files`, or missing carrier metadata raises a usage error. Pre-download
 verifies manifest and carrier index metadata, while local/post-download checks
 verify every required file, declared file size, and non-empty carrier shard.
+Plain Diffusers checkpoints resolved via `model_index.json` match `_class_name`
+against declared recipe architectures, derive component subdirectories
+dynamically from `model_index.json` (rejecting invalid or multi-segment names),
+aggregate indexed and single-file `model`/`diffusion_pytorch_model` safetensors
+weights once per component directory without downloading tensor payloads (and
+with zero Hub size queries on warm local snapshots), validate `model_index.json`
+and any present component indexes/shards pre-download, and verify all declared
+component directories and weight-bearing shards on local or post-download
+completeness checks (overlays and MXFP4-CSF containers never fall back to
+`model_index.json`).
 Core Ignition passes the checkpoint root to preparation for sidecars, provides
 `read_overlay_manifest` for speculative probing, and exposes fail-closed
 carrier/frontend asset lookup through `ResolvedModel.assets(hub_cache)`,
@@ -566,7 +686,7 @@ recipe obligations, see [model development](model-development.md).
 `ignition export` and `ignition debug-serve` accept `--roce-ring` or
 `--roce-chain` with `--ranks N`; `flare run`, `flare orbit run`, and
 `flare orbit push` accept mutually exclusive `--roce-ring` or `--roce-chain`
-with optional `--roce-proxy` for multi-host cores (`flare run` also accepts
+with optional `--roce-proxy` for multi-host cores (`flare run` and `flare orbit run` also accept
 explicit `--roce-hairpin`, mutually exclusive with `--roce-proxy`, so Orbit
 agents fail fast against executables without hardware-hairpin support). Both
 `--roce-ring` and `--roce-chain` default to ConnectX-7 NIC hardware-hairpin
@@ -588,11 +708,14 @@ and [Orbit](orbit.md).
 `~/.cache/flare/packages` when `cores` is absent): `select MODEL@VERSION`
 atomically sets the default ref for a published entry; `remove MODEL@VERSION
 [--clear-default]` refuses leased entries and refuses the default without
-`--clear-default` (never silently selects another).
+`--clear-default` (never silently selects another); removing the last version
+removes the model's empty directory.
 
 - `gc [--prune] [--downloads [--cache-dir PATH]] [--json]` removes abandoned
-  staging trees, unreferenced payload blobs, and unreferenced `blobs/legacy/`
-  containers without touching published entries, refs, or leases. `--prune`
+  staging trees, empty model directories, unreferenced payload blobs, and
+  unreferenced `blobs/legacy/` containers without touching published entries,
+  refs, or leases; empty model directories are reported as
+  `empty_model_directories` in `--json`. `--prune`
   deletes superseded entries per `(model, build)` matching
   `<platform>-tp<N>[+tp<M>...]-<YYYYMMDDHHMM>[-<ordinal>]`, retaining the most
   recent readable entry while preserving defaults, leased entries, and

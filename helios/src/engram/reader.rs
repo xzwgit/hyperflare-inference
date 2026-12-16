@@ -6,7 +6,7 @@
 
 //! Bounded, direct-I/O row gathering into the same buffers used by resident tables.
 
-use super::{Stats, cache::RowCache};
+use super::{GatherOutcome, Stats, cache::RowCache};
 use crate::{Result, os::ThpAdvice, startup::Phase};
 #[cfg(unix)]
 use io_uring::{EnterFlags, IoUring, opcode, types};
@@ -291,9 +291,9 @@ pub(crate) struct Resident {
     storage: ResidentMapping,
     #[cfg(windows)]
     storage: Aligned,
-    /// The sealed memfd backing this shareable resident plane.
+    /// The sealed memfd backing a shareable resident plane (`None` for process-private tables).
     #[cfg(unix)]
-    file: File,
+    file: Option<File>,
     skip: usize,
     nbytes: usize,
 }
@@ -367,21 +367,9 @@ impl ResidentMapping {
             format!("map resident embedding table: {error}")
         })?;
         let mapping = Self { address, nbytes };
-        #[cfg(target_os = "linux")]
         if writable {
-            let advice = match thp {
-                ThpAdvice::Default => None,
-                ThpAdvice::Huge => Some(libc::MADV_HUGEPAGE),
-                ThpAdvice::NoHuge => Some(libc::MADV_NOHUGEPAGE),
-            };
-            if let Some(advice) = advice {
-                unsafe {
-                    libc::madvise(address as *mut libc::c_void, nbytes, advice);
-                }
-            }
+            mapping.apply_thp_advice(thp)?;
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = thp;
         // The sealed read-only remap has its own page tables, even after loading
         // populated the backing RAM. Prepare them before row delivery starts.
         if !writable
@@ -397,6 +385,85 @@ impl ResidentMapping {
             return Err(format!("populate resident embedding page tables: {error}").into());
         }
         Ok(mapping)
+    }
+
+    /// Process-private anonymous memory of `nbytes`, applying the requested `thp` advice.
+    /// Avoids memfd shmem page-fault lock contention across parallel reader threads during
+    /// single-process loading while preserving host-probed THP policy.
+    fn anonymous(nbytes: usize, thp: ThpAdvice) -> Result<Self> {
+        if nbytes == 0 {
+            return Err("map private embedding table: mapping length must be non-zero".into());
+        }
+        let nbytes = nbytes
+            .checked_next_multiple_of(crate::os::page_size())
+            .ok_or("map private embedding table: size overflows host range")?;
+        let address = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                nbytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if address == libc::MAP_FAILED {
+            return Err(format!(
+                "map private embedding table: {}",
+                std::io::Error::last_os_error()
+            )
+            .into());
+        }
+        let mapping = Self {
+            address: address as usize,
+            nbytes,
+        };
+        mapping.apply_thp_advice(thp)?;
+        Ok(mapping)
+    }
+
+    fn apply_thp_advice(&self, thp: ThpAdvice) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let advice = match thp {
+                ThpAdvice::Default => None,
+                ThpAdvice::Huge => Some(libc::MADV_HUGEPAGE),
+                ThpAdvice::NoHuge => Some(libc::MADV_NOHUGEPAGE),
+            };
+            if let Some(advice) = advice
+                && unsafe { libc::madvise(self.address as *mut libc::c_void, self.nbytes, advice) }
+                    != 0
+            {
+                let error = std::io::Error::last_os_error();
+                if !matches!(error.raw_os_error(), Some(libc::EINVAL) | Some(libc::EPERM)) {
+                    return Err(format!(
+                        "apply transparent hugepage advice for embedding table: {error}"
+                    )
+                    .into());
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = thp;
+        Ok(())
+    }
+
+    fn make_read_only(&self) -> Result<()> {
+        if unsafe {
+            libc::mprotect(
+                self.address as *mut libc::c_void,
+                self.nbytes,
+                libc::PROT_READ,
+            )
+        } != 0
+        {
+            return Err(format!(
+                "make resident embedding table read-only: {}",
+                std::io::Error::last_os_error()
+            )
+            .into());
+        }
+        Ok(())
     }
 }
 
@@ -495,7 +562,7 @@ impl Resident {
                 )
             }
         };
-        Self::initialize(plane, thp, fill)
+        Self::initialize_private(plane, thp, fill)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -786,15 +853,35 @@ impl Resident {
         thp: ThpAdvice,
         fill: impl FnOnce(usize, usize, usize) -> Result<()>,
     ) -> Result<Self> {
+        Self::initialize_with_backing(plane, thp, false, fill)
+    }
+
+    /// Initialize a process-private resident plane backed by anonymous memory honoring `thp`.
+    fn initialize_private(
+        plane: &Plane,
+        thp: ThpAdvice,
+        fill: impl FnOnce(usize, usize, usize) -> Result<()>,
+    ) -> Result<Self> {
+        Self::initialize_with_backing(plane, thp, true, fill)
+    }
+
+    fn initialize_with_backing(
+        plane: &Plane,
+        thp: ThpAdvice,
+        private: bool,
+        fill: impl FnOnce(usize, usize, usize) -> Result<()>,
+    ) -> Result<Self> {
         #[cfg(windows)]
-        let _ = thp;
+        let _ = (thp, private);
         let skip = plane.resident_skip();
         let required = skip
             .checked_add(plane.nbytes)
             .ok_or("resident Engram plane exceeds host range")?;
         let extent = plane.resident_bytes()?;
         #[cfg(unix)]
-        let backing = {
+        let (storage, backing) = if private {
+            (ResidentMapping::anonymous(extent, thp)?, None)
+        } else {
             let descriptor = unsafe {
                 libc::memfd_create(
                     c"flare-embedding-table".as_ptr(),
@@ -813,10 +900,9 @@ impl Resident {
             backing
                 .set_len(extent as u64)
                 .map_err(|e| format!("size resident embedding table: {e}"))?;
-            backing
+            let storage = ResidentMapping::new(&backing, extent, true, thp)?;
+            (storage, Some(backing))
         };
-        #[cfg(unix)]
-        let storage = ResidentMapping::new(&backing, extent, true, thp)?;
         #[cfg(unix)]
         let address = storage.address;
         #[cfg(windows)]
@@ -824,32 +910,39 @@ impl Resident {
         #[cfg(windows)]
         let address = storage.0;
         fill(address, extent, required)?;
-        #[cfg(target_os = "linux")]
-        {
-            // Keep the populated mapping and make it read-only before sealing.
-            // Remapping a sealed file would discard every populated page table,
-            // requiring a second full populate pass over the resident tables.
-            if unsafe { libc::mprotect(address as *mut libc::c_void, extent, libc::PROT_READ) } != 0
-            {
-                return Err(format!(
-                    "make resident embedding table read-only: {}",
-                    std::io::Error::last_os_error()
-                )
-                .into());
+        #[cfg(unix)]
+        match backing {
+            None => {
+                storage.make_read_only()?;
+                Ok(Self {
+                    storage,
+                    file: None,
+                    skip,
+                    nbytes: plane.nbytes,
+                })
             }
-            seal_resident_seals(&backing, RESIDENT_FUTURE_SEALS)?;
-            Ok(Self {
-                storage,
-                file: backing,
-                skip,
-                nbytes: plane.nbytes,
-            })
-        }
-        #[cfg(all(unix, not(target_os = "linux")))]
-        {
-            drop(storage);
-            seal_resident(&backing)?;
-            Self::from_shared(backing, plane)
+            Some(backing) => {
+                #[cfg(target_os = "linux")]
+                {
+                    // Keep the populated mapping and make it read-only before sealing.
+                    // Remapping a sealed file would discard every populated page table,
+                    // requiring a second full populate pass over the resident tables.
+                    storage.make_read_only()?;
+                    seal_resident_seals(&backing, RESIDENT_FUTURE_SEALS)?;
+                    Ok(Self {
+                        storage,
+                        file: Some(backing),
+                        skip,
+                        nbytes: plane.nbytes,
+                    })
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    drop(storage);
+                    seal_resident(&backing)?;
+                    Self::from_shared(backing, plane)
+                }
+            }
         }
         #[cfg(windows)]
         {
@@ -879,15 +972,16 @@ impl Resident {
         }
         Ok(Self {
             storage: ResidentMapping::new(&file, extent, false, ThpAdvice::Default)?,
-            file,
+            file: Some(file),
             skip,
             nbytes: plane.nbytes,
         })
     }
 
+    /// The shareable memfd of this plane, or `None` for a process-private plane.
     #[cfg(unix)]
-    pub(super) fn descriptor(&self) -> i32 {
-        self.file.as_raw_fd()
+    pub(super) fn descriptor(&self) -> Option<i32> {
+        self.file.as_ref().map(AsRawFd::as_raw_fd)
     }
 
     fn bytes(&self) -> &[u8] {
@@ -1471,7 +1565,43 @@ fn locate_lane_row(offsets: &[usize], flat_row: usize) -> (usize, usize) {
     unreachable!("flat_row out of lane offset bounds")
 }
 
-struct CachedReader {
+/// The first miss starts a serial disk phase after all cache hits are staged.
+/// Keep one timestamp for the batch, not the sum of parallel reader durations.
+#[derive(Default)]
+struct CachedGatherTiming {
+    fetch: Option<(Instant, bool)>,
+}
+
+impl CachedGatherTiming {
+    fn start_fetch(&mut self, mixed: bool) {
+        self.fetch = Some((Instant::now(), mixed));
+    }
+
+    fn record(self, stats: &Stats, count: u64, begin: Instant, succeeded: bool) {
+        if !succeeded && self.fetch.is_none() {
+            return;
+        }
+        let elapsed = duration_ns_u64(begin.elapsed());
+        if let Some((start, mixed)) = self.fetch {
+            let outcome = if mixed {
+                GatherOutcome::Mixed
+            } else {
+                GatherOutcome::Disk
+            };
+            let cache = duration_ns_u64(start.saturating_duration_since(begin)).min(elapsed);
+            stats.record_gather(count, outcome, 0, cache, elapsed - cache);
+        } else {
+            stats.record_gather(count, GatherOutcome::Cache, 0, elapsed, 0);
+        }
+    }
+}
+
+#[inline]
+fn duration_ns_u64(duration: std::time::Duration) -> u64 {
+    duration.as_nanos().min(u64::MAX as u128) as u64
+}
+
+pub(super) struct CachedReader {
     disk: DiskReader,
     cache: RowCache,
     requests: Vec<(i64, usize)>,
@@ -1549,12 +1679,12 @@ fn copy_cached_hits(
 }
 
 impl CachedReader {
-    fn new(disk: DiskReader, planes: &Planes, budget: usize, max_rows: usize) -> Result<Self> {
+    pub(crate) fn workspace_bytes(planes: &Planes, max_rows: usize) -> Result<usize> {
         if max_rows == 0 {
             return Err("embedding row cache requires a nonzero gather capacity".into());
         }
         let row_bytes = planes.row_bytes();
-        let workspace = max_rows
+        max_rows
             .checked_mul(
                 size_of::<(i64, usize)>()
                     + size_of::<i64>()
@@ -1563,7 +1693,25 @@ impl CachedReader {
                     + row_bytes,
             )
             .and_then(|n| n.checked_add(size_of::<Self>()))
-            .ok_or("embedding row cache workspace size overflow")?;
+            .ok_or_else(|| "embedding row cache workspace size overflow".into())
+    }
+
+    pub(crate) fn supports_budget(planes: &Planes, budget: usize, max_rows: usize) -> bool {
+        let Ok(workspace) = Self::workspace_bytes(planes, max_rows) else {
+            return false;
+        };
+        let Some(payload_budget) = budget.checked_sub(workspace) else {
+            return false;
+        };
+        let Some(rows) = planes.weights.nbytes.checked_div(planes.weights.row_bytes) else {
+            return false;
+        };
+        RowCache::check_budget(payload_budget, rows, planes.row_bytes()).is_ok()
+    }
+
+    fn new(disk: DiskReader, planes: &Planes, budget: usize, max_rows: usize) -> Result<Self> {
+        let row_bytes = planes.row_bytes();
+        let workspace = Self::workspace_bytes(planes, max_rows)?;
         let payload_budget = budget
             .checked_sub(workspace)
             .ok_or("embedding row cache budget cannot hold its bounded miss workspace")?;
@@ -1572,8 +1720,8 @@ impl CachedReader {
             data.try_reserve_exact(len)
                 .map_err(|e| format!("embedding row cache workspace: {e}"))?;
             data.resize(len, value);
-            // Touch the entire workspace before KV sizing, including vectors
-            // whose length is cleared after allocation.
+            // Touch the entire workspace at startup, including vectors whose length
+            // is cleared after allocation.
             for index in (0..len).step_by((4096 / size_of::<T>()).max(1)) {
                 unsafe { data.as_mut_ptr().add(index).write_volatile(data[index]) };
             }
@@ -1628,6 +1776,7 @@ impl CachedReader {
         output: &mut [u8],
         priority: GatherPriority,
         preemptible: bool,
+        timing: &mut CachedGatherTiming,
     ) -> Result<bool> {
         self.clear_pending_commit();
         if ids.len() > self.max_rows {
@@ -1681,6 +1830,7 @@ impl CachedReader {
         if self.miss_ids.is_empty() {
             return Ok(false);
         }
+        timing.start_fetch(hits > 0);
         let count = self.miss_ids.len();
         if let Err(error) = self.disk.gather(
             planes,
@@ -1719,6 +1869,7 @@ impl CachedReader {
         lane_outputs: &mut [LaneOutput<'_>],
         priority: GatherPriority,
         preemptible: bool,
+        timing: &mut CachedGatherTiming,
     ) -> Result<bool> {
         self.clear_pending_commit();
         if lane_ids.len() != lane_outputs.len()
@@ -1822,6 +1973,7 @@ impl CachedReader {
         if self.miss_ids.is_empty() {
             return Ok(false);
         }
+        timing.start_fetch(hits > 0);
         let count = self.miss_ids.len();
         if let Err(error) = self.disk.gather(
             planes,
@@ -2661,6 +2813,24 @@ pub(super) fn validate_row_ids(planes: &Planes, ids: &[i64]) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RowCacheInit {
+    Disabled,
+    Immediate(usize),
+    Deferred,
+}
+
+#[cfg(test)]
+impl RowCacheInit {
+    fn from_budget(cache_bytes: usize) -> Self {
+        if cache_bytes == 0 {
+            Self::Disabled
+        } else {
+            Self::Immediate(cache_bytes)
+        }
+    }
+}
+
 pub(crate) struct Reader {
     data: Data,
     stats: Arc<Stats>,
@@ -2706,7 +2876,7 @@ impl Reader {
             files,
             planes,
             resident,
-            cache_bytes,
+            RowCacheInit::from_budget(cache_bytes),
             max_rows,
             stats,
             workers,
@@ -2738,7 +2908,7 @@ impl Reader {
             files,
             planes,
             resident,
-            cache_bytes,
+            RowCacheInit::from_budget(cache_bytes),
             max_rows,
             stats,
             workers,
@@ -2758,7 +2928,7 @@ impl Reader {
         files: &[Arc<File>],
         planes: &Planes,
         resident: bool,
-        cache_bytes: usize,
+        row_cache: RowCacheInit,
         max_rows: usize,
         stats: Arc<Stats>,
         workers: usize,
@@ -2774,7 +2944,7 @@ impl Reader {
             files,
             planes,
             resident,
-            cache_bytes,
+            row_cache,
             max_rows,
             stats,
             workers,
@@ -2794,7 +2964,7 @@ impl Reader {
         files: &[Arc<File>],
         planes: &Planes,
         resident: bool,
-        cache_bytes: usize,
+        row_cache: RowCacheInit,
         max_rows: usize,
         stats: Arc<Stats>,
         workers: usize,
@@ -2807,7 +2977,7 @@ impl Reader {
         progress_bytes: Option<&std::sync::atomic::AtomicU64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Self> {
-        if resident && cache_bytes != 0 {
+        if resident && !matches!(row_cache, RowCacheInit::Disabled) {
             return Err("embedding row cache requires disk table storage".into());
         }
         if planes
@@ -2890,16 +3060,18 @@ impl Reader {
                     );
                 }
             }
-            if cache_bytes != 0 {
-                Data::Cached(Box::new(CachedReader::new(
+            match row_cache {
+                RowCacheInit::Immediate(cache_bytes) => Data::Cached(Box::new(CachedReader::new(
                     disk,
                     planes,
                     cache_bytes,
                     max_rows,
-                )?))
-            } else {
-                disk.enable_batch_scratch(max_rows, planes.row_bytes())?;
-                Data::Disk(disk)
+                )?)),
+                RowCacheInit::Deferred => Data::Disk(disk),
+                RowCacheInit::Disabled => {
+                    disk.enable_batch_scratch(max_rows, planes.row_bytes())?;
+                    Data::Disk(disk)
+                }
             }
         };
         Ok(Self {
@@ -2908,6 +3080,39 @@ impl Reader {
             gather_threads: default_gather_threads(),
             priority_layer: 0,
             preemptible: false,
+        })
+    }
+
+    pub(super) fn into_cached(
+        self,
+        planes: &Planes,
+        budget: usize,
+        max_rows: usize,
+    ) -> Result<Self> {
+        let Self {
+            data,
+            stats,
+            gather_threads,
+            priority_layer,
+            preemptible,
+        } = self;
+        let Data::Disk(disk) = data else {
+            return Err(match data {
+                Data::Ram(_, _) => "embedding row cache requires disk table storage".into(),
+                Data::Cached(_) => "embedding row cache is already installed".into(),
+                Data::Disk(_) => unreachable!(),
+            });
+        };
+        if budget == 0 {
+            return Err("embedding row cache requires a nonzero budget".into());
+        }
+        let cached = CachedReader::new(disk, planes, budget, max_rows)?;
+        Ok(Self {
+            data: Data::Cached(Box::new(cached)),
+            stats,
+            gather_threads,
+            priority_layer,
+            preemptible,
         })
     }
 
@@ -2931,6 +3136,10 @@ impl Reader {
             Data::Ram(weights, scales) => Some((weights, scales.as_ref())),
             Data::Disk(_) | Data::Cached(_) => None,
         }
+    }
+
+    pub(super) fn has_row_cache(&self) -> bool {
+        matches!(self.data, Data::Cached(_))
     }
 
     pub(super) fn resident(
@@ -3011,12 +3220,29 @@ impl Reader {
             sequence,
             layer: self.priority_layer,
         };
-        let result = match &mut self.data {
-            Data::Disk(reader) => reader
-                .gather(planes, ids, output, priority, self.preemptible)
-                .map(|()| false),
+        match &mut self.data {
+            Data::Disk(reader) => {
+                let result = reader
+                    .gather(planes, ids, output, priority, self.preemptible)
+                    .map(|()| false);
+                let has_disk_rows = !reader.fragments.is_empty();
+                let elapsed = duration_ns_u64(begin.elapsed());
+                if has_disk_rows {
+                    self.stats
+                        .record_gather(1, GatherOutcome::Disk, 0, 0, elapsed);
+                } else {
+                    self.stats
+                        .record_gather(1, GatherOutcome::Ram, elapsed, 0, 0);
+                }
+                result
+            }
             Data::Cached(reader) => {
-                reader.gather_into_output(planes, ids, output, priority, self.preemptible)
+                let mut timing = CachedGatherTiming::default();
+                let result = reader.gather_into_output(
+                    planes, ids, output, priority, self.preemptible, &mut timing,
+                );
+                timing.record(&self.stats, 1, begin, result.is_ok());
+                result
             }
             Data::Ram(weights, scales) => {
                 if planes.scales.is_some() != scales.is_some() {
@@ -3045,15 +3271,12 @@ impl Reader {
                         self.preemptible,
                     );
                 }
+                let elapsed = duration_ns_u64(begin.elapsed());
+                self.stats
+                    .record_gather(1, GatherOutcome::Ram, elapsed, 0, 0);
                 Ok(false)
             }
-        };
-        self.stats.gathers.fetch_add(1, Ordering::Relaxed);
-        self.stats.gather_ns.fetch_add(
-            begin.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-            Ordering::Relaxed,
-        );
-        result
+        }
     }
 
     /// Gather RAM-resident rows directly into separate `(out_weights, out_scales)` destinations
@@ -3120,11 +3343,9 @@ impl Reader {
                 return Err("Engram scale plane differs from resident storage".into());
             }
         }
-        self.stats.gathers.fetch_add(1, Ordering::Relaxed);
-        self.stats.gather_ns.fetch_add(
-            begin.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-            Ordering::Relaxed,
-        );
+        let elapsed = duration_ns_u64(begin.elapsed());
+        self.stats
+            .record_gather(1, GatherOutcome::Ram, elapsed, 0, 0);
         Ok(false)
     }
 
@@ -3148,19 +3369,21 @@ impl Reader {
         for ids in lane_ids {
             validate_row_ids(planes, ids)?;
         }
+        let lanes = lane_ids.len() as u64;
         let begin = Instant::now();
         let priority = GatherPriority {
             sequence,
             layer: self.priority_layer,
         };
-        let result = match &mut self.data {
-            Data::Cached(reader) => reader.gather_batch_into_lanes(
-                planes,
-                lane_ids,
-                lane_outputs,
-                priority,
-                self.preemptible,
-            ),
+        match &mut self.data {
+            Data::Cached(reader) => {
+                let mut timing = CachedGatherTiming::default();
+                let result = reader.gather_batch_into_lanes(
+                    planes, lane_ids, lane_outputs, priority, self.preemptible, &mut timing,
+                );
+                timing.record(&self.stats, lanes, begin, result.is_ok());
+                result
+            }
             Data::Disk(disk) => {
                 let weights = planes.weights.row_bytes;
                 let scales = planes.scale_row_bytes();
@@ -3214,7 +3437,8 @@ impl Reader {
                         }
                     }
                 }
-                if !disk.batch_reqs.is_empty() {
+                let has_disk_rows = !disk.batch_reqs.is_empty();
+                let result = if has_disk_rows {
                     disk.batch_reqs.sort_unstable_by_key(|&(id, _)| id);
                     disk.batch_unique_ids.clear();
                     disk.batch_groups.clear();
@@ -3260,9 +3484,19 @@ impl Reader {
                         }
                     });
                     disk.batch_scratch = scratch;
-                    res?;
+                    res.map(|()| false)
+                } else {
+                    Ok(false)
+                };
+                let elapsed = duration_ns_u64(begin.elapsed());
+                if has_disk_rows {
+                    self.stats
+                        .record_gather(lanes, GatherOutcome::Disk, 0, 0, elapsed);
+                } else {
+                    self.stats
+                        .record_gather(lanes, GatherOutcome::Ram, elapsed, 0, 0);
                 }
-                Ok(false)
+                result
             }
             Data::Ram(weights_data, scales_data) => {
                 if planes.scales.is_some() != scales_data.is_some() {
@@ -3315,17 +3549,12 @@ impl Reader {
                         }
                     }
                 }
+                let elapsed = duration_ns_u64(begin.elapsed());
+                self.stats
+                    .record_gather(lanes, GatherOutcome::Ram, elapsed, 0, 0);
                 Ok(false)
             }
-        };
-        self.stats
-            .gathers
-            .fetch_add(lane_ids.len() as u64, Ordering::Relaxed);
-        self.stats.gather_ns.fetch_add(
-            begin.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-            Ordering::Relaxed,
-        );
-        result
+        }
     }
 
     /// Fetch missing advisory row IDs into the host row cache without staging GPU output.
@@ -3550,7 +3779,13 @@ mod tests {
         let shared = (
             Arc::new(
                 Resident::from_shared(
-                    original.0.file.try_clone().unwrap(),
+                    original
+                        .0
+                        .file
+                        .as_ref()
+                        .unwrap()
+                        .try_clone()
+                        .unwrap(),
                     &planes.weights,
                 )
                 .unwrap(),
@@ -3562,6 +3797,8 @@ mod tests {
                         .as_ref()
                         .unwrap()
                         .file
+                        .as_ref()
+                        .unwrap()
                         .try_clone()
                         .unwrap(),
                     planes.scales.as_ref().unwrap(),
@@ -3613,9 +3850,9 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         let plane = Plane::single(0, 97, 8192, 128);
         let original = Resident::load(&open_file(&path).unwrap(), &plane).unwrap();
-        let original_file = &original.file;
+        let original_file = original.file.as_ref().expect("memfd-backed plane");
         let peer = Resident::from_shared(original_file.try_clone().unwrap(), &plane).unwrap();
-        let peer_file = &peer.file;
+        let peer_file = peer.file.as_ref().expect("shared memfd-backed plane");
         use std::os::unix::fs::MetadataExt;
         assert_eq!(
             original_file.metadata().unwrap().ino(),
@@ -3626,7 +3863,7 @@ mod tests {
         assert_eq!(
             unsafe {
                 libc::pwrite(
-                    original.descriptor(),
+                    original.descriptor().expect("memfd descriptor"),
                     (&value as *const u8).cast(),
                     1,
                     97,
@@ -4290,7 +4527,7 @@ mod tests {
         let file = unsealed_resident_file();
         let plane = Plane::single(0, 0, BLOCK, 64);
         let resident = Resident::load(&file, &plane).unwrap();
-        let fd = resident.file.as_raw_fd();
+        let fd = resident.file.as_ref().unwrap().as_raw_fd();
         let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
         assert_eq!(seals & RESIDENT_FUTURE_SEALS, RESIDENT_FUTURE_SEALS);
 
@@ -4589,5 +4826,172 @@ mod tests {
         });
         handle.join().unwrap();
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    struct TempFileGuard(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl TempFileGuard {
+        fn new(prefix: &str, bytes: &[u8]) -> Self {
+            static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "{prefix}-{}-{id}.bin",
+                std::process::id(),
+            ));
+            std::fs::write(&path, bytes).unwrap();
+            Self(path)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_anonymous_resident_plane_matches_memfd_bytes_without_descriptor() {
+        let bytes: Vec<u8> = (0..16_384)
+            .map(|i| ((i * 29 + i / 13) & 0xff) as u8)
+            .collect();
+        let guard = TempFileGuard::new("helios-engram-private-anon", &bytes);
+        let file = Arc::new(open_file(&guard.0).unwrap());
+        let plane = Plane::single(0, 113, 8192, 128);
+        let shared = Resident::load(&file, &plane).unwrap();
+        assert!(shared.descriptor().is_some());
+        let private = Resident::load_plane_cancel(
+            std::slice::from_ref(&file),
+            &plane,
+            ThpAdvice::Default,
+            2,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            private.descriptor().is_none(),
+            "local non-IPC resident table must use process-private anonymous mapping"
+        );
+        assert_eq!(private.bytes(), shared.bytes());
+        assert_eq!(private.bytes(), &bytes[113..113 + 8192]);
+        #[cfg(target_os = "linux")]
+        {
+            let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+            let prefix = format!("{:x}-", private.storage.address);
+            let line = maps.lines().find(|line| line.starts_with(&prefix)).unwrap();
+            let permissions = line.split_whitespace().nth(1).unwrap();
+            assert_eq!(permissions, "r--p", "{line}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_anonymous_resident_plane_supports_multi_segment_and_thp_advice() {
+        let bytes_a: Vec<u8> = (0..12_288)
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
+        let bytes_b: Vec<u8> = (0..12_288)
+            .map(|i| ((i * 17 + 193) & 0xff) as u8)
+            .collect();
+        let guard_a = TempFileGuard::new("helios-engram-private-seg-a", &bytes_a);
+        let guard_b = TempFileGuard::new("helios-engram-private-seg-b", &bytes_b);
+        let files = vec![
+            Arc::new(open_file(&guard_a.0).unwrap()),
+            Arc::new(open_file(&guard_b.0).unwrap()),
+        ];
+        let plane = Plane::from_segments(
+            vec![
+                PlaneSegment {
+                    file: 0,
+                    offset: 64,
+                    nbytes: 4096,
+                },
+                PlaneSegment {
+                    file: 1,
+                    offset: 128,
+                    nbytes: 4096,
+                },
+            ],
+            128,
+        )
+        .unwrap();
+        let mut expected = Vec::with_capacity(8192);
+        expected.extend_from_slice(&bytes_a[64..64 + 4096]);
+        expected.extend_from_slice(&bytes_b[128..128 + 4096]);
+
+        for advice in [ThpAdvice::Default, ThpAdvice::Huge, ThpAdvice::NoHuge] {
+            let private = Resident::load_plane_cancel(
+                &files,
+                &plane,
+                advice,
+                2,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(private.descriptor().is_none());
+            assert_eq!(private.bytes(), expected.as_slice());
+
+            #[cfg(target_os = "linux")]
+            {
+                let smaps =
+                    std::fs::read_to_string("/proc/self/smaps").expect("read /proc/self/smaps");
+                let addr = private.storage.address;
+                let end = addr + private.storage.nbytes;
+                let mut in_vma = false;
+                let mut vm_flags = None;
+                for line in smaps.lines() {
+                    if let Some((start_hex, end_hex)) =
+                        line.split_whitespace().next().and_then(|r| r.split_once('-'))
+                        && let (Ok(vma_start), Ok(vma_end)) = (
+                            usize::from_str_radix(start_hex, 16),
+                            usize::from_str_radix(end_hex, 16),
+                        )
+                    {
+                        in_vma = vma_start <= addr && end <= vma_end;
+                        continue;
+                    }
+                    if in_vma && let Some(flags_line) = line.strip_prefix("VmFlags:") {
+                        vm_flags = Some(flags_line);
+                        break;
+                    }
+                }
+                let vm_flags = vm_flags.unwrap_or_else(|| {
+                    panic!(
+                        "missing VmFlags entry in /proc/self/smaps for [{addr:#x}, {end:#x})"
+                    )
+                });
+                let flags: Vec<&str> = vm_flags.split_whitespace().collect();
+                match advice {
+                    ThpAdvice::Default => {
+                        assert!(!flags.contains(&"hg"), "unexpected hg flag: {vm_flags}");
+                        assert!(!flags.contains(&"nh"), "unexpected nh flag: {vm_flags}");
+                    }
+                    ThpAdvice::Huge => {
+                        assert!(flags.contains(&"hg"), "expected hg flag: {vm_flags}");
+                        assert!(!flags.contains(&"nh"), "unexpected nh flag: {vm_flags}");
+                    }
+                    ThpAdvice::NoHuge => {
+                        assert!(flags.contains(&"nh"), "expected nh flag: {vm_flags}");
+                        assert!(!flags.contains(&"hg"), "unexpected hg flag: {vm_flags}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn anonymous_resident_mapping_rejects_zero_and_overflow_lengths() {
+        assert!(ResidentMapping::anonymous(0, ThpAdvice::Default).is_err());
+        assert!(ResidentMapping::anonymous(usize::MAX, ThpAdvice::Default).is_err());
     }
 }

@@ -23,7 +23,9 @@ use crate::{
     scheduler::{SchedulerCapabilities, SchedulerLimits},
 };
 pub use admission::{Admission, AdmissionGrammar};
-pub use capabilities::{CoreCapabilities, ImageOutputVariant, Modality};
+pub use capabilities::{
+    AudioOutputSpec, CoreCapabilities, ImageOutputVariant, Modality, VideoOutputVariant,
+};
 pub use contract::PreparedContract;
 pub use inputs::{InputStep, pack_inputs};
 pub use packing::Inputs;
@@ -52,6 +54,9 @@ pub struct VisionCapabilities {
     pub max_images: usize,
     pub patches_per_feature: usize,
     pub patch_capacities: Vec<usize>,
+    /// Float32 elements per vision patch; zero inherits the layout's legacy width.
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub patch_features: usize,
 }
 
 impl VisionCapabilities {
@@ -62,11 +67,22 @@ impl VisionCapabilities {
             max_images: 0,
             patches_per_feature: 0,
             patch_capacities: Vec::new(),
+            patch_features: 0,
         }
     }
 
     pub fn enabled(&self) -> bool {
         self.max_images > 0
+    }
+
+    /// Per-patch float width for `ImageLayoutKind::Bracketed`; `0` inherits the legacy
+    /// temporal-merge width (`3 * 2 * 14² = 1176`).
+    pub fn bracketed_patch_features(&self) -> usize {
+        if self.patch_features != 0 {
+            self.patch_features
+        } else {
+            1176
+        }
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -76,6 +92,7 @@ impl VisionCapabilities {
         if self.feature_slots == 0
             || self.feature_slots > crate::execution::REQUEST_LANES
             || self.patches_per_feature == 0
+            || !self.patch_features.is_multiple_of(3)
             || self.max_images == 0
             || self.features_per_request == 0
             || self.patch_capacities.is_empty()
@@ -333,6 +350,7 @@ pub fn scheduler_capabilities(config: &ModelConfig) -> SchedulerCapabilities {
             .max()
             .unwrap_or(0),
         completion_inputs: vec![],
+        async_grammar_graphs: vec![],
         speculative_allocations: vec![],
         state_rows_per_request: Some(
             config
@@ -367,6 +385,16 @@ pub fn scheduler_capabilities_with_manifest(
             capabilities.completion_inputs.push(((graph.kind, graph.batch_capacity,
                 graph.draft_tokens, graph.token_capacity, graph.packed_token_capacity,
                 graph.prefill_capacity), inputs));
+        }
+        if graph.grammar_delivery {
+            capabilities.async_grammar_graphs.push((
+                graph.kind,
+                graph.batch_capacity,
+                graph.draft_tokens,
+                graph.token_capacity,
+                graph.packed_token_capacity,
+                graph.prefill_capacity,
+            ));
         }
         if graph.kind == GraphKind::Speculative {
             let allocation = if semantics.inputs.iter().any(|binding|
@@ -482,20 +510,28 @@ pub fn validate_continuation_prompt_data(
                 s.len() > span.max_tokens
                     || tokens[s.start] != span.start_token
                     || tokens[s.end - 1] != span.end_token
-            }) || tokens[..initial_prompt_tokens]
-                .iter()
-                .enumerate()
-                .any(|(position, token)| {
-                    let scoped = *token == layout.feature_token
-                        || *token == span.start_token
-                        || *token == span.end_token
-                        || span.interior_tokens.contains(token);
-                    scoped
-                        && !span.unscoped_tokens.contains(token)
-                        && !data.spans.iter().any(|s| s.contains(&position))
-                })
-            {
+            }) {
                 return Err("image token spans do not match their declared boundaries".into());
+            }
+            let mut span_cursor = 0usize;
+            for (position, token) in tokens[..initial_prompt_tokens].iter().enumerate() {
+                let scoped = *token == layout.feature_token
+                    || *token == span.start_token
+                    || *token == span.end_token
+                    || span.interior_tokens.contains(token);
+                if !scoped || span.unscoped_tokens.contains(token) {
+                    continue;
+                }
+                while span_cursor < data.spans.len() && data.spans[span_cursor].end <= position {
+                    span_cursor += 1;
+                }
+                if !data
+                    .spans
+                    .get(span_cursor)
+                    .is_some_and(|s| s.contains(&position))
+                {
+                    return Err("image token spans do not match their declared boundaries".into());
+                }
             }
         } else if !data.spans.is_empty() {
             return Err("image layout does not declare atomic spans".into());

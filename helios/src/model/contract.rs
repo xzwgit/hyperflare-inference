@@ -61,13 +61,13 @@ contract_enum!(ValueSource {
     CopyConsumedTokens = 33, CopyGeneration = 34, CopyGrammarMask = 35,
     CopyGrammarCount = 36, ImageTensor = 37, ImageFeatureSlot = 38, PromptTargetToken = 39, SpeculativePrefixLimit = 40,
     PromptLookaheadToken = 41, PromptLookaheadLength = 42, CoreParameter = 43,
-    DiffusionStepIndex = 44, DiffusionStepCount = 45, ImageWidth = 46, ImageHeight = 47,
+    DiffusionStepIndex = 44, DiffusionStepCount = 45, ImageWidth = 46, ImageHeight = 47, VideoFrames = 48,
 });
 contract_enum!(InputIndexing { Scalar = 1, SubmissionRow = 2, RequestRow = 3, PackedToken = 4, ActiveRow = 5 });
 contract_enum!(StateAccessKind { Read = 1, Write = 2, ReadWrite = 3 });
 contract_enum!(ToolParserKind { QwenCoder = 1, GlmArgumentTags = 2, Dsml = 3, Xtml = 4, MiniMaxXml = 5, GemmaCall = 6, Atem = 7, TmlJson = 8, TaggedJson = 9 });
 contract_enum!(ReasoningParserKind { ThinkTags = 1, XtmlThink = 2, MmThink = 3, ChannelThought = 4, RecipientHeaders = 5, ContentHeaders = 6 });
-contract_enum!(ImagePreparationKind { Qwen = 1, Mimo = 2, Deepseek = 3, Moonvit = 4, Step = 5, Radio = 6, DeepseekRowMajor = 7, Glm = 8, PatchMerge = 9, PaddedGrid = 10 });
+contract_enum!(ImagePreparationKind { Qwen = 1, Mimo = 2, Deepseek = 3, Moonvit = 4, Step = 5, Radio = 6, DeepseekRowMajor = 7, Glm = 8, PatchMerge = 9, PaddedGrid = 10, AreaBudget = 11 });
 contract_enum!(ImageLayoutKind { Qwen = 1, Mimo = 2, Deepseek = 3, Moonvit = 4, Step = 5, Radio = 6, DeepseekRowMajor = 7, Glm = 8, Bracketed = 9, ClassToken = 10 });
 contract_enum!(GraphOperation {
     Init = 1, Restore = 2, Snapshot = 3, Prefill = 4, Decode = 5, Resume = 6,
@@ -83,6 +83,7 @@ contract_enum!(OutputKind {
     TextTokens = 6,
     Logprobs = 7,
     PromptLogprobs = 8,
+    VideoNv12U8 = 9,
 });
 
 impl GraphOperation {
@@ -112,6 +113,10 @@ impl OutputKind {
         matches!(self, Self::ImageRgbU8 | Self::ImageRgbaU8)
     }
 
+    pub const fn is_video_nv12_output(self) -> bool {
+        matches!(self, Self::VideoNv12U8)
+    }
+
     /// True for double-buffered per-frame telemetry outputs carried outside bulk `output_bindings`.
     pub const fn uses_frame_telemetry(self) -> bool {
         matches!(self, Self::TextTokens | Self::Logprobs | Self::PromptLogprobs)
@@ -129,11 +134,40 @@ impl OutputKind {
                 Some((width, height))
             }
             Self::VideoRgbU8
+            | Self::VideoNv12U8
             | Self::AudioPcmF32
             | Self::TextTokens
             | Self::Logprobs
             | Self::PromptLogprobs => None,
         }
+    }
+
+    /// Return `(width, height, frames)` for `[B, T, H * 3 / 2, W]` NV12 video buffer shapes.
+    pub fn video_nv12_dimensions(self, shape: &[usize]) -> Option<(u32, u32, u32)> {
+        if self != Self::VideoNv12U8 || shape.len() != 4 {
+            return None;
+        }
+        let frames = u32::try_from(shape[1]).ok().filter(|&t| t > 0)?;
+        let nv12_rows = shape[2];
+        if nv12_rows == 0 || nv12_rows % 3 != 0 {
+            return None;
+        }
+        let height = u32::try_from((nv12_rows / 3).checked_mul(2)?).ok()?;
+        let width = u32::try_from(shape[3]).ok().filter(|&w| w > 0 && w % 2 == 0)?;
+        Some((width, height, frames))
+    }
+
+    /// Return `(channels, samples_per_channel)` for `[B, C, S]` planar audio buffer shapes.
+    pub fn audio_geometry(self, shape: &[usize]) -> Option<(u8, usize)> {
+        if self != Self::AudioPcmF32 || shape.len() != 3 {
+            return None;
+        }
+        let channels = u8::try_from(shape[1]).ok().filter(|&c| c > 0)?;
+        let samples = shape[2];
+        if samples == 0 {
+            return None;
+        }
+        Some((channels, samples))
     }
 
     pub(crate) fn validate_buffer_layout_inner(
@@ -206,6 +240,27 @@ impl OutputKind {
                     .checked_mul(shape[2])
                     .and_then(|frames_h| frames_h.checked_mul(shape[3]))
                     .and_then(|voxels| voxels.checked_mul(3))
+            }
+            Self::VideoNv12U8 => {
+                if dtype != Dtype::Uint8
+                    || rate_hz == 0
+                    || shape.len() != 4
+                    || shape[1] == 0
+                    || u32::try_from(shape[1]).is_err()
+                    || shape[2] == 0
+                    || shape[2] % 3 != 0
+                    || (shape[2] / 3).checked_mul(2).and_then(|h| u32::try_from(h).ok()).is_none()
+                    || shape[3] == 0
+                    || shape[3] % 2 != 0
+                    || u32::try_from(shape[3]).is_err()
+                {
+                    return Err(
+                        "output buffer dtype, shape, or rate_hz violates canonical OutputKind layout",
+                    );
+                }
+                shape[1]
+                    .checked_mul(shape[2])
+                    .and_then(|rows| rows.checked_mul(shape[3]))
             }
             Self::AudioPcmF32 => {
                 if dtype != Dtype::Float32
@@ -1043,6 +1098,7 @@ impl PreparedContract {
                         | ValueSource::DiffusionStepCount
                         | ValueSource::ImageWidth
                         | ValueSource::ImageHeight
+                        | ValueSource::VideoFrames
                 ) && !is_diffusion_graph
                 {
                     return Err("diffusion value sources belong only to diffusion graphs".into());
@@ -1415,7 +1471,7 @@ mod tests {
             dtype: Dtype::Int32, shape: vec![2], strides: vec![4],
         };
         let mut manifest = ExecutionManifest {
-            engram: None, collectives: None, async_transfers: None, cache: None, offload: None,
+            engram: None, grammar_delivery: None, collectives: None, async_transfers: None, cache: None, offload: None,
             abi_version: crate::execution::ABI_VERSION, context: 0, device: 0,
             completion_token_capacity: 8,
             max_active: 1, input_frame_bytes: 8,
@@ -1424,7 +1480,7 @@ mod tests {
             }, buffer],
             async_transfer_channels: 0,
             queued_upload_module: None,
-            graphs: vec![], peer_copy_graphs: vec![], tuning_graphs: vec![], persistent_workers: vec![],
+            graphs: vec![], peer_copy_graphs: vec![], tuning_graphs: vec![], persistent_workers: vec![], video_outputs: vec![],
         };
         view.validate(&manifest).unwrap();
         let mut missing = view.clone();
@@ -1872,7 +1928,7 @@ mod tests {
         denoise_bindings.push(InputBinding { buffer_name: "cfg_scale".into(), host_offset: 1060, nbytes: 4 });
 
         let manifest = ExecutionManifest {
-            engram: None, collectives: None, async_transfers: None, cache: None, offload: None,
+            engram: None, grammar_delivery: None, collectives: None, async_transfers: None, cache: None, offload: None,
             abi_version: crate::execution::ABI_VERSION,
             completion_token_capacity: 8,
             context: 1, device: 0, max_active: 1, input_frame_bytes: 2048,
@@ -1884,6 +1940,7 @@ mod tests {
                     handle: 1, batch_capacity: 1, token_capacity: 128, packed_token_capacity: 0, prefill_capacity: 0,
                     confidence_width: 0, draft_tokens: 0, estimated_duration_ns: 1000,
                     output_bindings: vec![],
+                    grammar_delivery: false,
                     input_bindings: encode_bindings, tuned_bindings: vec![],
                 },
                 GraphDescriptor {
@@ -1891,6 +1948,7 @@ mod tests {
                     handle: 2, batch_capacity: 1, token_capacity: 2048, packed_token_capacity: 0, prefill_capacity: 0,
                     confidence_width: 0, draft_tokens: 0, estimated_duration_ns: 1000,
                     output_bindings: vec![],
+                    grammar_delivery: false,
                     input_bindings: denoise_bindings, tuned_bindings: vec![],
                 },
                 GraphDescriptor {
@@ -1898,6 +1956,7 @@ mod tests {
                     handle: 3, batch_capacity: 1, token_capacity: 2048, packed_token_capacity: 0, prefill_capacity: 0,
                     confidence_width: 0, draft_tokens: 0, estimated_duration_ns: 1000,
                     output_bindings: vec![OutputReadback { buffer_name: "rgb_landscape".into(), rank_zero_only: true }],
+                    grammar_delivery: false,
                     input_bindings: base_bindings.clone(), tuned_bindings: vec![],
                 },
                 GraphDescriptor {
@@ -1905,10 +1964,11 @@ mod tests {
                     handle: 4, batch_capacity: 1, token_capacity: 2048, packed_token_capacity: 0, prefill_capacity: 0,
                     confidence_width: 0, draft_tokens: 0, estimated_duration_ns: 1000,
                     output_bindings: vec![OutputReadback { buffer_name: "rgb_portrait".into(), rank_zero_only: true }],
+                    grammar_delivery: false,
                     input_bindings: base_bindings, tuned_bindings: vec![],
                 },
             ],
-            peer_copy_graphs: vec![], tuning_graphs: vec![], persistent_workers: vec![],
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), tuning_graphs: vec![], persistent_workers: vec![],
         };
 
         let contract = PreparedContract {
@@ -2319,6 +2379,7 @@ mod tests {
                 buffer_name: "rgb_out".into(),
                 rank_zero_only: true,
             }],
+            grammar_delivery: false,
         });
         omni_contract.graphs.push(GraphContract {
             graph: "decode_image".into(),
@@ -2531,6 +2592,7 @@ mod tests {
                 input_bindings,
                 tuned_bindings: vec![],
                 output_bindings: readbacks,
+                grammar_delivery: false,
             });
             config.contract.graphs.push(GraphContract {
                 graph: name.into(),
@@ -2619,6 +2681,7 @@ mod tests {
             max_images: 4,
             patches_per_feature: 4,
             patch_capacities: vec![64],
+            patch_features: 0,
         };
         config.contract.frontend.image_preparation = Some(ImagePreparationKind::Qwen);
         config.contract.frontend.image_layout = Some(ImageLayoutKind::Qwen);
@@ -2752,6 +2815,7 @@ mod tests {
             input_bindings: vision_input_bindings,
             tuned_bindings: vec![],
             output_bindings: vec![],
+            grammar_delivery: false,
         });
         config.contract.graphs.push(GraphContract {
             graph: "vision_64".into(),
@@ -2818,6 +2882,7 @@ mod tests {
             ],
             tuned_bindings: vec![],
             output_bindings: vec![],
+            grammar_delivery: false,
         });
         config.contract.graphs.push(GraphContract {
             graph: "diffusion_encode_64".into(),
@@ -2850,6 +2915,7 @@ mod tests {
             input_bindings: vec![frame_binding.clone(), seq_binding.clone(), guidance_ib],
             tuned_bindings: vec![],
             output_bindings: vec![],
+            grammar_delivery: false,
         });
         config.contract.graphs.push(GraphContract {
             graph: "diffusion_denoise_b1_t64".into(),
@@ -2882,6 +2948,7 @@ mod tests {
                 buffer_name: "rgb_out".into(),
                 rank_zero_only: true,
             }],
+            grammar_delivery: false,
         });
         config.contract.graphs.push(GraphContract {
             graph: "diffusion_decode_32x32".into(),

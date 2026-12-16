@@ -607,9 +607,11 @@ fn scheduler_with_geometry(active: usize, pages: u32, snapshots: u32, page_token
                 max_images: 4,
                 patches_per_feature: 4,
                 patch_capacities: vec![256, 1024, 4096, 16384],
+                patch_features: 0,
             },
             draft_pages_per_request: 1,
             completion_inputs: vec![],
+            async_grammar_graphs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
             core_parameters: vec![],
@@ -665,7 +667,7 @@ fn duration_graphs_for_batches(active: usize, batches: &[usize]) -> Vec<crate::e
             GraphKind::Speculative,
         ] {
             for tokens in 1..=if kind == GraphKind::Speculative { 8 } else { 1 } {
-                graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![], tuned_bindings: vec![], confidence_width: 0,
+                graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![], tuned_bindings: vec![], confidence_width: 0,
                     draft_tokens: if kind == GraphKind::Speculative { tokens - 1 } else { 0 },
                     packed_token_capacity: if kind == GraphKind::Speculative { batch * tokens } else { 0 },
                     name: format!("{kind:?}-{batch}-{tokens}"),
@@ -686,7 +688,7 @@ fn duration_graphs_for_batches(active: usize, batches: &[usize]) -> Vec<crate::e
         (GraphKind::Vision, vec![8, 16, 256, 1024, 4096, 16384]),
     ] {
         for tokens in capacities {
-            graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![], tuned_bindings: vec![], confidence_width: 0, draft_tokens: 0, packed_token_capacity: 0,
+            graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![], tuned_bindings: vec![], confidence_width: 0, draft_tokens: 0, packed_token_capacity: 0,
                 name: format!("{kind:?}-{tokens}"),
                 kind,
                 sampling_mode: crate::execution::SamplingMode::General,
@@ -802,7 +804,7 @@ fn waiting_prefills_do_not_simulate_checkpoint_storage() {
     assert!(scheduler.slots.iter().filter_map(|slot| slot.request.as_ref()).all(|r| r.consumed_tokens >= 1024));
 }
 
-fn init(scheduler: &mut RequestScheduler, fence: u64) {
+pub(super) fn init(scheduler: &mut RequestScheduler, fence: u64) {
     let step = scheduler.plan().unwrap();
     assert!(matches!(step.kind, GraphKind::Init | GraphKind::Restore));
     scheduler.commit(&step, Fence(fence)).unwrap();
@@ -1068,9 +1070,11 @@ fn configured_prefill_chunks_and_tails_preserve_alignment_and_live_page_extents(
                     max_images: 4,
                     patches_per_feature: 4,
                     patch_capacities: vec![256, 1024, 4096, 16384],
+                    patch_features: 0,
                 },
                 draft_pages_per_request: 1,
                 completion_inputs: vec![],
+                async_grammar_graphs: vec![],
             speculative_allocations: vec![],
                 state_rows_per_request: None,
                 core_parameters: vec![],
@@ -1149,9 +1153,11 @@ fn invalid_prefill_limits_reject_before_request_resources_are_created() {
                     max_images: 4,
                     patches_per_feature: 4,
                     patch_capacities: vec![256, 1024, 4096, 16384],
+                    patch_features: 0,
                 },
                 draft_pages_per_request: 1,
                 completion_inputs: vec![],
+                async_grammar_graphs: vec![],
             speculative_allocations: vec![],
                 state_rows_per_request: None,
                 core_parameters: vec![],
@@ -2449,6 +2455,88 @@ fn fixed_graph_masks_grammar_to_one_token_and_keeps_feedback_barrier() {
     }
 }
 #[test]
+fn async_grammar_unlocks_full_speculative_width_and_two_frame_pipelining() {
+    let mut s = scheduler(2, 64, 4);
+    s.enable_speculation(&[1, 2, 4, 8]).unwrap();
+    let mut graphs = duration_graphs(2);
+    graphs.retain(|graph| graph.kind != GraphKind::Speculative || graph.token_capacity == 8);
+    s.costs = measured_costs(&graphs);
+    s.speculative_fixed_width = Some(8);
+    s.capabilities.async_grammar_graphs = vec![
+        (GraphKind::Speculative, 1, 7, 8, 8, 0),
+        (GraphKind::Speculative, 2, 7, 8, 16, 0),
+    ];
+    let h1 = s.admit(spec(65, 32)).unwrap();
+    let h2 = s.admit(spec(65, 32)).unwrap();
+    s.request_mut(h1).unwrap().grammar_constrained = true;
+    s.request_mut(h1).unwrap().async_grammar = true;
+    // Warm up both h1 and h2 through init, prefill, and prompt snapshot so both are in decode.
+    while s.request(h1).unwrap().phase != RequestPhase::Decode
+        || s.request(h2).unwrap().phase != RequestPhase::Decode
+    {
+        let p = s.plan().unwrap();
+        let fence = Fence(s.submitted.0 + 1);
+        s.commit(&p, fence).unwrap();
+        let mut recs = vec![CompletionRecord::default(); 2];
+        for lane in &p.lanes {
+            let r = match p.kind {
+                GraphKind::Init => records(lane.request, fence.0, 0, 0, -1, 1),
+                GraphKind::Prefill => records(lane.request, fence.0, 65, 1, 42, 1),
+                GraphKind::Snapshot => records(lane.request, fence.0, 65, 1, -1, 1),
+                other => unreachable!("unexpected warmup graph {other:?}"),
+            };
+            let slot = lane.request.slot as usize;
+            recs[slot] = r[slot].clone();
+        }
+        s.complete(fence, &recs, Default::default()).unwrap();
+    }
+
+    // First speculative round batches both async-grammar h1 and unconstrained h2 at full width 8,
+    // with NO feedback barrier and NO empty-queue barrier.
+    let step1 = s.plan().unwrap();
+    assert_eq!(step1.kind, GraphKind::Speculative);
+    assert_eq!(step1.lanes.len(), 2);
+    assert_eq!(step1.token_capacity, 8);
+    assert!(!step1.requires_feedback);
+    assert!(!s.plan_requires_empty_queue(&step1));
+    for lane in &step1.lanes {
+        assert_eq!(lane.tokens, 8);
+    }
+    let f1 = Fence(s.submitted.0 + 1);
+    s.commit(&step1, f1).unwrap();
+
+    // Second speculative round pipelines immediately while f1 is still in flight!
+    let step2 = s.plan().expect("async grammar must allow 2-frame pipelining");
+    assert_eq!(step2.kind, GraphKind::Speculative);
+    assert_eq!(step2.lanes.len(), 2);
+    assert!(!step2.requires_feedback);
+    let f2 = Fence(s.submitted.0 + 1);
+    s.commit(&step2, f2).unwrap();
+    assert_eq!(s.submissions.len(), 2);
+
+    // Complete both pipelined frames cleanly (prefill emitted 1 token; each round emits 5).
+    for (fence, ctx, generated) in [(f1, 70, 6), (f2, 75, 11)] {
+        let mut recs = vec![CompletionRecord::default(); 2];
+        let s1 = h1.slot as usize;
+        let s2 = h2.slot as usize;
+        recs[s1] =
+            bounded_vector_records(h1, fence.0, ctx, generated, &[10, 11, 12, 13, 14], 8, 1, 8)[s1]
+                .clone();
+        recs[s2] =
+            bounded_vector_records(h2, fence.0, ctx, generated, &[20, 21, 22, 23, 24], 8, 1, 8)[s2]
+                .clone();
+        s.complete(fence, &recs, Default::default()).unwrap();
+    }
+
+    // Disabling async_grammar (e.g., one-shot close mask) restores sync width-1 + feedback barrier.
+    s.set_grammar_async(h1, false).unwrap();
+    let sync_step = s.plan().unwrap();
+    assert!(sync_step.requires_feedback);
+    assert!(s.plan_requires_empty_queue(&sync_step));
+    let h1_lane = sync_step.lanes.iter().find(|l| l.request == h1).unwrap();
+    assert_eq!(h1_lane.tokens, 1);
+}
+#[test]
 fn speculative_width_catalog_is_validated() {
     use super::speculation::validate_widths;
     for bad in [vec![2], vec![0, 1], vec![1, 1], vec![1, 4, 2]] {
@@ -2545,6 +2633,7 @@ fn execution_plan_survives_unrelated_arrival_and_cost_observation() {
         &plan,
         crate::execution::ExecutionTiming {
             readiness: None,
+            grammar_wait_ns: None,
             gpu_ns: [
                 Some(20),
                 Some(30),
@@ -2726,6 +2815,7 @@ fn graph_duration_median_excludes_host_delay_and_queue_wait() {
             &plan,
             ExecutionTiming {
                 readiness: None,
+                grammar_wait_ns: None,
                 gpu_ns: [
                     Some(1100),
                     None,
@@ -2760,6 +2850,7 @@ fn graph_duration_median_excludes_host_delay_and_queue_wait() {
         &plan,
         ExecutionTiming {
             readiness: None,
+            grammar_wait_ns: None,
             gpu_ns: [None; 16],
             wall_ns: 999_999,
             queued: false,
@@ -2779,7 +2870,7 @@ fn readiness_correction_changes_shape_cost_without_changing_service_time() {
     gpu_ns[0] = Some(10_000);
     gpu_ns[1] = Some(9_000);
     let mut timing = ExecutionTiming { gpu_ns, readiness: Some(ReadinessIntervals::decode(&timestamps).unwrap()),
-        wall_ns: 12_000, queued: false };
+        grammar_wait_ns: None, wall_ns: 12_000, queued: false };
     costs.observe(&step, timing);
     assert_eq!(costs.get(&step), Some(8_000));
     assert_eq!(cost::observed_duration_ns(timing), Some(12_000));
@@ -2876,9 +2967,11 @@ fn declared_model_capabilities_drive_state_slots_and_vision_buckets() {
             max_images: 2,
             patches_per_feature: 2,
             patch_capacities: vec![8, 32],
+            patch_features: 0,
         },
         draft_pages_per_request: 1,
         completion_inputs: vec![],
+        async_grammar_graphs: vec![],
             speculative_allocations: vec![],
         state_rows_per_request: None,
         core_parameters: vec![],
@@ -2939,6 +3032,7 @@ fn declared_model_capabilities_drive_state_slots_and_vision_buckets() {
             completion_token_capacity: 16,
             draft_pages_per_request: 9,
             completion_inputs: vec![],
+            async_grammar_graphs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
             ..capabilities.clone()
@@ -3015,14 +3109,8 @@ fn prefill_capacities_step_after_doubling_and_end_at_the_chunk() {
     let capacities = |chunk| super::prefill_capacities(chunk).collect::<Vec<_>>();
     assert_eq!(capacities(64), [64]);
     assert_eq!(capacities(1000), [256, 512, 1000]);
-    assert_eq!(
-        capacities(4096),
-        [256, 512, 1024, 2048, 3072, 4096]
-    );
-    assert_eq!(
-        capacities(8192),
-        [256, 512, 1024, 2048, 4096, 6144, 8192]
-    );
+    assert_eq!(capacities(4096), [256, 512, 1024, 2048, 3072, 4096]);
+    assert_eq!(capacities(8192), [256, 512, 1024, 2048, 4096, 6144, 8192]);
 }
 
 fn history(tokens: usize) -> PrefixHistory {
@@ -4049,6 +4137,26 @@ fn invalid_inbound_requests_reserve_nothing_and_planned_admission_matches_admit(
 }
 
 #[test]
+fn prefix_cache_reset_counts_only_evicted_checkpoints_across_resets() {
+    let mut scheduler = scheduler(1, 8, 4);
+    let pinned = seed_checkpoint(&mut scheduler, 1);
+    scheduler.pin_checkpoint(pinned).unwrap();
+    publish_distinct_prompt(&mut scheduler, 100, 4);
+    publish_distinct_prompt(&mut scheduler, 200, 7);
+
+    let report = scheduler.reset_prefix_cache().unwrap();
+    assert_eq!(report.evicted_checkpoints, 2);
+    assert_eq!(report.remaining_checkpoints, 1);
+    assert_eq!(scheduler.stats().snapshot_evictions, 2);
+
+    scheduler.reset_prefix_cache().unwrap();
+    assert_eq!(scheduler.stats().snapshot_evictions, 2);
+    scheduler.unpin_checkpoint(pinned).unwrap();
+    scheduler.reset_prefix_cache().unwrap();
+    assert_eq!(scheduler.stats().snapshot_evictions, 3);
+}
+
+#[test]
 fn pinned_checkpoints_survive_eviction_pressure_until_unpinned() {
     let mut scheduler = host_scheduler(1, 4, 2);
     let checkpoint = seed_checkpoint(&mut scheduler, 1);
@@ -4605,9 +4713,9 @@ fn core_capacity_bounds_catalog_and_request_profiles() {
         let handle = scheduler.admit(spec(1, 32)).unwrap();
         let request = scheduler.request(handle).unwrap();
         assert_eq!(request.acceptance.curve(0, false).len(), capacity - 1);
-        let powered = scheduler.powered_curve(request, false);
+        let powered = scheduler.powered_curve(request, 1, false);
         assert_eq!(powered.len(), capacity - 1);
-        assert_eq!(scheduler.expected_speculative_tokens(request, capacity),
+        assert_eq!(scheduler.expected_speculative_tokens(request, 1, capacity),
             1.0 + powered.iter().sum::<f64>());
     }
 }
@@ -4771,21 +4879,14 @@ fn set_grammar_constrained_and_checkpoint_park_guards_reject_invalid_states_atom
     assert!(!s.request(h).unwrap().grammar_constrained);
     assert!(s.commit(&stale_plan, Fence(4)).is_err());
 
-    // pause_for_park requires pending > 0 and rejects pending == 0 without mutating state.
-    assert!(s.pause_for_park(h).is_err());
-    assert!(!s.request(h).unwrap().paused_for_park);
-
-    // Commit a non-feedback decode frame and pause_for_park while pending == 1.
+    // Commit a non-feedback decode frame and complete it -> finish_for_park arms a terminal Snapshot.
     let decode = s.plan().unwrap();
     assert_eq!(decode.kind, GraphKind::Decode);
     assert!(!decode.requires_feedback);
     s.commit(&decode, Fence(4)).unwrap();
     assert_eq!(s.request(h).unwrap().pending(), 1);
-    s.pause_for_park(h).unwrap();
-    // Paused slot must not schedule a second pipelined frame while draining.
-    assert!(s.plan().is_none());
+    assert!(s.finish_for_park(h).is_err());
 
-    // Complete draining frame -> finish_for_park arms a terminal Snapshot.
     s.complete(Fence(4), &records(h, 4, 65, 2, 8, 1), Default::default())
         .unwrap();
     assert_eq!(s.request(h).unwrap().pending(), 0);
@@ -4960,4 +5061,286 @@ fn reset_prefix_cache_reclaims_tiered_device_and_host_pages_consistently() {
     assert_eq!(s.stats().free_device_pages, 4);
     assert_eq!(s.stats().free_host_pages, 12);
     assert_eq!(s.stats().free_pages, 16);
+}
+
+
+#[test]
+fn request_kv_pages_and_pinned_idle_split_track_prefix_sharing_and_non_request_pins() {
+    let mut s = scheduler(4, 32, 8);
+
+    let publish = |s: &mut RequestScheduler, request: RequestSpec, fence_base: u64| {
+        let prompt_len = request.prompt.len() as i64;
+        let h = s.admit(request).unwrap();
+        let init = s.plan().unwrap();
+        s.commit(&init, Fence(fence_base)).unwrap();
+        s.complete(
+            Fence(fence_base),
+            &state_records(s, &init, fence_base),
+            Default::default(),
+        )
+        .unwrap();
+        let pf = s.plan().unwrap();
+        s.commit(&pf, Fence(fence_base + 1)).unwrap();
+        for out in s
+            .complete(
+                Fence(fence_base + 1),
+                &records(h, fence_base + 1, prompt_len, 1, 42, 1),
+                Default::default(),
+            )
+            .unwrap()
+        {
+            s.published_output(out.request, Fence(fence_base + 1))
+                .unwrap();
+        }
+        let snap = s.plan().unwrap();
+        s.commit(&snap, Fence(fence_base + 2)).unwrap();
+        s.complete(
+            Fence(fence_base + 2),
+            &state_records(s, &snap, fence_base + 2),
+            Default::default(),
+        )
+        .unwrap();
+        s.finish(h).unwrap().unwrap()
+    };
+
+    // 1. Publish root checkpoint cp1 (2 pages = 128 tokens) and child checkpoint cp2 (+1 page = 192 tokens).
+    let mut sp_root = spec(128, 1);
+    sp_root.prompt = (0..128u32).collect();
+    let cp1 = publish(&mut s, sp_root.clone(), 1);
+
+    let mut sp_child = spec(192, 1);
+    sp_child.prompt = (0..192u32).collect();
+    let _cp2 = publish(&mut s, sp_child.clone(), 10);
+
+    // Idle with cached checkpoints: request_kv_pages and reserved_kv_pages MUST be 0.
+    let st = s.stats();
+    assert_eq!(st.active_requests, 0);
+    assert_eq!(st.cached_pages, 3);
+    assert_eq!(st.cached_pages_pinned, 0);
+    assert_eq!(st.cached_pages_idle(), 3);
+    assert_eq!(st.request_kv_pages, 0);
+    assert_eq!(st.reserved_kv_pages, 0);
+
+    // 2. Non-request pin (e.g. host copy-out) pins cp1 in cache, while active usage stays 0.
+    s.pin_checkpoint(cp1).unwrap();
+    let st = s.stats();
+    assert_eq!(st.cached_pages_pinned, 2);
+    assert_eq!(st.cached_pages_idle(), 1);
+    assert_eq!(st.request_kv_pages, 0);
+    assert_eq!(st.reserved_kv_pages, 0);
+    s.unpin_checkpoint(cp1).unwrap();
+    assert_eq!(s.stats().cached_pages_pinned, 0);
+
+    // 3. Admit request A hitting cp1 (2 shared pages) + reserved suffix/output pages.
+    let mut sp_a = spec(192, 1);
+    sp_a.prompt = (0..128u32).chain(1000..1064u32).collect();
+    let h_a = s.admit(sp_a).unwrap();
+    let priv_a = s.request(h_a).unwrap().private_pages.len();
+    let res_a = s.request(h_a).unwrap().reserved_pages.len();
+    assert!(res_a > 0);
+    let st = s.stats();
+    assert_eq!(st.active_requests, 1);
+    assert_eq!(st.cached_pages_pinned, 2);
+    assert_eq!(st.cached_pages_idle(), 1);
+    assert_eq!(st.request_kv_pages, 2 + priv_a);
+    assert_eq!(st.reserved_kv_pages, res_a);
+
+    // 4. Admit request B hitting the EXACT SAME cp1 (fast-path shared-prefix dedup!).
+    let mut sp_b = spec(192, 1);
+    sp_b.prompt = (0..128u32).chain(2000..2064u32).collect();
+    let h_b = s.admit(sp_b).unwrap();
+    let priv_b = s.request(h_b).unwrap().private_pages.len();
+    let res_b = s.request(h_b).unwrap().reserved_pages.len();
+    let st = s.stats();
+    assert_eq!(st.active_requests, 2);
+    assert_eq!(st.cached_pages_pinned, 2);
+    assert_eq!(st.cached_pages_idle(), 1);
+    // Shared cp1 pages (2) counted ONCE across both A and B; reserved tracked separately.
+    assert_eq!(st.request_kv_pages, 2 + priv_a + priv_b);
+    assert_eq!(st.reserved_kv_pages, res_a + res_b);
+
+    // 5. Admit request C hitting descendant cp2 (3 pages, sharing cp1 ancestor with A and B -> multi_prefix walk!).
+    let mut sp_c = spec(256, 1);
+    sp_c.prompt = (0..192u32).chain(3000..3064u32).collect();
+    let h_c = s.admit(sp_c).unwrap();
+    let priv_c = s.request(h_c).unwrap().private_pages.len();
+    let res_c = s.request(h_c).unwrap().reserved_pages.len();
+    let st = s.stats();
+    assert_eq!(st.active_requests, 3);
+    assert_eq!(st.cached_pages_pinned, 3);
+    assert_eq!(st.cached_pages_idle(), 0);
+    // Union of cp1 (2) and cp2 (cp1 + 1) is 3 distinct shared pages!
+    assert_eq!(st.request_kv_pages, 3 + priv_a + priv_b + priv_c);
+    assert_eq!(st.reserved_kv_pages, res_a + res_b + res_c);
+
+    // 6. Cancel C: cp2 tail page becomes idle, cp1 stays pinned by A & B.
+    s.cancel(h_c).unwrap();
+    let st = s.stats();
+    assert_eq!(st.active_requests, 2);
+    assert_eq!(st.cached_pages_pinned, 2);
+    assert_eq!(st.cached_pages_idle(), 1);
+    assert_eq!(st.request_kv_pages, 2 + priv_a + priv_b);
+    assert_eq!(st.reserved_kv_pages, res_a + res_b);
+
+    // 7. Cancel A and B: active usage returns cleanly to 0 while cached checkpoints stay idle.
+    s.cancel(h_a).unwrap();
+    s.cancel(h_b).unwrap();
+    let st = s.stats();
+    assert_eq!(st.active_requests, 0);
+    assert_eq!(st.cached_pages, 3);
+    assert_eq!(st.cached_pages_pinned, 0);
+    assert_eq!(st.cached_pages_idle(), 3);
+    assert_eq!(st.request_kv_pages, 0);
+    assert_eq!(st.reserved_kv_pages, 0);
+}
+
+#[test]
+fn request_kv_pages_tracks_inbound_restore_tickets_existing_adoption_and_cancellation() {
+    // Part A: Shared inbound restore ticket with a GPU ancestor shared by an active GPU request.
+    let mut s = host_scheduler(4, 16, 8);
+    let mut sp_root = spec(64, 1);
+    sp_root.prompt = (0..64u32).collect();
+    let h_seed = s.admit(sp_root).unwrap();
+    init(&mut s, 1);
+    let seed_step = s.plan().unwrap();
+    s.commit(&seed_step, Fence(2)).unwrap();
+    s.complete(
+        Fence(2),
+        &records(h_seed, 2, 64, 1, 88, 2),
+        Default::default(),
+    )
+    .unwrap();
+    freeze(&mut s, h_seed, 3);
+    let cp_root = s.finish(h_seed).unwrap().unwrap();
+
+    // Active GPU request A pinned to cp_root (1 shared page) with reserved suffix pages.
+    let mut sp_a = spec(128, 1);
+    sp_a.prompt = (0..64u32).chain(500..564u32).collect();
+    let h_a = s.admit(sp_a).unwrap();
+    let priv_a = s.request(h_a).unwrap().private_pages.len();
+    let res_a = s.request(h_a).unwrap().reserved_pages.len();
+    assert_eq!(s.stats().request_kv_pages, 1 + priv_a);
+    assert_eq!(s.stats().reserved_kv_pages, res_a);
+
+    // Admit two inbound waiters sharing one 2-page restore ticket whose GPU parent is cp_root (1 page) + 1 tail page.
+    let mut sp_in1 = spec(129, 1);
+    sp_in1.prompt = (0..128u32).chain(std::iter::once(900)).collect();
+    let in1 = inbound(&mut s, sp_in1, 128);
+    let ticket = in1.ticket.unwrap();
+    assert_eq!(ticket.pages.len(), 1);
+    assert_eq!(s.cache().checkpoint(cp_root).unwrap().pin_count(), 2);
+    let priv_in1 = s.request(in1.handle).unwrap().private_pages.len();
+    let res_in1 = s.request(in1.handle).unwrap().reserved_pages.len();
+
+    let mut sp_in2 = spec(129, 1);
+    sp_in2.prompt = (0..128u32).chain(std::iter::once(901)).collect();
+    let in2 = inbound(&mut s, sp_in2, 128);
+    assert!(in2.ticket.is_none());
+    let priv_in2 = s.request(in2.handle).unwrap().private_pages.len();
+    let res_in2 = s.request(in2.handle).unwrap().reserved_pages.len();
+
+    // cp_root (1) deduplicated between GPU request A and inbound ticket parent; ticket tail (1) counted once across both waiters.
+    let st_during = s.stats();
+    assert_eq!(st_during.active_requests, 3);
+    assert_eq!(st_during.inbound_waiting, 2);
+    assert_eq!(
+        st_during.request_kv_pages,
+        1 + 1 + priv_a + priv_in1 + priv_in2
+    );
+    assert_eq!(st_during.reserved_kv_pages, res_a + res_in1 + res_in2);
+
+    // Completing inbound restore (PublishResult::Created) keeps both held and reserved counts continuous.
+    assert!(s.finish_inbound(ticket.key, true).unwrap().is_empty());
+    let st_after = s.stats();
+    assert_eq!(st_after.inbound_waiting, 0);
+    assert_eq!(st_after.request_kv_pages, st_during.request_kv_pages);
+    assert_eq!(st_after.reserved_kv_pages, st_during.reserved_kv_pages);
+
+    s.cancel(h_a).unwrap();
+    s.cancel(in1.handle).unwrap();
+    s.cancel(in2.handle).unwrap();
+    assert_eq!(s.stats().active_requests, 0);
+    assert_eq!(s.stats().request_kv_pages, 0);
+    assert_eq!(s.stats().reserved_kv_pages, 0);
+
+    // Part B: Cancelling all waiters on an inbound ticket drops held and reserved counts to 0 while parent remains pinned until finish_inbound.
+    let mut sp_orphan = spec(129, 1);
+    sp_orphan.prompt = (0..64u32).chain(700..765u32).collect();
+    let orphan = inbound(&mut s, sp_orphan, 128);
+    let orphan_ticket = orphan.ticket.unwrap();
+    assert_eq!(s.cache().checkpoint(cp_root).unwrap().pin_count(), 1);
+    assert_eq!(s.stats().request_kv_pages, 2);
+    assert!(s.stats().reserved_kv_pages > 0);
+    s.cancel(orphan.handle).unwrap();
+    let st_orphan = s.stats();
+    assert_eq!(st_orphan.active_requests, 0);
+    assert_eq!(st_orphan.request_kv_pages, 0);
+    assert_eq!(st_orphan.reserved_kv_pages, 0);
+    assert_eq!(st_orphan.cached_pages_pinned, 1);
+    assert!(s.finish_inbound(orphan_ticket.key, false).unwrap().is_empty());
+    assert_eq!(s.stats().cached_pages_pinned, 0);
+
+    // Part C: Inbound restore hitting PublishResult::Existing { ready: true } stays continuous.
+    let mut s2 = host_scheduler(2, 8, 4);
+    let cold = s2.admit(spec(64, 1)).unwrap();
+    let admitted = inbound(&mut s2, spec(64, 2), 64);
+    let ticket2 = admitted.ticket.unwrap();
+    init(&mut s2, 1);
+    let step = s2.plan().unwrap();
+    s2.commit(&step, Fence(2)).unwrap();
+    s2.complete(
+        Fence(2),
+        &records(cold, 2, 64, 1, 88, 2),
+        Default::default(),
+    )
+    .unwrap();
+    freeze(&mut s2, cold, 3);
+    let _existing = s2.finish(cold).unwrap().unwrap();
+    // Before finish_inbound: admitted holds 1 ticket page + reserved_pages (cold is finished).
+    let before_existing_held = s2.stats().request_kv_pages;
+    let before_existing_res = s2.stats().reserved_kv_pages;
+    assert_eq!(before_existing_held, 1);
+    assert!(before_existing_res > 0);
+    assert!(s2.finish_inbound(ticket2.key, true).unwrap().is_empty());
+    // After finish_inbound (Existing): admitted now references existing 1-page checkpoint + same reserved_pages.
+    assert_eq!(s2.stats().request_kv_pages, before_existing_held);
+    assert_eq!(s2.stats().reserved_kv_pages, before_existing_res);
+    s2.cancel(admitted.handle).unwrap();
+    assert_eq!(s2.stats().request_kv_pages, 0);
+    assert_eq!(s2.stats().reserved_kv_pages, 0);
+
+    // Part D: Mid-request Created boundary publication keeps request_kv_pages and reserved_kv_pages
+    // continuous while cached_pages_pinned rises; cancelling behind an outstanding GPU fence drops
+    // both to 0 immediately even while retiring_slots == 1.
+    let (mut s3, h3) = prefill_to_publication_boundary(130, 64);
+    let before_boundary = s3.stats();
+    assert_eq!(before_boundary.cached_pages_pinned, 0);
+    assert!(before_boundary.request_kv_pages > 0);
+    retain_prompt(&mut s3, 3);
+    let after_boundary = s3.stats();
+    assert_eq!(after_boundary.cached_pages_pinned, 1);
+    assert_eq!(after_boundary.request_kv_pages, before_boundary.request_kv_pages);
+    assert_eq!(after_boundary.reserved_kv_pages, before_boundary.reserved_kv_pages);
+    let step3 = s3.plan().unwrap();
+    s3.commit(&step3, Fence(4)).unwrap();
+    s3.cancel(h3).unwrap();
+    let retiring = s3.stats();
+    assert_eq!(retiring.active_requests, 0);
+    assert_eq!(retiring.retiring_slots, 1);
+    assert_eq!(retiring.request_kv_pages, 0);
+    assert_eq!(retiring.reserved_kv_pages, 0);
+
+    // Part E: Coalesced inbound restore failure retires all waiters and returns both counts to 0.
+    let mut s4 = host_scheduler(2, 8, 4);
+    let f1 = inbound(&mut s4, spec(65, 1), 64);
+    let fail_ticket = f1.ticket.unwrap();
+    let f2 = inbound(&mut s4, spec(66, 1), 64);
+    assert!(f2.ticket.is_none());
+    assert_eq!(s4.stats().request_kv_pages, 1);
+    assert!(s4.stats().reserved_kv_pages >= 2);
+    let returned = s4.finish_inbound(fail_ticket.key, false).unwrap();
+    assert_eq!(returned.len(), 2);
+    assert_eq!(s4.stats().active_requests, 0);
+    assert_eq!(s4.stats().request_kv_pages, 0);
+    assert_eq!(s4.stats().reserved_kv_pages, 0);
 }

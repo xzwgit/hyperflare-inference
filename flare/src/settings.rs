@@ -20,6 +20,7 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + S
 pub struct Settings {
     pub runtime: RuntimeSettings,
     pub model_directory: PathBuf,
+    pub video_directory: PathBuf,
     pub state_file: PathBuf,
     pub bind: SocketAddr,
     pub api_key: Option<String>,
@@ -32,6 +33,9 @@ pub struct Settings {
     pub publisher_keys: Vec<PathBuf>,
     pub thinking_token_budget: Option<u32>,
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
+    pub sleep_on_idle: Option<std::time::Duration>,
+    pub sleep_on_idle_level: flare_helios::execution::IdleSleepLevel,
+    pub wake_on_request: bool,
     pub prefix_cache: PrefixCacheOffload,
     pub prefix_cache_background_batch_bytes: Option<usize>,
     pub model_concurrency: std::collections::HashMap<String, usize>,
@@ -41,10 +45,11 @@ mod tests {
     use super::*;
     #[test]
     fn settings_keep_shared_paths_and_model_override_precedence() {
-        let config=Configuration::parse("[paths]\ncore_cache='~/models'\nprefix_cache='~/prefix'\n[defaults]\nmax_concurrency=2\n[models.example]\nmax_concurrency=3\n[memory]\nreserve='8G'\n[prefix_cache]\nmemory='1GiB'\n").unwrap();
+        let config=Configuration::parse("[paths]\ncore_cache='~/models'\nprefix_cache='~/prefix'\nvideo_dir='~/videos'\n[defaults]\nmax_concurrency=2\n[models.example]\nmax_concurrency=3\n[memory]\nreserve='8G'\n[prefix_cache]\nmemory='1GiB'\n").unwrap();
         let settings =
             Settings::resolve(config, Path::new("user"), Path::new("custom/config.toml")).unwrap();
         assert_eq!(settings.model_directory, Path::new("user/models"));
+        assert_eq!(settings.video_directory, Path::new("user/videos"));
         assert_eq!(settings.state_file, Path::new("custom/desktop-state.json"));
         assert_eq!(
             settings.load_options(&["example"]).unwrap().max_concurrency,
@@ -182,6 +187,9 @@ impl Settings {
         let model_directory = configuration
             .core_cache(home)
             .unwrap_or_else(|| crate::cache_support::default_core_root(home));
+        let video_directory = configuration
+            .video_dir(home)
+            .unwrap_or_else(|| crate::cache_support::default_video_root(home));
         let hub = HubOptions {
             core_cache: Some(model_directory.clone()),
             hub_cache: Some(
@@ -231,6 +239,11 @@ impl Settings {
             pool: None,
         };
         let thinking_token_budget = configuration.thinking_token_budget();
+        let sleep_on_idle = configuration
+            .sleep_on_idle()?
+            .filter(|d| !d.is_zero());
+        let sleep_on_idle_level = configuration.sleep_on_idle_level()?.unwrap_or_default();
+        let wake_on_request = configuration.wake_on_request();
         let model_concurrency = configuration
             .models
             .into_iter()
@@ -267,6 +280,7 @@ impl Settings {
         Ok(Self {
             runtime,
             model_directory,
+            video_directory,
             state_file: selected.with_file_name("desktop-state.json"),
             bind: SocketAddr::new(
                 configuration
@@ -285,6 +299,9 @@ impl Settings {
             publisher_keys: Vec::new(),
             thinking_token_budget,
             scheduler_checkpoint_extra_work_fraction: configuration.server.scheduler_checkpoint_extra_work_fraction,
+            sleep_on_idle,
+            sleep_on_idle_level,
+            wake_on_request,
             prefix_cache,
             prefix_cache_background_batch_bytes,
             model_concurrency,

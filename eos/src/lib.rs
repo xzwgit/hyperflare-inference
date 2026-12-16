@@ -5,7 +5,11 @@
  */
 
 //! Host operating-system operations used by native serving.
+//!
+//! Unix directory-descriptor helpers support Linux, Android, macOS, iOS, and FreeBSD.
 
+mod process;
+pub use process::{ProcessMetrics, process_metrics};
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]

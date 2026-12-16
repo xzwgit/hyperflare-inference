@@ -7,6 +7,7 @@
 //! Native ownership and reconstruction of prepared CUDA graph cores.
 
 mod archive;
+pub(crate) use archive::legacy_envelope_digest;
 mod cache_memory;
 #[cfg(test)]
 mod cooperative_tests;
@@ -29,7 +30,14 @@ mod engram;
 #[cfg(test)]
 mod event_tests;
 mod format;
-pub use format::{CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION, kernel_cluster_size_from_bytes};
+pub use format::{
+    CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION, CU_STREAM_MEM_OP_BARRIER,
+    CU_STREAM_MEM_OP_FLUSH_REMOTE_WRITES, CU_STREAM_MEM_OP_WAIT_VALUE_32,
+    CU_STREAM_MEM_OP_WAIT_VALUE_64, CU_STREAM_MEM_OP_WRITE_VALUE_32,
+    CU_STREAM_MEM_OP_WRITE_VALUE_64, CU_STREAM_WAIT_VALUE_FLUSH, ValidatedBatchMemOp,
+    kernel_cluster_size_from_bytes, validate_batch_mem_op_alignment, validate_batch_mem_op_entry,
+    validate_batch_mem_op_header,
+};
 pub mod host;
 mod limits;
 mod metadata;
@@ -47,6 +55,7 @@ mod payload;
 mod peer_access;
 mod persistent_worker;
 pub use persistent_worker::WorkerState;
+pub mod plan;
 pub mod preparation;
 mod protection;
 mod protobuf;
@@ -93,27 +102,71 @@ pub use model::{
 pub use selection::LoadOptions;
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::CString;
+use std::ffi::{CString, c_uint};
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 
 use crate::{
-    BufferSpan, GraphBundle, Result,
+    BufferSpan, Error, ExecutionError, GraphBundle, Result,
     startup::{Phase, StartupProgress},
 };
 use driver::{
-    AllocationProperties, CopyEndpoint, CopyParams, Driver, Handle, KernelParams, Location,
-    MemsetParams, TensorMap,
+    AllocationProperties, BatchMemOpNodeParams, BatchMemOpParam, CopyEndpoint, CopyParams, Driver,
+    Handle, KernelParams, Location, MemsetParams, StreamMemOpBarrierParams, StreamMemOpValueParams,
+    TensorMap,
 };
 use format::{
-    Blob, CU_LAUNCH_ATTRIBUTE_COOPERATIVE, CooperativeGridPolicy, Core, Memory, Node, Reference,
-    Relocation, RelocationKind, invalid,
+    BatchMemOpKind, Blob, CU_LAUNCH_ATTRIBUTE_COOPERATIVE, CooperativeGridPolicy, Core, Memory,
+    Node, Reference, Relocation, RelocationKind, invalid,
 };
 
 /// `CU_LIMIT_PERSISTING_L2_CACHE_SIZE`.
 const PERSISTING_L2_CACHE_LIMIT: usize = 6;
 /// `CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE`.
 const MAX_PERSISTING_L2_CACHE_ATTRIBUTE: i32 = 108;
+/// `CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT`.
+const MULTIPROCESSOR_COUNT_ATTRIBUTE: i32 = 16;
+/// `CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR`.
+const MAX_THREADS_PER_MULTIPROCESSOR_ATTRIBUTE: i32 = 39;
+
+/// Attribution metadata attached when `cuCtxSetLimit(CU_LIMIT_STACK_SIZE, ...)` fails.
+#[derive(Clone, Copy)]
+struct StackLimitAttribution<'a> {
+    rank: usize,
+    need: &'a stack_limit::StackNeed,
+    auto: Option<&'a stack_limit::AutoStackLimit>,
+}
+
+fn attribute_stack_limit_error(
+    limit: i32,
+    value: usize,
+    attribution: Option<StackLimitAttribution<'_>>,
+    error: Error,
+) -> Error {
+    if limit == stack_limit::STACK_LIMIT_ID as i32
+        && let Some(attr) = attribution
+    {
+        match error {
+            Error::Execution(ExecutionError::Driver(mut cuda)) => {
+                let context = stack_limit::format_stack_limit_attribution(
+                    attr.rank, value, attr.need, attr.auto,
+                );
+                if cuda.description.is_empty() {
+                    cuda.description = context;
+                } else {
+                    cuda.description.push_str(&format!("; {context}"));
+                }
+                ExecutionError::Driver(cuda).into()
+            }
+            other => stack_limit::format_stack_limit_apply_error(
+                attr.rank, value, attr.need, attr.auto, &other,
+            )
+            .into(),
+        }
+    } else {
+        error
+    }
+}
 
 /// The persisting L2 cache size to request on the serving device.
 ///
@@ -164,6 +217,7 @@ unsafe fn apply_driver_context_limits(
     device: i32,
     limits: &[[usize; 2]],
     skip_limit: Option<usize>,
+    stack_attribution: Option<StackLimitAttribution<'_>>,
 ) -> Result<()> {
     apply_context_limits(
         limits,
@@ -177,7 +231,13 @@ unsafe fn apply_driver_context_limits(
             Ok(maximum)
         },
         // SAFETY: The caller made the configured context current.
-        |limit, value| driver.check("cuCtxSetLimit", unsafe { (driver.context_limit)(limit, value) }),
+        |limit, value| {
+            driver
+                .check("cuCtxSetLimit", unsafe {
+                    (driver.context_limit)(limit, value)
+                })
+                .map_err(|err| attribute_stack_limit_error(limit, value, stack_attribution, err))
+        },
     )
 }
 
@@ -210,8 +270,8 @@ pub struct NativeResources {
     names: Vec<String>,
     /// Graphs containing at least one Copy Engine `Node::Copy` with a `Memory::Peer` endpoint.
     peer_copy_graphs: Vec<bool>,
-    /// Graphs referencing `Memory::Peer` through any copy, memset, kernel argument/attribute,
-    /// indirect peer-pointer table allocation, or module global.
+    /// Graphs referencing `Memory::Peer` through any copy, memset, batch mem op, kernel
+    /// argument/attribute, indirect peer-pointer table allocation, or module global.
     peer_access_graphs: Vec<bool>,
     /// True on single-host PCIe multi-rank deployments where all peer-access graphs must
     /// serialize against host prefix-cache Copy Engine batches.
@@ -242,9 +302,11 @@ pub struct NativeResources {
     green_partition: Option<persistent_worker::GreenContextPartition>,
     persistent_worker: Option<Arc<persistent_worker::PersistentWorkerRuntime>>,
     async_transfers: Vec<Arc<crate::async_transfer::AsyncTransferRuntime>>,
+    grammar_delivery: Option<crate::grammar_delivery::Binding>,
     applied_stack_limit: Option<stack_limit::AutoStackLimit>,
     shared_cache_plan: Option<cache_memory::SharedCachePlan>,
     vmm_sleep: Option<Arc<std::sync::Mutex<sleep::RankVmmState>>>,
+    kernel_stack: stack_limit::StackNeed,
 }
 
 // SAFETY: CUDA contexts may move between threads. Resource operations bind the
@@ -376,8 +438,9 @@ fn collect_peer_referencing_allocations(
 ///
 /// `has_peer_copy_node` is true strictly for `Node::Copy` with a `Memory::Peer` endpoint.
 /// `has_peer_access` is true whenever the node references `Memory::Peer` through a copy,
-/// memset, kernel argument or attribute relocation, inline fixed address into a peer or
-/// peer-pointer-table allocation, or a module whose globals reference `Memory::Peer`.
+/// memset, batch memory operation, kernel argument or attribute relocation, inline fixed
+/// address into a peer or peer-pointer-table allocation, or a module whose globals
+/// reference `Memory::Peer`.
 fn node_peer_usage(
     node: &Node,
     function_modules: &HashMap<usize, &str>,
@@ -426,6 +489,13 @@ fn node_peer_usage(
             (false, module_peer || arg_peer)
         }
         Node::Empty | Node::EventWait { .. } => (false, false),
+        Node::BatchMemOp { ops, .. } => (
+            false,
+            ops.iter().any(|op| {
+                op.address()
+                    .is_some_and(|target| peer_refs.contains(&target.allocation))
+            }),
+        ),
     }
 }
 
@@ -934,9 +1004,11 @@ impl NativeResources {
                 green_partition: None,
                 persistent_worker: None,
                 async_transfers: Vec::new(),
+                grammar_delivery: None,
                 applied_stack_limit: None,
                 shared_cache_plan: None,
                 vmm_sleep: None,
+                kernel_stack: stack_limit::StackNeed::Empty,
             };
             if !primary_context {
                 let configured = (|| -> Result<()> {
@@ -947,6 +1019,7 @@ impl NativeResources {
                         device,
                         &core.context.limits,
                         Some(stack_limit::STACK_LIMIT_ID),
+                        None,
                     )?;
                     owner.driver.check(
                         "cuCtxSetCacheConfig",
@@ -1616,19 +1689,43 @@ impl NativeResources {
             }
             // CUDA Green Contexts derived via `cuCtxFromGreenCtx` share `CU_LIMIT_STACK_SIZE`
             // with the underlying primary context and sibling Green Contexts. Always include
-            // `codec_cubin` in the static stack analysis whenever supplied, and fail closed to
-            // the recorded limit if a codec partition is requested without supplying the codec
-            // cubin so `codec_context` is never under-sized and never clobbers serving contexts.
+            // `codec_cubin` in the static stack analysis whenever supplied, and fail closed if
+            // any kernel is unbounded or if a codec partition is requested without supplying
+            // the codec cubin so `codec_context` is never under-sized and never clobbers
+            // serving contexts. Cores without a recorded `CU_LIMIT_STACK_SIZE` entry return
+            // `StackNeed::Empty` immediately without walking ELF sections.
             // A larger batch can add entry points to an already resident module. Size the
             // stack for every kernel in the selected catalog before loading the new graphs.
             let by_name: HashMap<&str, &[u8]> = loaded_images
                 .iter()
                 .map(|(module, image)| (module.name.as_str(), image.as_slice()))
                 .collect();
-            let auto_stack = if reserve_codec_partition && codec_cubin.is_none() {
-                None
+            let kernel_stack = stack_limit::analyze_core_stack_need_from_images(
+                core,
+                &by_name,
+                reserve_codec_partition,
+                codec_cubin,
+            );
+            let memory_budget = if let Some(recorded) =
+                stack_limit::recorded_stack_limit(&core.context.limits)
+                && let stack_limit::StackNeed::Bounded { bytes, .. } = &kernel_stack
+                && stack_limit::align_auto_stack_limit(*bytes).is_some_and(|target| {
+                    target > recorded && target <= stack_limit::MAX_STACK_LIMIT
+                }) {
+                Some(self.stack_memory_budget()?)
             } else {
-                stack_limit::analyze_core_stack_limit_from_images(core, &by_name, codec_cubin)
+                None
+            };
+            let auto_stack = stack_limit::automatic_stack_limit(
+                &core.context.limits,
+                self.rank,
+                &kernel_stack,
+                memory_budget,
+            )?;
+            let stack_attribution = StackLimitAttribution {
+                rank: self.rank,
+                need: &kernel_stack,
+                auto: auto_stack.as_ref(),
             };
             let effective_context = format::Context {
                 flags: core.context.flags,
@@ -1639,8 +1736,15 @@ impl NativeResources {
                     core.context.limits.clone()
                 },
             };
-            if self.primary_context && self.names.is_empty() {
-                apply_context_settings(&driver, self.device, self.context, &effective_context)?;
+            let initial_primary_load = self.primary_context && self.names.is_empty();
+            if initial_primary_load {
+                apply_context_settings(
+                    &driver,
+                    self.device,
+                    self.context,
+                    &effective_context,
+                    Some(stack_attribution),
+                )?;
                 if let Some(request) = partition_request {
                     let worker_graph = worker.map(|w| w.graph.as_str());
                     let (min_compute_sms, max_cluster_size) =
@@ -1667,6 +1771,7 @@ impl NativeResources {
                             self.device,
                             worker_context,
                             &effective_context,
+                            Some(stack_attribution),
                         )?;
                     }
                     apply_context_settings(
@@ -1674,6 +1779,7 @@ impl NativeResources {
                         self.device,
                         compute_context,
                         &effective_context,
+                        Some(stack_attribution),
                     )?;
                     if !codec_context.is_null() {
                         apply_context_settings(
@@ -1681,21 +1787,39 @@ impl NativeResources {
                             self.device,
                             codec_context,
                             &effective_context,
+                            Some(stack_attribution),
                         )?;
                     }
                 }
             }
+            let green_contexts =
+                self.green_partition
+                    .as_ref()
+                    .map_or([null_mut(); 3], |partition| {
+                        [
+                            partition.worker_context,
+                            partition.compute_context,
+                            partition.codec_context,
+                        ]
+                    });
+            apply_stack_limit_to_contexts(
+                self.primary_context,
+                initial_primary_load,
+                self.context,
+                green_contexts,
+                &effective_context.limits,
+                stack_attribution,
+                |ctx| driver.check("cuCtxSetCurrent", (driver.context_set)(ctx)),
+                |stack_bytes| {
+                    driver.check(
+                        "cuCtxSetLimit",
+                        (driver.context_limit)(stack_limit::STACK_LIMIT_ID as i32, stack_bytes),
+                    )
+                },
+            )?;
             driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
-            if !self.primary_context
-                && let Some(stack_bytes) =
-                    stack_limit::recorded_stack_limit(&effective_context.limits)
-            {
-                driver.check(
-                    "cuCtxSetLimit",
-                    (driver.context_limit)(stack_limit::STACK_LIMIT_ID as i32, stack_bytes),
-                )?;
-            }
             self.applied_stack_limit = auto_stack;
+            self.kernel_stack = kernel_stack;
             if let Some(free) = free_before_upload {
                 // The context stack is shared by all batch sizes. Only the cost of modules
                 // and graphs should scale with the serialized size of a larger catalog.
@@ -1928,6 +2052,12 @@ impl NativeResources {
                 let mut nodes = Vec::with_capacity(graph.node_count);
                 let mut has_peer_copies = false;
                 let mut has_peer_access = false;
+                let mut has_grammar_wait = false;
+                let grammar_event_name = core
+                    .execution
+                    .as_ref()
+                    .and_then(|exec| exec.grammar_delivery.as_ref())
+                    .map(|gd| gd.ready_event.as_str());
                 let mut confirmed_max_cluster = 0u32;
                 let mut required_cluster_cache: HashMap<usize, Option<([u32; 3], u32)>> =
                     HashMap::new();
@@ -2309,6 +2439,9 @@ impl NativeResources {
                             )?;
                         }
                         Node::EventWait { event } => {
+                            if grammar_event_name == Some(event.as_str()) {
+                                has_grammar_wait = true;
+                            }
                             driver.check(
                                 "cuGraphAddEventWaitNode",
                                 (driver.graph_event_wait)(
@@ -2317,6 +2450,108 @@ impl NativeResources {
                                     null(),
                                     0,
                                     self.events[event],
+                                ),
+                            )?;
+                        }
+                        Node::BatchMemOp { ops, flags } => {
+                            let mut params_vec: Vec<BatchMemOpParam> = ops
+                                .iter()
+                                .map(|op| {
+                                    let mut raw = BatchMemOpParam { pad: [0; 6] };
+                                    match op {
+                                        BatchMemOpKind::Wait32 {
+                                            address,
+                                            value,
+                                            flags,
+                                        } => {
+                                            raw.value_op = StreamMemOpValueParams {
+                                                operation: CU_STREAM_MEM_OP_WAIT_VALUE_32 as i32,
+                                                _pad0: 0,
+                                                address: self.address(address),
+                                                value: u64::from(*value),
+                                                flags: *flags,
+                                                _pad1: 0,
+                                                alias: 0,
+                                            };
+                                        }
+                                        BatchMemOpKind::Write32 {
+                                            address,
+                                            value,
+                                            flags,
+                                        } => {
+                                            raw.value_op = StreamMemOpValueParams {
+                                                operation: CU_STREAM_MEM_OP_WRITE_VALUE_32 as i32,
+                                                _pad0: 0,
+                                                address: self.address(address),
+                                                value: u64::from(*value),
+                                                flags: *flags,
+                                                _pad1: 0,
+                                                alias: 0,
+                                            };
+                                        }
+                                        BatchMemOpKind::FlushRemoteWrites { flags } => {
+                                            raw.barrier = StreamMemOpBarrierParams {
+                                                operation: CU_STREAM_MEM_OP_FLUSH_REMOTE_WRITES
+                                                    as i32,
+                                                flags: *flags,
+                                            };
+                                        }
+                                        BatchMemOpKind::Wait64 {
+                                            address,
+                                            value,
+                                            flags,
+                                        } => {
+                                            raw.value_op = StreamMemOpValueParams {
+                                                operation: CU_STREAM_MEM_OP_WAIT_VALUE_64 as i32,
+                                                _pad0: 0,
+                                                address: self.address(address),
+                                                value: *value,
+                                                flags: *flags,
+                                                _pad1: 0,
+                                                alias: 0,
+                                            };
+                                        }
+                                        BatchMemOpKind::Write64 {
+                                            address,
+                                            value,
+                                            flags,
+                                        } => {
+                                            raw.value_op = StreamMemOpValueParams {
+                                                operation: CU_STREAM_MEM_OP_WRITE_VALUE_64 as i32,
+                                                _pad0: 0,
+                                                address: self.address(address),
+                                                value: *value,
+                                                flags: *flags,
+                                                _pad1: 0,
+                                                alias: 0,
+                                            };
+                                        }
+                                        BatchMemOpKind::Barrier { flags } => {
+                                            raw.barrier = StreamMemOpBarrierParams {
+                                                operation: CU_STREAM_MEM_OP_BARRIER as i32,
+                                                flags: *flags,
+                                            };
+                                        }
+                                    }
+                                    raw
+                                })
+                                .collect();
+                            let count = c_uint::try_from(params_vec.len())
+                                .map_err(|_| invalid("batch mem op count overflows u32"))?;
+                            let node_params = BatchMemOpNodeParams {
+                                ctx: graph_context,
+                                count,
+                                param_array: params_vec.as_mut_ptr(),
+                                flags: *flags,
+                            };
+                            driver.check(
+                                "cuGraphAddBatchMemOpNode",
+                                (driver.graph_batch_mem_op)(
+                                    &mut result,
+                                    handle,
+                                    null(),
+                                    0,
+                                    &node_params,
                                 ),
                             )?;
                         }
@@ -2407,6 +2642,19 @@ impl NativeResources {
                 }
                 dependencies.finish()?;
                 records.finish()?;
+                if grammar_event_name.is_some() {
+                    let declared = core
+                        .execution
+                        .as_ref()
+                        .and_then(|exec| exec.graphs.iter().find(|g| g.name == graph.name))
+                        .is_some_and(|g| g.grammar_delivery);
+                    if has_grammar_wait != declared {
+                        return Err(invalid(format!(
+                            "graph {:?} grammar_delivery flag ({declared}) disagrees with its EventWait node ({has_grammar_wait})",
+                            graph.name
+                        )));
+                    }
+                }
                 let mut executable = null_mut();
                 let instantiate_status =
                     (driver.graph_instantiate)(&mut executable, handle, graph.flags);
@@ -2524,6 +2772,39 @@ impl NativeResources {
                     metrics_count,
                 ));
             }
+            if let Some(execution) = core.execution.as_ref()
+                && let Some(gd) = execution.grammar_delivery.as_ref()
+            {
+                let event = *self
+                    .events
+                    .get(&gd.ready_event)
+                    .ok_or_else(|| invalid("grammar delivery ready_event missing"))?
+                    as usize;
+                let req_cap = protobuf::size(execution.max_active)?
+                    .checked_next_power_of_two()
+                    .ok_or_else(|| invalid("execution max_active overflow"))?;
+                let completion_cap = crate::execution::resolve_completion_token_capacity(
+                    execution.completion_token_capacity,
+                );
+                let descriptor = crate::grammar_delivery::Descriptor {
+                    mailbox_buffer: gd.mailbox_buffer.clone(),
+                    row_mask_index_buffer: gd.row_mask_index_buffer.clone(),
+                    masks_buffer: gd.masks_buffer.clone(),
+                    ready_event: gd.ready_event.clone(),
+                    max_packed_rows: gd.max_packed_rows as usize,
+                    mask_words: gd.mask_words as usize,
+                    commit_token_capacity: gd.commit_token_capacity as usize,
+                    readiness_interval: gd.readiness_interval.map(|v| v as usize),
+                };
+                let controller = crate::grammar_delivery::Controller::new(
+                    descriptor,
+                    req_cap,
+                    completion_cap,
+                    self.execution_context() as usize,
+                    self.device,
+                )?;
+                self.grammar_delivery = Some(crate::grammar_delivery::Binding { controller, event });
+            }
         }
         Ok(())
     }
@@ -2535,8 +2816,8 @@ impl NativeResources {
         self.peer_copy_graphs.iter().any(|&has_peer| has_peer)
     }
 
-    /// True when at least one graph touches `Memory::Peer` via copy, memset, kernel arguments,
-    /// indirect pointer tables, or module globals.
+    /// True when at least one graph touches `Memory::Peer` via copy, memset, batch memory
+    /// operation, kernel arguments, indirect pointer tables, or module globals.
     pub(super) fn has_any_peer_access_graphs(&self) -> bool {
         self.peer_access_graphs.iter().any(|&has_peer| has_peer)
     }
@@ -3012,6 +3293,7 @@ fn stop_rank_workers(
 
 fn drain_rank_execution(
     has_undrained_wake_work: bool,
+    cancel_grammar_delivery: impl FnOnce(),
     stop_persistent_worker: impl FnOnce() -> Result<()>,
     stop_async_transfers: impl FnOnce() -> Result<()>,
     sync_context: impl FnOnce() -> bool,
@@ -3019,6 +3301,7 @@ fn drain_rank_execution(
     if has_undrained_wake_work {
         return false;
     }
+    cancel_grammar_delivery();
     if !stop_rank_workers(stop_persistent_worker, stop_async_transfers) {
         return false;
     }
@@ -3034,9 +3317,18 @@ impl NativeResources {
         })
     }
 
-    /// Phase 1 of teardown: stop any persistent worker and all async transfer channels without
-    /// short-circuiting, then synchronize this rank's CUDA context while all peer-accessible
-    /// device memory, `MappedHost` mailboxes, and host workers remain live.
+    /// Cancel and join the rank's `flare-grammar` worker and free its pinned staging buffers
+    /// while `MappedHost` mailboxes and the CUDA context remain live.
+    pub(super) fn release_grammar_delivery(&mut self) {
+        if let Some(gd) = self.grammar_delivery.take() {
+            gd.controller.cancel();
+            drop(gd);
+        }
+    }
+
+    /// Phase 1 of teardown: cancel grammar delivery, stop any persistent worker and all async
+    /// transfer channels without short-circuiting, then synchronize this rank's CUDA context while
+    /// all peer-accessible device memory, `MappedHost` mailboxes, and host workers remain live.
     ///
     /// Returns `false` when an undrained wake-tuning stream is active or when any worker, channel,
     /// or context fails to confirm drain, retaining the driver and preventing subsequent teardown
@@ -3048,6 +3340,11 @@ impl NativeResources {
         let has_undrained_wake_work = self.has_undrained_wake_work();
         let drained = drain_rank_execution(
             has_undrained_wake_work,
+            || {
+                if let Some(gd) = &self.grammar_delivery {
+                    gd.controller.cancel();
+                }
+            },
             || self.stop_persistent_worker(),
             || self.stop_async_transfers(),
             || unsafe {
@@ -3063,6 +3360,9 @@ impl NativeResources {
         );
         if !drained {
             std::mem::forget(self.driver.clone());
+            // Retain grammar delivery on any failed drain so dropping a bare `NativeResources`
+            // never frees mapped pinned staging while the CUDA context remains undrained.
+            std::mem::forget(self.grammar_delivery.take());
             if has_undrained_wake_work {
                 // Retain background workers and VMM state so dropping a bare `NativeResources`
                 // never stops a channel still serving an undrained wake tuning kernel.
@@ -3077,7 +3377,7 @@ impl NativeResources {
     }
 
     /// Phase 2 of teardown: destroy all graphs, modules, events, streams, and device/host
-    /// mappings after every rank has drained and host offload/Engram threads have joined,
+    /// mappings after every rank has drained and host offload/Engram/grammar threads have joined,
     /// while peer contexts and shared VA reservations remain alive.
     pub(super) fn destroy_execution_resources(&mut self) -> bool {
         if self.context.is_null() {
@@ -3091,9 +3391,13 @@ impl NativeResources {
                     let _ = (self.driver.context_set)(previous);
                 }
                 std::mem::forget(self.driver.clone());
+                std::mem::forget(self.grammar_delivery.take());
                 self.context = null_mut();
                 return false;
             }
+            // Join `flare-grammar` before destroying events or unmapping `MappedHost` mailboxes
+            // when a caller invokes Phase 2 without running `release_grammar_delivery` first.
+            self.release_grammar_delivery();
             // Poison and detach VMM sleep state before destroying graph executables so direct
             // `ModelSleepController` holders cannot launch a destroyed `CUgraphExec`.
             let teardown_vmm_mappings = self.vmm_sleep.take().map(|vmm| {
@@ -3213,14 +3517,47 @@ impl NativeResources {
             }
         }
     }
+    unsafe fn stack_memory_budget(&self) -> Result<stack_limit::StackMemoryBudget> {
+        let (mut sm_count, mut max_threads_per_sm) = (0, 0);
+        unsafe {
+            self.driver.check(
+                "cuDeviceGetAttribute(MULTIPROCESSOR_COUNT)",
+                (self.driver.device_attribute)(
+                    &mut sm_count,
+                    MULTIPROCESSOR_COUNT_ATTRIBUTE,
+                    self.device,
+                ),
+            )?;
+            self.driver.check(
+                "cuDeviceGetAttribute(MAX_THREADS_PER_MULTIPROCESSOR)",
+                (self.driver.device_attribute)(
+                    &mut max_threads_per_sm,
+                    MAX_THREADS_PER_MULTIPROCESSOR_ATTRIBUTE,
+                    self.device,
+                ),
+            )?;
+        }
+        let available_vram_bytes = unsafe { self.available_memory()? } as u64;
+        stack_limit::StackMemoryBudget::from_device_metrics(
+            sm_count,
+            max_threads_per_sm,
+            available_vram_bytes,
+        )
+        .map_err(invalid)
+    }
 }
 
 impl Drop for NativeResources {
     fn drop(&mut self) {
         // SAFETY: This owner is the sole resource destroyer. On a failed drain,
         // retain the driver and all GPU resources until process termination.
-        if self.drain_execution_context() && self.destroy_execution_resources() {
-            self.release_reservations_and_context();
+        if self.drain_execution_context() {
+            // Join flare-grammar and free pinned staging while MappedHost mailboxes and the
+            // CUDA context remain live.
+            self.release_grammar_delivery();
+            if self.destroy_execution_resources() {
+                self.release_reservations_and_context();
+            }
         }
     }
 }
@@ -3230,13 +3567,14 @@ unsafe fn apply_context_settings(
     device: i32,
     context: Handle,
     settings: &format::Context,
+    stack_attribution: Option<StackLimitAttribution<'_>>,
 ) -> Result<()> {
     unsafe {
         let mut previous = null_mut();
         let had_previous = (driver.context_get)(&mut previous) == 0;
         driver.check("cuCtxSetCurrent", (driver.context_set)(context))?;
         let configured = (|| -> Result<()> {
-            apply_driver_context_limits(driver, device, &settings.limits, None)?;
+            apply_driver_context_limits(driver, device, &settings.limits, None, stack_attribution)?;
             driver.check(
                 "cuCtxSetCacheConfig",
                 (driver.context_cache)(settings.cache),
@@ -4176,6 +4514,627 @@ fn check_partition_cluster_status(
 #[cfg(test)]
 mod cluster_probe_tests;
 
+/// Apply `CU_LIMIT_STACK_SIZE` from `limits` to `main_context` and, on subsequent progressive
+/// passes of a primary-context rank, every non-null sibling Green Context (`worker_context`,
+/// `compute_context`, `codec_context`). Initial primary-context loads already applied full
+/// settings via `apply_context_settings`. Whenever a sibling Green Context is bound, restores
+/// `main_context` unconditionally before returning (including on error paths).
+///
+/// The sibling Green-Context loop is defensive future-proofing: every current production
+/// progressive batch-catalog pass runs with `primary_context == false` and
+/// `green_partition == None`.
+#[allow(clippy::too_many_arguments)]
+fn apply_stack_limit_to_contexts<S, L>(
+    primary_context: bool,
+    initial_primary_load: bool,
+    main_context: Handle,
+    green_contexts: [Handle; 3],
+    limits: &[[usize; 2]],
+    attribution: StackLimitAttribution<'_>,
+    mut set_current: S,
+    mut set_limit: L,
+) -> Result<()>
+where
+    S: FnMut(Handle) -> Result<()>,
+    L: FnMut(usize) -> Result<()>,
+{
+    if initial_primary_load {
+        return Ok(());
+    }
+    let Some(stack_bytes) = stack_limit::recorded_stack_limit(limits) else {
+        return Ok(());
+    };
+    let mut apply_stack = |bytes: usize| -> Result<()> {
+        set_limit(bytes).map_err(|err| {
+            attribute_stack_limit_error(
+                stack_limit::STACK_LIMIT_ID as i32,
+                bytes,
+                Some(attribution),
+                err,
+            )
+        })
+    };
+    let mut switched_sibling = false;
+    let applied = (|| -> Result<()> {
+        set_current(main_context)?;
+        apply_stack(stack_bytes)?;
+        if primary_context {
+            for ctx in green_contexts {
+                if !ctx.is_null() {
+                    switched_sibling = true;
+                    set_current(ctx)?;
+                    apply_stack(stack_bytes)?;
+                }
+            }
+        }
+        Ok(())
+    })();
+    if switched_sibling {
+        let restore = set_current(main_context);
+        if applied.is_ok() {
+            restore?;
+        }
+    }
+    applied
+}
+
+#[cfg(test)]
+mod stack_limit_context_tests {
+    use super::{
+        Handle, PERSISTING_L2_CACHE_LIMIT, StackLimitAttribution, apply_context_limits,
+        apply_stack_limit_to_contexts, attribute_stack_limit_error, driver, stack_limit,
+    };
+    use crate::{CudaError, Error, ExecutionError};
+    use std::cell::Cell;
+    use std::ptr::null_mut;
+
+    fn test_attribution<'a>(
+        rank: usize,
+        need: &'a stack_limit::StackNeed,
+        auto: Option<&'a stack_limit::AutoStackLimit>,
+    ) -> StackLimitAttribution<'a> {
+        StackLimitAttribution { rank, need, auto }
+    }
+
+    #[test]
+    fn progressive_primary_context_pass_updates_stack_limit_across_green_contexts() {
+        let main_ctx = 0x1000usize as Handle;
+        let worker_ctx = 0x2000usize as Handle;
+        let compute_ctx = 0x3000usize as Handle;
+        let codec_ctx = 0x4000usize as Handle;
+        let limits_pass1 = [[stack_limit::STACK_LIMIT_ID, 32]];
+        let limits_pass2 = [[stack_limit::STACK_LIMIT_ID, 256]];
+        let limits_pass3 = [[stack_limit::STACK_LIMIT_ID, 1024]];
+        let empty_need = stack_limit::StackNeed::Empty;
+        let attr = test_attribution(0, &empty_need, None);
+
+        // Pass 1 (initial primary load): already handled by apply_context_settings, so no duplicate calls.
+        let current = Cell::new(null_mut::<std::ffi::c_void>());
+        let mut applied = Vec::new();
+        apply_stack_limit_to_contexts(
+            true,
+            true,
+            main_ctx,
+            [worker_ctx, compute_ctx, codec_ctx],
+            &limits_pass1,
+            attr,
+            |ctx| {
+                current.set(ctx);
+                Ok(())
+            },
+            |bytes| {
+                applied.push((current.get() as usize, bytes));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(applied.is_empty());
+        assert!(current.get().is_null());
+
+        // Pass 2 (progressive batch catalog on primary context): updates main + every non-null
+        // Green Context and restores main_ctx as the thread's current context.
+        apply_stack_limit_to_contexts(
+            true,
+            false,
+            main_ctx,
+            [worker_ctx, compute_ctx, null_mut()],
+            &limits_pass2,
+            attr,
+            |ctx| {
+                current.set(ctx);
+                Ok(())
+            },
+            |bytes| {
+                applied.push((current.get() as usize, bytes));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(applied, vec![(0x1000, 256), (0x2000, 256), (0x3000, 256)]);
+        assert_eq!(current.get(), main_ctx);
+
+        // Pass 3 (larger bounded catalog raises limit to 1024 B across all 4 contexts including codec).
+        applied.clear();
+        apply_stack_limit_to_contexts(
+            true,
+            false,
+            main_ctx,
+            [worker_ctx, compute_ctx, codec_ctx],
+            &limits_pass3,
+            attr,
+            |ctx| {
+                current.set(ctx);
+                Ok(())
+            },
+            |bytes| {
+                applied.push((current.get() as usize, bytes));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            applied,
+            vec![
+                (0x1000, 1024),
+                (0x2000, 1024),
+                (0x3000, 1024),
+                (0x4000, 1024)
+            ]
+        );
+        assert_eq!(current.get(), main_ctx);
+
+        // Non-primary context updates only main_ctx with a single set_current call.
+        applied.clear();
+        let mut set_current_calls = Vec::new();
+        apply_stack_limit_to_contexts(
+            false,
+            false,
+            main_ctx,
+            [worker_ctx, compute_ctx, codec_ctx],
+            &limits_pass2,
+            attr,
+            |ctx| {
+                current.set(ctx);
+                set_current_calls.push(ctx as usize);
+                Ok(())
+            },
+            |bytes| {
+                applied.push((current.get() as usize, bytes));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(applied, vec![(0x1000, 256)]);
+        assert_eq!(set_current_calls, vec![0x1000]);
+
+        // Limits without a CU_LIMIT_STACK_SIZE entry make no driver calls.
+        applied.clear();
+        set_current_calls.clear();
+        apply_stack_limit_to_contexts(
+            true,
+            false,
+            main_ctx,
+            [worker_ctx, compute_ctx, codec_ctx],
+            &[[1, 9_240_576]],
+            attr,
+            |ctx| {
+                set_current_calls.push(ctx as usize);
+                Ok(())
+            },
+            |bytes| {
+                applied.push((current.get() as usize, bytes));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(applied.is_empty());
+        assert!(set_current_calls.is_empty());
+    }
+
+    #[test]
+    fn sibling_stack_limit_failure_restores_main_context_unconditionally_and_attributes_error() {
+        let main_ctx = 0x1000usize as Handle;
+        let worker_ctx = 0x2000usize as Handle;
+        let compute_ctx = 0x3000usize as Handle;
+        let codec_ctx = 0x4000usize as Handle;
+        let limits = [[stack_limit::STACK_LIMIT_ID, 256]];
+        let need_240 = stack_limit::StackNeed::Bounded {
+            bytes: 240,
+            symbol: "raised_kernel".to_owned(),
+        };
+        let auto_256 = stack_limit::AutoStackLimit {
+            target: 256,
+            max_verified: 240,
+            max_symbol: "raised_kernel".to_owned(),
+            recorded: 128,
+        };
+        let attr = test_attribution(2, &need_240, Some(&auto_256));
+
+        // Failure on a sibling Green Context propagates the attributed cuCtxSetLimit error,
+        // stops further sibling updates, and restores main_ctx as the active thread context.
+        let current = Cell::new(null_mut::<std::ffi::c_void>());
+        let mut set_current_log = Vec::new();
+        let mut applied = Vec::new();
+        let err = apply_stack_limit_to_contexts(
+            true,
+            false,
+            main_ctx,
+            [worker_ctx, compute_ctx, codec_ctx],
+            &limits,
+            attr,
+            |ctx| {
+                current.set(ctx);
+                set_current_log.push(ctx as usize);
+                Ok(())
+            },
+            |bytes| {
+                let ctx = current.get();
+                applied.push((ctx as usize, bytes));
+                if ctx == worker_ctx {
+                    Err("cuCtxSetLimit failed: CUDA_ERROR_OUT_OF_MEMORY".into())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("rank 2")
+                && err.contains("256 B")
+                && err.contains("raised_kernel")
+                && err.contains("240 B")
+                && err.contains("recorded 128 B")
+                && err.contains("CUDA_ERROR_OUT_OF_MEMORY"),
+            "{err}"
+        );
+        assert_eq!(applied, vec![(0x1000, 256), (0x2000, 256)]);
+        assert_eq!(set_current_log, vec![0x1000, 0x2000, 0x1000]);
+        assert_eq!(current.get(), main_ctx);
+
+        // If restoring main_ctx itself fails during an error path, the original attributed
+        // cuCtxSetLimit error is preserved rather than masked.
+        let mut main_binds = 0usize;
+        let err = apply_stack_limit_to_contexts(
+            true,
+            false,
+            main_ctx,
+            [worker_ctx, null_mut(), null_mut()],
+            &limits,
+            attr,
+            |ctx| {
+                current.set(ctx);
+                if ctx == main_ctx {
+                    main_binds += 1;
+                    if main_binds > 1 {
+                        return Err("restore cuCtxSetCurrent failed".into());
+                    }
+                }
+                Ok(())
+            },
+            |_| {
+                if current.get() == worker_ctx {
+                    Err("original cuCtxSetLimit failure".into())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("rank 2")
+                && err.contains("raised_kernel")
+                && err.contains("original cuCtxSetLimit failure"),
+            "{err}"
+        );
+        assert_eq!(main_binds, 2);
+
+        // If all stack limits succeed but restoring main_ctx fails, that driver error propagates.
+        let mut main_binds = 0usize;
+        let err = apply_stack_limit_to_contexts(
+            true,
+            false,
+            main_ctx,
+            [worker_ctx, null_mut(), null_mut()],
+            &limits,
+            attr,
+            |ctx| {
+                current.set(ctx);
+                if ctx == main_ctx {
+                    main_binds += 1;
+                    if main_binds > 1 {
+                        return Err("restore cuCtxSetCurrent failed".into());
+                    }
+                }
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("restore cuCtxSetCurrent failed"));
+        assert_eq!(main_binds, 2);
+
+        // Failure on main_ctx itself attributes rank/kernel/bytes and does not trigger an extra
+        // restore call.
+        let mut main_binds = 0usize;
+        let err = apply_stack_limit_to_contexts(
+            true,
+            false,
+            main_ctx,
+            [worker_ctx, null_mut(), null_mut()],
+            &limits,
+            attr,
+            |ctx| {
+                current.set(ctx);
+                if ctx == main_ctx {
+                    main_binds += 1;
+                }
+                Ok(())
+            },
+            |_| Err("main cuCtxSetLimit failure".into()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("rank 2")
+                && err.contains("256 B")
+                && err.contains("raised_kernel")
+                && err.contains("main cuCtxSetLimit failure"),
+            "{err}"
+        );
+        assert_eq!(main_binds, 1);
+
+        // `attribute_stack_limit_error` attaches attribution ONLY for CU_LIMIT_STACK_SIZE.
+        let stack_wrapped = attribute_stack_limit_error(
+            stack_limit::STACK_LIMIT_ID as i32,
+            256,
+            Some(attr),
+            "raw driver error".into(),
+        )
+        .to_string();
+        assert!(
+            stack_wrapped.contains("rank 2")
+                && stack_wrapped.contains("raised_kernel")
+                && stack_wrapped.contains("256 B")
+                && stack_wrapped.contains("raw driver error"),
+            "{stack_wrapped}"
+        );
+        let l2_unwrapped = attribute_stack_limit_error(
+            PERSISTING_L2_CACHE_LIMIT as i32,
+            1024,
+            Some(attr),
+            "raw l2 error".into(),
+        )
+        .to_string();
+        assert_eq!(l2_unwrapped, "raw l2 error");
+        let no_attr = attribute_stack_limit_error(
+            stack_limit::STACK_LIMIT_ID as i32,
+            256,
+            None,
+            "raw no-attr error".into(),
+        )
+        .to_string();
+        assert_eq!(no_attr, "raw no-attr error");
+    }
+
+    #[test]
+    fn stack_limit_attribution_preserves_driver_oom_variant_and_context() {
+        let oom_error = |description: &str| -> Error {
+            ExecutionError::Driver(CudaError {
+                operation: "cuCtxSetLimit".into(),
+                code: driver::CUDA_ERROR_OUT_OF_MEMORY,
+                name: "CUDA_ERROR_OUT_OF_MEMORY".into(),
+                description: description.into(),
+            })
+            .into()
+        };
+        let assert_driver_oom_attributed = |err: &Error, expected_fragments: &[&str]| {
+            let Error::Execution(ExecutionError::Driver(cuda)) = err else {
+                panic!("expected ExecutionError::Driver, got {err:?}");
+            };
+            assert_eq!(cuda.code, driver::CUDA_ERROR_OUT_OF_MEMORY);
+            assert_eq!(cuda.operation, "cuCtxSetLimit");
+            assert_eq!(cuda.name, "CUDA_ERROR_OUT_OF_MEMORY");
+            let text = err.to_string();
+            for fragment in expected_fragments {
+                assert!(
+                    text.contains(fragment),
+                    "missing {fragment:?} in formatted driver error: {text}"
+                );
+            }
+        };
+
+        let need_240 = stack_limit::StackNeed::Bounded {
+            bytes: 240,
+            symbol: "raised_kernel".to_owned(),
+        };
+        let auto_256 = stack_limit::AutoStackLimit {
+            target: 256,
+            max_verified: 240,
+            max_symbol: "raised_kernel".to_owned(),
+            recorded: 128,
+        };
+        let attr_auto = test_attribution(2, &need_240, Some(&auto_256));
+        let attr_bounded = test_attribution(1, &need_240, None);
+        let empty_need = stack_limit::StackNeed::Empty;
+        let attr_empty = test_attribution(0, &empty_need, None);
+
+        // Direct `attribute_stack_limit_error` preserves `ExecutionError::Driver` and numeric OOM
+        // code while carrying rank, target stack bytes, and peak kernel symbol.
+        let attributed = attribute_stack_limit_error(
+            stack_limit::STACK_LIMIT_ID as i32,
+            256,
+            Some(attr_auto),
+            oom_error("out of memory"),
+        );
+        assert_driver_oom_attributed(
+            &attributed,
+            &[
+                "cuCtxSetLimit",
+                "CUDA_ERROR_OUT_OF_MEMORY",
+                "out of memory",
+                "rank 2",
+                "256 B",
+                "raised_kernel",
+                "240 B",
+                "recorded 128 B",
+            ],
+        );
+
+        // Empty driver description avoids a dangling delimiter while still carrying attribution.
+        let empty_desc = attribute_stack_limit_error(
+            stack_limit::STACK_LIMIT_ID as i32,
+            256,
+            Some(attr_bounded),
+            oom_error(""),
+        );
+        assert_driver_oom_attributed(
+            &empty_desc,
+            &[
+                "CUDA_ERROR_OUT_OF_MEMORY",
+                "rank 1",
+                "256 B",
+                "raised_kernel",
+                "240 B",
+            ],
+        );
+        assert!(!empty_desc.to_string().contains(": ; "), "{empty_desc}");
+
+        // `StackNeed::Empty` with no auto adjustment still preserves `Driver` and attaches rank/bytes.
+        let empty_attr_err = attribute_stack_limit_error(
+            stack_limit::STACK_LIMIT_ID as i32,
+            1024,
+            Some(attr_empty),
+            oom_error("out of memory"),
+        );
+        assert_driver_oom_attributed(
+            &empty_attr_err,
+            &["CUDA_ERROR_OUT_OF_MEMORY", "rank 0", "1024 B"],
+        );
+
+        // Non-stack limits and missing attribution leave `Driver(CudaError)` untouched.
+        let l2_err = attribute_stack_limit_error(
+            PERSISTING_L2_CACHE_LIMIT as i32,
+            4096,
+            Some(attr_auto),
+            oom_error("out of memory"),
+        );
+        assert!(matches!(
+            &l2_err,
+            Error::Execution(ExecutionError::Driver(cuda))
+                if cuda.code == driver::CUDA_ERROR_OUT_OF_MEMORY
+                    && cuda.description == "out of memory"
+        ));
+        let unattributed = attribute_stack_limit_error(
+            stack_limit::STACK_LIMIT_ID as i32,
+            256,
+            None,
+            oom_error("out of memory"),
+        );
+        assert!(matches!(
+            &unattributed,
+            Error::Execution(ExecutionError::Driver(cuda))
+                if cuda.code == driver::CUDA_ERROR_OUT_OF_MEMORY
+                    && cuda.description == "out of memory"
+        ));
+
+        // `apply_context_limits` (the limit-application loop behind `apply_context_settings` /
+        // `apply_driver_context_limits`) preserves `Driver(CUDA_ERROR_OUT_OF_MEMORY)` with context.
+        let context_settings_err = apply_context_limits(
+            &[
+                [stack_limit::STACK_LIMIT_ID, 256],
+                [PERSISTING_L2_CACHE_LIMIT, 4096],
+            ],
+            None,
+            || Ok(4096),
+            |limit, value| {
+                Err(oom_error("out of memory"))
+                    .map_err(|err| attribute_stack_limit_error(limit, value, Some(attr_auto), err))
+            },
+        )
+        .unwrap_err();
+        assert_driver_oom_attributed(
+            &context_settings_err,
+            &[
+                "cuCtxSetLimit",
+                "CUDA_ERROR_OUT_OF_MEMORY",
+                "rank 2",
+                "256 B",
+                "raised_kernel",
+                "240 B",
+                "recorded 128 B",
+            ],
+        );
+
+        // `apply_stack_limit_to_contexts` preserves `Driver(CUDA_ERROR_OUT_OF_MEMORY)` on both the
+        // progressive batch-catalog non-primary path (`fit_batch_graphs`) and sibling Green Context
+        // failures (while still restoring `main_ctx`).
+        let main_ctx = 0x1000usize as Handle;
+        let worker_ctx = 0x2000usize as Handle;
+        let limits = [[stack_limit::STACK_LIMIT_ID, 256]];
+
+        let progressive_err = apply_stack_limit_to_contexts(
+            false,
+            false,
+            main_ctx,
+            [null_mut(); 3],
+            &limits,
+            attr_auto,
+            |_| Ok(()),
+            |_| Err(oom_error("out of memory")),
+        )
+        .unwrap_err();
+        assert_driver_oom_attributed(
+            &progressive_err,
+            &[
+                "cuCtxSetLimit",
+                "CUDA_ERROR_OUT_OF_MEMORY",
+                "rank 2",
+                "256 B",
+                "raised_kernel",
+                "240 B",
+                "recorded 128 B",
+            ],
+        );
+
+        let current = Cell::new(null_mut::<std::ffi::c_void>());
+        let sibling_err = apply_stack_limit_to_contexts(
+            true,
+            false,
+            main_ctx,
+            [worker_ctx, null_mut(), null_mut()],
+            &limits,
+            attr_auto,
+            |ctx| {
+                current.set(ctx);
+                Ok(())
+            },
+            |_| {
+                if current.get() == worker_ctx {
+                    Err(oom_error("out of memory"))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert_driver_oom_attributed(
+            &sibling_err,
+            &[
+                "cuCtxSetLimit",
+                "CUDA_ERROR_OUT_OF_MEMORY",
+                "rank 2",
+                "256 B",
+                "raised_kernel",
+                "240 B",
+                "recorded 128 B",
+            ],
+        );
+        assert_eq!(current.get(), main_ctx);
+    }
+}
+
 #[cfg(test)]
 mod peer_usage_tests {
     use super::*;
@@ -4485,6 +5444,78 @@ mod peer_usage_tests {
             ),
             (false, false)
         );
+
+        // 8. BatchMemOp: peer allocation and peer-pointer-table targets set has_peer_access only;
+        // local-only and barrier-only BatchMemOp nodes set neither flag.
+        for (batch_node, expected) in [
+            (
+                Node::BatchMemOp {
+                    ops: vec![
+                        BatchMemOpKind::Wait32 {
+                            address: Reference {
+                                allocation: "peer_slab".into(),
+                                offset: 0,
+                            },
+                            value: 1,
+                            flags: 1,
+                        },
+                        BatchMemOpKind::Barrier { flags: 0 },
+                    ],
+                    flags: 0,
+                },
+                (false, true),
+            ),
+            (
+                Node::BatchMemOp {
+                    ops: vec![BatchMemOpKind::Write64 {
+                        address: Reference {
+                            allocation: "rank_data".into(),
+                            offset: 0,
+                        },
+                        value: 1,
+                        flags: 0,
+                    }],
+                    flags: 0,
+                },
+                (false, true),
+            ),
+            (
+                Node::BatchMemOp {
+                    ops: vec![BatchMemOpKind::Write32 {
+                        address: Reference {
+                            allocation: "local_buf".into(),
+                            offset: 0,
+                        },
+                        value: 1,
+                        flags: 0,
+                    }],
+                    flags: 0,
+                },
+                (false, false),
+            ),
+            (
+                Node::BatchMemOp {
+                    ops: vec![
+                        BatchMemOpKind::FlushRemoteWrites { flags: 0 },
+                        BatchMemOpKind::Barrier { flags: 0 },
+                    ],
+                    flags: 0,
+                },
+                (false, false),
+            ),
+        ] {
+            assert_eq!(
+                node_peer_usage(
+                    &batch_node,
+                    &function_modules,
+                    &allocations,
+                    &peer_refs,
+                    &peer_ref_intervals,
+                    &peer_modules,
+                ),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -6673,11 +7704,15 @@ mod peer_usage_tests {
 
     #[test]
     fn drain_rank_execution_skips_worker_stop_and_context_sync_when_wake_work_is_undrained() {
+        let mut grammar_cancelled = false;
         let mut persistent_stopped = false;
         let mut transfers_stopped = false;
         let mut context_synced = false;
         let drained = drain_rank_execution(
             true,
+            || {
+                grammar_cancelled = true;
+            },
             || {
                 persistent_stopped = true;
                 Ok(())
@@ -6693,25 +7728,41 @@ mod peer_usage_tests {
         );
         assert!(!drained);
         assert!(
-            !persistent_stopped && !transfers_stopped && !context_synced,
+            !grammar_cancelled && !persistent_stopped && !transfers_stopped && !context_synced,
             "undrained wake work must retain workers and skip unbounded context sync"
         );
 
-        let mut synced = false;
+        let order = std::cell::RefCell::new(Vec::new());
         assert!(drain_rank_execution(
             false,
-            || Ok(()),
-            || Ok(()),
+            || order.borrow_mut().push("cancel-grammar"),
             || {
-                synced = true;
+                order.borrow_mut().push("stop-persistent");
+                Ok(())
+            },
+            || {
+                order.borrow_mut().push("stop-transfers");
+                Ok(())
+            },
+            || {
+                order.borrow_mut().push("sync-context");
                 true
             }
         ));
-        assert!(synced);
+        assert_eq!(
+            order.into_inner(),
+            vec![
+                "cancel-grammar",
+                "stop-persistent",
+                "stop-transfers",
+                "sync-context"
+            ]
+        );
 
         let mut synced_after_worker_err = false;
         assert!(!drain_rank_execution(
             false,
+            || {},
             || Err(invalid("worker failed")),
             || Ok(()),
             || {
@@ -6723,6 +7774,7 @@ mod peer_usage_tests {
 
         assert!(!drain_rank_execution(
             false,
+            || {},
             || Ok(()),
             || Ok(()),
             || false

@@ -67,6 +67,11 @@ pub fn hub_cache_default(home: &Path) -> PathBuf {
     home.join(".cache/huggingface/hub")
 }
 
+/// Default directory for `/v1/videos` job records and completed MP4 files.
+pub fn default_video_root(home: &Path) -> PathBuf {
+    home.join(".cache/flare/videos")
+}
+
 fn cache_key(input: &str) -> Result<String, Failure> {
     flare_helios::core::cache::model_key(input).map_err(|error| error.to_string().into())
 }
@@ -252,11 +257,7 @@ fn select_verified_deployments(
             verified
         }
     };
-    flare_helios::core::cache::Root::validate_ready_closure(
-        metadata,
-        &verified,
-        &flare_helios::core::derivation::Limits::default(),
-    )
+    flare_helios::core::cache::Root::validate_ready_closure(metadata, &verified)
     .map_err(|error| error.to_string())?;
     Ok((selected, verified))
 }

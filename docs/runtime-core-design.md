@@ -96,9 +96,9 @@ without physical backing. Export on integrated platforms rejects reachable
 external device storage below that floor, where context mappings prevent replay.
 
 **Reachability and pruning.** Export retains allocations reachable from graph
-arguments, copy/memset endpoints, module globals, native execution buffers, and
-declared peer storage, following pointer-bearing contents while writing
-payloads. Checkpoint transfers record weak-owned numeric tensor spans; live
+arguments, copy/memset/batch-mem-op endpoints, module globals, native execution
+buffers, and declared peer storage, following pointer-bearing contents while
+writing payloads. Checkpoint transfers record weak-owned numeric tensor spans; live
 floating-point views add numeric spans (excluding integer aliases crossing
 coverage boundaries and strided holes); native I/O buffers are numeric by
 contract. Numeric spans and verified compiler-declared scalar arguments are
@@ -348,10 +348,30 @@ automatically sizing `CU_LIMIT_STACK_SIZE` from static ELF64 stack/call-graph
 analysis (`helios/src/runtime_core/stack_limit.rs`) across all serving kernels
 and any embedded `kv_codec_gpu` cubin when GPU KV compression is enabled
 (because CUDA Green Contexts share `CU_LIMIT_STACK_SIZE` with the primary
-context, failing closed to the recorded limit if any serving or codec kernel
-cannot be statically bounded or if a codec partition is requested without
-supplying the codec cubin, and applying the verified bound uniformly across
-the primary, worker, compute, and codec contexts); load modules and
+context, Helios derives `CU_LIMIT_STACK_SIZE` automatically as
+`align_up(max(32, max_verified), 32)` whenever the core records a stack limit
+and skips ELF analysis when no stack limit is recorded: cycle detection and
+`CG_ICALL` / `CG_ICALL_EDGE` indirect-call attribution are scoped per symbol
+(so unreachable cyclic or indirect-calling siblings in unpruned cubins never
+poison bounded registered kernels, and `SHT_CUDA_PROTOTYPE` / `CG_PROTO`
+sections emitted by `nvlink` are accepted whenever `.nv.callgraph` includes the
+`CG_ICALL` subsection attributing indirect callers); lowering below the
+recorded limit reclaims per-thread local-memory reservation, while verified
+requirements above the recorded limit automatically raise `CU_LIMIT_STACK_SIZE`
+subject to both a `1 MiB` per-thread ceiling and a device-scaled aggregate
+resident-thread budget (`min(available_vram / 8, 2 GiB)` across
+`CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT × CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR`);
+any unbounded registered or codec kernel, unattributable module metadata
+(malformed ELF, unrecognized non-empty callgraph subsection, or prototype
+metadata without `CG_ICALL`), missing codec cubin when a codec partition is
+reserved, budget/ceiling excess, or `cuCtxSetLimit` driver failure fails closed
+with a diagnostic naming the rank and offending kernel, target bytes, or module
+reason; `CU_LIMIT_STACK_SIZE` is applied uniformly across the primary, worker,
+compute, and codec contexts on initial loads and via
+`apply_stack_limit_to_contexts` on progressive batch-catalog passes, where the
+sibling Green-Context loop is defensive future-proofing because every current
+production progressive pass runs with `primary_context == false` and
+`green_partition == None`); load modules and
 resolve functions (verifying parameter sizes); set function attributes; build
 graph nodes, attributes, and edges; instantiate and upload graphs; and rebase
 and validate the execution manifest.
@@ -366,7 +386,13 @@ constraints govern native loading:
 - `Stream::open` and `Stream::open_lowest_priority` query `cuStreamGetGreenCtx`
   once and route Green Context streams through `cuMemcpyAsync` inside
   `Stream::copy_batch` to avoid R580 driver faults on `cuMemcpyBatchAsync_v2`
-  against `cuMemMap` VMM ranges. `ModelRuntime` opens the host prefix store
+  against `cuMemMap` VMM ranges. `AsyncTransferRuntime` applies the same rule
+  to its H2D Copy Engine stream. When the driver exports `cuMemcpyBatchAsync_v2`,
+  the worker queries `cuStreamGetGreenCtx` immediately after stream creation,
+  before restoring the caller's CUDA context. It uses `cuMemcpyHtoDAsync_v2`
+  per command unless the query succeeds and returns a null Green Context handle.
+  The [channel limits](../helios/manifest.md#asynchronous-extent-transfers)
+  count individual transfers, not batches. `ModelRuntime` opens the host prefix store
   before constructing `RankExecutor` so `cuModuleLoadData` for embedded GPU
   codec kernels finishes before any persistent worker graph launches.
 - Multi-rank teardown runs a three-phase cross-rank barrier: (1) every rank
@@ -387,8 +413,9 @@ device capability and host-RAM probing inside a short-lived hidden
 `flare device-capabilities` subprocess so neither NVML background threads nor
 early `cuInit(0)` driver state enter the launcher before `CUDA_VISIBLE_DEVICES`
 is finalized. Flare sets `CUDA_FORCE_PRELOAD_LIBRARIES=0` and
-`CUDA_DISABLE_JIT=1`; missing native cubins fail loading instead of
-JIT-compiling PTX.
+`CUDA_DISABLE_JIT=1` (missing native cubins fail loading instead of
+JIT-compiling PTX), and defaults `CUDA_DEVICE_MAX_CONNECTIONS=32` when
+selecting more than one local GPU unless already set to a non-empty value.
 
 **Deployment selection and async pool sizing.** When a payload core offers
 multiple deployments for one TP size, callers may pin one directly with
@@ -519,19 +546,36 @@ least 8,192 cached tokens per active request.
 **Two-tier online KV cache (`--kv-cache-extend`).** On discrete GPUs whose
 CUDA driver supports host-backed VMM (preferring
 `CU_MEM_LOCATION_TYPE_HOST_NUMA` when `CU_DEVICE_ATTRIBUTE_HOST_NUMA_VMM == 1`,
-falling back to `CU_MEM_LOCATION_TYPE_HOST` where supported), a single
+falling back to `CU_MEM_LOCATION_TYPE_HOST` where supported), each unpinned
 `KV_PAGES` virtual reservation may be backed by device VRAM for page IDs
 `[0..device_pages)` and host VMM for page IDs `[device_pages..total_pages)`.
-When host VMM and free host RAM are available, `allocate_caches` protects a
-device VRAM L0 KV floor before sizing `Capacity::DEVICE_POOL` (clamped to half
-the surplus above `DEVICE_POOL`'s `Sizing.minimum` so pooled GPUs retain expert
-capacity; integrated or unsupported GPUs skip L0 reservation completely).
-`auto` and `ram` respect `--kv-cache-limit` ceilings and coordinate host RAM
-with unpinned `AsyncTransfer` pools; explicit token targets fail early if they
-exceed `--kv-cache-limit` or virtual capacity. Host-tier sizing accounts for
-peer-reader GPU page tables and VMM mapping metadata (`1/256` per local mapping)
-and capture-growth overhead, and `compact_cache_layouts` reserves the tier-split handle delta
-within Linux's 524,288 `RS_UNIQUE_HANDLE_RANGE` limit before mapping. Because
+A `KV_PAGES` allocation may optionally set `Sizing.pin_in_device = true`
+(valid only for `Capacity::KV_PAGES`, protobuf default `false`) to keep that
+plane 100% backed in device VRAM across `[0..total_pages)` while sibling
+unpinned KV planes spill to host VMM and host parked-snapshot aliases. When
+all KV planes are pinned (no spillable KV plane), host-RAM coordination and L0
+`DEVICE_POOL` reservation are skipped, `auto`/`ram` leave capacity unchanged
+after host-VMM validation, and explicit token targets beyond device capacity
+fail after `--kv-cache-limit`, prepared virtual extent, and host-VMM checks.
+When host VMM, spillable KV planes, and free host RAM are available,
+`allocate_caches` protects a device VRAM L0 KV floor before sizing
+`Capacity::DEVICE_POOL` (clamped to half the surplus above `DEVICE_POOL`'s
+`Sizing.minimum` so pooled GPUs retain expert capacity; integrated,
+unsupported, or all-pinned cores skip L0 reservation completely). For explicit
+`--kv-cache-extend <TOKENS>` targets on host-VMM-capable pooled cores,
+`allocate_caches` additionally reserves the unclamped pinned-target KV VRAM
+floor (`pinned_tokens_kv_floor`) ahead of `DEVICE_POOL` surplus growth while
+still preserving each pool's `Sizing.minimum`. `auto` and
+`ram` respect `--kv-cache-limit` ceilings and coordinate host RAM with
+unpinned `AsyncTransfer` pools; explicit token targets fail early if they
+exceed `--kv-cache-limit` or virtual capacity. Joint sizing
+(`converge_host_kv_plan`) solves `(device_pages, host_pages)` against pinned
+device KV VRAM (reporting `"pinned device KV VRAM"` when pinned backing caps
+growth), incoming host page-table fan-in across spillable KV owners and
+eligible continuation-row snapshot owners (`incoming_host_pt_budget`, `1/256`
+of mapped host KV plus alias-capped snapshot bytes), and capture-growth overhead, and `compact_cache_layouts` reserves the
+tier-split handle delta only for spillable planes within Linux's 524,288
+`RS_UNIQUE_HANDLE_RANGE` limit before mapping. Because
 the scheduler pops lowest free page IDs first, active requests fill device VRAM
 before spilling into host RAM, and parked `STATE_ROWS` snapshots alias onto the
 highest host page IDs. Across multi-host clusters,

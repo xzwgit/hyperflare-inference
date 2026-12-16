@@ -265,9 +265,10 @@ class Recipe:
     unregistered checkpoint directory or Hugging Face repository so the recipe
     can inspect alternate weight container metadata and return an adjusted
     `Checkpoint` (or `None` to keep the default scaled estimate).
-    `metadata_dir` is the directory holding `config.json`: the checkpoint root
-    for plain checkpoints, `metadata/` for MXFP4-CSF containers, and
-    `overlay.assets_subdir` (not the overlay root holding `overlay.manifest`)
+    `metadata_dir` is the directory holding `config.json` (or `model_index.json`
+    for plain Diffusers checkpoints without a root `config.json`): the
+    checkpoint root for plain checkpoints, `metadata/` for MXFP4-CSF containers,
+    and `overlay.assets_subdir` (not the overlay root holding `overlay.manifest`)
     for `CheckpointOverlay` checkpoints with a nonempty `assets_subdir`.
     """
 
@@ -297,6 +298,9 @@ class Recipe:
     # Whether standalone benchmark preparation prepares text-only graphs without a vision encoder.
     benchmark_language_model_only: bool = False
     inspect_replacement: Callable[[Path, Checkpoint], Checkpoint | None] | None = None
+    # Bytes per rank that the recipe parks in device-visible host memory instead of VRAM,
+    # subtracted from the planner's resident-weight estimate. Called with the world size.
+    host_offload_bytes: Callable[[int], int] | None = None
 
     def __post_init__(self):
         if type(self.page_tokens) is not int or self.page_tokens < 0:
@@ -307,6 +311,8 @@ class Recipe:
             raise TypeError("recipe parameters must be a RecipeParameters instance")
         if self.inspect_replacement is not None and not callable(self.inspect_replacement):
             raise TypeError("recipe inspect_replacement must be callable")
+        if self.host_offload_bytes is not None and not callable(self.host_offload_bytes):
+            raise TypeError("recipe host_offload_bytes must be callable")
         if self.export_repository:
             import re
             if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*', self.export_repository)
@@ -406,8 +412,16 @@ class Recipe:
         method = None if speculation is None else self.speculative_methods.get(speculation.method)
         if method is not None and method.draft_bytes is not None:
             draft_bytes = method.draft_bytes
-        return -(-(total_device + checkpoint.expansion_bytes - checkpoint.draft_bytes
-                   + (draft_bytes if learned else 0)) // world_size)
+        per_rank = -(-(total_device + checkpoint.expansion_bytes - checkpoint.draft_bytes
+                       + (draft_bytes if learned else 0)) // world_size)
+        if self.host_offload_bytes is None:
+            return per_rank
+        parked = self.host_offload_bytes(world_size)
+        if type(parked) is not int or parked < 0:
+            raise ValueError(
+                f"recipe host_offload_bytes({world_size}) must return a nonnegative int, got {parked!r}"
+            )
+        return max(0, per_rank - parked)
 
     def weights_bytes(self, checkpoint: Checkpoint, world_size: int,
                       parameters: RecipeParameters | None = None) -> int:

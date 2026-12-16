@@ -55,8 +55,21 @@ when splitting prefill adds predicted work within
 when it does not; retaining a budgeted interior anchor charges its split
 overhead against that allowance while its single anchor snapshot copy remains
 uncharged. Earlier complete-message boundaries compete in reverse message order,
-followed by a distinct prompt end, with no capture-count cap or fixed
+followed by a distinct prompt end (omitted from checkpoint selection and
+zero-decode terminal capture when an interior anchor is preserved for an
+open-reasoning prompt, except when the request is the prefill leader of an
+intra-batch shared-prompt fan-out group), with no capture-count cap or fixed
 per-request snapshot share.
+
+When a multi-choice or multi-prompt batch shares an identical multi-token
+prompt and snapshot capacity is nonzero, the worker serializes followers
+without `prompt_logprobs` behind the first matching request and requires a
+zero-charged prompt-end `Endpoint` capture on that leader even when an interior
+anchor is preserved, `scheduler_checkpoint_extra_work_fraction` is `0`, or
+snapshot-copy duration is not yet measured; followers then admit into
+`Restore -> Resume` once the leader's prompt prefill and prompt-end snapshot
+finish (or proceed independently if the leader exits early or snapshot capacity
+cannot retain the prompt-end row).
 
 Extra captures share that request-local work allowance, charging the extra
 predicted prefill time from splitting their enclosing interval plus
@@ -96,8 +109,9 @@ snapshot storage owns the whole physical tail page and restore copies it into a
 private allocation, while aligned maintenance never writes a shared full page.
 On two-tier KV pools (`device_pages < pages`), an idle, unpinned, GPU-quiescent
 checkpoint may migrate physical `PageId` backing between device VRAM
-(`0..device_pages`) and host-backed CUDA VMM (`device_pages..pages`) via
-`PrefixCheckpointCache::remap_tail_pages` after synchronized plane copies,
+(`0..device_pages`) and host-backed CUDA VMM (`device_pages..pages`, with any
+`Sizing.pin_in_device` KV planes remaining VRAM-resident across all page IDs)
+via `PrefixCheckpointCache::remap_tail_pages` after synchronized plane copies,
 preserving logical page order and KV contents.
 
 The continuation state pool reserves row `0` for the null state. For runtime
@@ -150,7 +164,10 @@ measured) and any aliased snapshot-backing page count
 (`snapshot_backing_pages`). Once host offload confirms a checkpoint is stored
 (`StoreEvent::Stored`), fetched (`StoreEvent::Fetched`), or already present
 (`StoreOutcome::Present`), its miss cost drops to `min(prefill_ns,
-host_restore_ns)` without advancing its recency clock, so already-offloaded
+host_restore_ns)` (with `host_restore_ns` priced from
+`StoreStats::active_inbound_rate` on the active service-time basis documented
+in [prefix-cache-offload.md](prefix-cache-offload.md)) without advancing its
+recency clock, so already-offloaded
 idle sessions yield VRAM ahead of un-offloaded work; host eviction or expiry
 clears cached restore hints so VRAM eviction never relies on stale host
 residency. For a candidate checkpoint, freed VRAM size is `tail_pages +
@@ -159,7 +176,8 @@ single-child ancestor compaction (clamped to at least 1, using exact unblocked
 backing counts under snapshot-alias pressure and configured
 `snapshot_backing_pages` otherwise). Role-preserving single-child interior
 compactions (`child.role >= ancestor.role`, or any `Endpoint` interior
-compaction) have priority `0`; all other candidates have priority
+compaction, excluding interior message anchors preserved before an open
+reasoning block) have priority `0`; all other candidates have priority
 `clock_base_l + (reuse_multiplier * miss_cost_ns) / freed_pages`. Publishing,
 reuse hits, and completion refreshes latch `clock_base_l` to `inflation_l`.
 Retiring a ready leaf or a non-zero-cost (role-destroying) ancestor compaction
@@ -194,10 +212,12 @@ Optional capture cannot displace an equal or higher `RetentionRank`. Optional
 order. Optional `Endpoint` captures (prompt-end and ordinary terminal) use the
 same order while bounding cumulative protected victim destruction by marginal
 prefill cost beyond the already-resident parent (or full consumed length
-without one): role-preserving single-child interior compactions and older
+without one): role-preserving single-child interior compactions (excluding
+interior message anchors preserved before an open reasoning block) and older
 non-root `Endpoint` leaves cost zero protected budget, while evicting
 higher-role (`Anchor`, `Message`) or root leaves—or compacting a higher-role
-ancestor into a strictly lower-role child—charges the age-discounted miss cost
+ancestor into a strictly lower-role child or compacting a preserved
+open-reasoning boundary anchor—charges the age-discounted miss cost
 `miss_cost_ns / (1 + age)`, where `age = rank.use_epoch - victim.accessed`.
 Early finish and preemption under page pressure use mandatory reclamation, which
 can reclaim any eligible rank and revoke unused anchor guards. Host, disk, and

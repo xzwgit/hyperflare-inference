@@ -80,21 +80,19 @@ impl LoadOptions {
 
     pub(super) fn embedding_resident_scales(&self, has_scale_planes: bool, integrated: bool) -> bool {
         has_scale_planes
-            && self.embedding_table_storage.unwrap_or_default() == crate::engram::Storage::Disk
+            && self.embedding_table_storage.unwrap_or_default().uses_disk_cache()
             && self.embedding_table_resident_scales.unwrap_or(!integrated)
     }
 
     pub(super) fn embedding_prefetch(&self, cache_bytes: u64) -> bool {
         cache_bytes != 0
-            && self.embedding_table_storage.unwrap_or_default() == crate::engram::Storage::Disk
+            && self.embedding_table_storage.unwrap_or_default().uses_disk_cache()
             && !self.no_embedding_table_prefetch
     }
 
     pub(super) fn embedding_cache_bytes(&self, has_tables: bool, integrated: bool) -> u64 {
         self.embedding_table_cache_bytes.unwrap_or_else(|| {
-            if has_tables
-                && self.embedding_table_storage.unwrap_or_default() == crate::engram::Storage::Disk
-            {
+            if has_tables && self.embedding_table_storage.unwrap_or_default().uses_disk_cache() {
                 if integrated { 1 << 30 } else { 4 << 30 }
             } else {
                 0
@@ -362,16 +360,6 @@ impl LoadOptions {
                     !binding.buffer_name.is_empty()
                         && output_names.insert(binding.buffer_name.as_str())
                 }) && (kind != GraphKind::DiffusionDecode || !graph.output_bindings.is_empty());
-                if multi_rank
-                    && graph
-                        .output_bindings
-                        .iter()
-                        .any(|binding| !binding.rank_zero_only)
-                {
-                    return Err(invalid(
-                        "multi-rank output_bindings require rank_zero_only = true",
-                    ));
-                }
                 let output_key: Vec<(String, bool)> = graph
                     .output_bindings
                     .iter()
@@ -2807,35 +2795,32 @@ mod tests {
         let mut cfg = serde_json::json!({ "page_tokens": 0 });
         assert!(LoadOptions::default().select(&mut mismatched_rank_zero, &mut cfg).is_err());
 
-        // Multi-rank selection rejects rank_zero_only = false output bindings even when ranks agree,
-        // while single-rank selection accepts both rank_zero_only values.
+        // Multi-rank selection keeps rank_zero_only = false when every rank declares the
+        // same bindings and flags; ranks that disagree on the flag were rejected above.
         let mut peer_readback = [make_diffusion_core(), make_diffusion_core()];
         for rank in &mut peer_readback {
             rank.execution.as_mut().unwrap().graphs[2].output_bindings[0].rank_zero_only = false;
         }
         let mut cfg = serde_json::json!({ "page_tokens": 0 });
-        let err = LoadOptions::default()
+        LoadOptions::default()
             .select(&mut peer_readback, &mut cfg)
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("rank_zero_only"),
-            "unexpected error: {err}"
-        );
-        // Multi-host single-core selection with explicit cluster_rank also rejects rank_zero_only = false.
+            .unwrap();
+        for rank in &peer_readback {
+            let decode = &rank.execution.as_ref().unwrap().graphs[2];
+            assert_eq!(decode.name, "decode_b1_1024x512");
+            assert!(!decode.output_bindings[0].rank_zero_only);
+        }
+        // A multi-host rank selects the same core through an explicit cluster_rank.
         let mut cluster_peer_readback = make_diffusion_core();
         cluster_peer_readback.execution.as_mut().unwrap().graphs[2].output_bindings[0]
             .rank_zero_only = false;
         let mut cfg = serde_json::json!({ "page_tokens": 0 });
-        let cluster_err = LoadOptions {
+        LoadOptions {
             cluster_rank: Some(0),
             ..Default::default()
         }
         .select(&mut [cluster_peer_readback], &mut cfg)
-        .unwrap_err();
-        assert!(
-            cluster_err.to_string().contains("rank_zero_only"),
-            "unexpected error: {cluster_err}"
-        );
+        .unwrap();
 
         let mut single_rank_peer_flag = make_diffusion_core();
         single_rank_peer_flag.execution.as_mut().unwrap().graphs[2].output_bindings[0]

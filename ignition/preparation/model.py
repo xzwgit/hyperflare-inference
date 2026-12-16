@@ -106,6 +106,11 @@ class PreparedModel(PreparedExecution):
 
         storage = active_core_storage()
         self._close_resources = tuple(close_resources)
+        if (
+            self._grammar_delivery_state is not None
+            and all(resource is not self._grammar_delivery_state for resource in self._close_resources)
+        ):
+            self._close_resources = (*self._close_resources, self._grammar_delivery_state)
         self._graph_resources = tuple(graph_resources)
         if storage is not None:
             if all(resource is not storage for resource in self._close_resources):
@@ -214,9 +219,9 @@ class PreparedModel(PreparedExecution):
                 raise RuntimeError("native streams did not drain; prepared resources remain retained")
         elif self._consumed and not self._rank_drained:
             raise RuntimeError("externally started executor must retain this model until its own shutdown")
-        torch.cuda.synchronize(self.device)
-        for graph in self.graphs.values():
-            graph.reset()
+        from .capture import reset_captured_graphs
+
+        reset_captured_graphs(self.graphs, drain_device=self.device)
         for resource in self._graph_resources:
             resource.close()
         self.session.close()

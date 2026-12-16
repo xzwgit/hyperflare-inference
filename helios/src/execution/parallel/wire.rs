@@ -4,11 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use std::io::{ErrorKind, Read, Write};
-use std::time::Duration;
+use std::io::{ErrorKind, IoSlice, Read, Write};
+use std::time::{Duration, Instant};
 
 use crate::cache::Fence;
-use crate::execution::{ExecutionManifest, FrameCompletion, OwnedUpload, RankStream, Upload};
+use crate::execution::threaded::protocol::{OUTPUT_DIGEST_BYTES, OutputDigest, output_digest};
+use crate::execution::{
+    BufferReadback, ExecutionManifest, FrameCompletion, OwnedUpload, RankStream, Upload,
+};
 use crate::{Error, ExecutionError, Failure, Result};
 
 pub(super) const HELLO: u8 = 1;
@@ -42,6 +45,9 @@ pub(super) const REPLY_OK: u8 = 0;
 pub(super) const REPLY_RECOVERABLE_INVALID: u8 = 1;
 pub(super) const REPLY_RECOVERABLE_CAPACITY: u8 = 2;
 const MAX_PACKET: usize = 64 * 1024 * 1024;
+const INITIAL_RX_CAPACITY: usize = 64 * 1024;
+const MAX_RETAINED_RX_CAPACITY: usize = 256 * 1024;
+const READ_CHUNK_SIZE: usize = 64 * 1024;
 pub(super) const TIMEOUT: Duration = Duration::from_secs(120);
 pub(super) const SLEEP_TIMEOUT_PAD: Duration = Duration::from_secs(300);
 pub(super) const WAKE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -58,74 +64,268 @@ fn io(error: std::io::Error) -> Error {
     .into()
 }
 
+fn remaining(deadline: Instant) -> Result<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(invalid("tensor-parallel control deadline expired"));
+    }
+    Ok(left)
+}
+
 pub(super) struct Channel {
     pub stream: RankStream,
-    received: Vec<u8>,
+    rx_buf: Vec<u8>,
+    rx_head: usize,
+    read_scratch: Vec<u8>,
+    nonblocking: bool,
+    // Set when `send` fails after writing part of a frame, preventing subsequent
+    // error-path `FAILED` writes from corrupting the stream mid-packet.
+    write_corrupted: bool,
 }
 
 impl Channel {
     pub fn new(stream: impl Into<RankStream>) -> Result<Self> {
         let stream = stream.into();
-        stream.set_read_timeout(Some(TIMEOUT)).map_err(io)?;
+        // Deadline-bounded receives use nonblocking polling; keep SO_RCVTIMEO unset so
+        // idle blocking waits (e.g. Windows) never hit a native timeout and leave the socket
+        // in an indeterminate state.
+        stream.set_read_timeout(None).map_err(io)?;
         stream.set_write_timeout(Some(TIMEOUT)).map_err(io)?;
         stream.set_nonblocking(false).map_err(io)?;
         Ok(Self {
             stream,
-            received: Vec::new(),
+            rx_buf: Vec::with_capacity(INITIAL_RX_CAPACITY),
+            rx_head: 0,
+            read_scratch: vec![0u8; READ_CHUNK_SIZE],
+            nonblocking: false,
+            write_corrupted: false,
         })
     }
 
-    pub fn nonblocking(&self, enabled: bool) -> Result<()> {
-        self.stream.set_nonblocking(enabled).map_err(io)
+    #[cfg(test)]
+    pub fn rx_capacity(&self) -> usize {
+        self.rx_buf.capacity()
     }
 
-    pub fn idle(&self, enabled: bool) -> Result<()> {
-        self.stream
-            .set_read_timeout(if enabled { None } else { Some(TIMEOUT) })
-            .map_err(io)
+    pub fn nonblocking(&mut self, enabled: bool) -> Result<()> {
+        if self.nonblocking == enabled {
+            return Ok(());
+        }
+        self.stream.set_nonblocking(enabled).map_err(io)?;
+        self.nonblocking = enabled;
+        Ok(())
+    }
+
+    /// True only when at least one complete framed packet (or an oversized header error)
+    /// is already buffered in memory, so callers can process it without touching the socket
+    /// and will never hot-spin on an incomplete fragment.
+    pub fn has_complete_buffered_packet(&self) -> bool {
+        let avail = self.rx_buf.len() - self.rx_head;
+        if avail < 5 {
+            return false;
+        }
+        let size =
+            u32::from_le_bytes(self.rx_buf[self.rx_head + 1..self.rx_head + 5].try_into().unwrap())
+                as usize;
+        size > MAX_PACKET || avail >= 5 + size
+    }
+
+    /// Wait up to `timeout` for this channel to become readable, returning immediately if a
+    /// complete packet is already buffered.
+    #[cfg(unix)]
+    pub fn poll_readable_once(&self, timeout: Duration) -> Result<bool> {
+        if self.has_complete_buffered_packet() {
+            return Ok(true);
+        }
+        self.stream.poll_readable_once(timeout).map_err(io)
     }
 
     pub fn send(&mut self, tag: u8, data: &[u8]) -> Result<()> {
+        if self.write_corrupted {
+            return Err(invalid(
+                "tensor-parallel control stream is unusable after partial write",
+            ));
+        }
         if data.len() > MAX_PACKET {
             return Err(invalid(
                 "tensor-parallel control packet exceeds its size limit",
             ));
         }
-        let mut header = [0; 5];
+        let mut header = [0u8; 5];
         header[0] = tag;
         header[1..].copy_from_slice(&(data.len() as u32).to_le_bytes());
-        self.stream.write_all(&header).map_err(io)?;
-        self.stream.write_all(data).map_err(io)
+        let total = 5 + data.len();
+        let deadline = Instant::now() + TIMEOUT;
+        let mut written = 0usize;
+        let mut retrying = false;
+        let mut adjusted_write_timeout = false;
+        let result = (|| -> Result<()> {
+            while written < total {
+                if retrying {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(io(std::io::Error::new(
+                            ErrorKind::TimedOut,
+                            "tensor-parallel control write deadline expired",
+                        )));
+                    }
+                    if !self.nonblocking {
+                        self.stream
+                            .set_write_timeout(Some(remaining))
+                            .map_err(io)?;
+                        adjusted_write_timeout = true;
+                    }
+                }
+                let step = if written < 5 {
+                    let slices = [IoSlice::new(&header[written..]), IoSlice::new(data)];
+                    self.stream.write_vectored(&slices)
+                } else {
+                    self.stream.write(&data[written - 5..])
+                };
+                match step {
+                    Ok(0) => {
+                        return Err(io(std::io::Error::new(
+                            ErrorKind::WriteZero,
+                            "tensor-parallel control socket closed during write",
+                        )));
+                    }
+                    Ok(n) => {
+                        written += n;
+                        if written < total {
+                            retrying = true;
+                        }
+                    }
+                    Err(error) if error.kind() == ErrorKind::Interrupted => {
+                        retrying = true;
+                        continue;
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock && self.nonblocking => {
+                        retrying = true;
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            return Err(io(std::io::Error::new(
+                                ErrorKind::TimedOut,
+                                "tensor-parallel control write deadline expired",
+                            )));
+                        }
+                        #[cfg(unix)]
+                        {
+                            // `poll_writable_until` wakes on `POLLOUT`, `POLLHUP`, or `POLLERR`;
+                            // any socket error is surfaced by the subsequent write attempt.
+                            match self.stream.poll_writable_until(Some(remaining)) {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    return Err(io(std::io::Error::new(
+                                        ErrorKind::TimedOut,
+                                        "tensor-parallel control write deadline expired",
+                                    )));
+                                }
+                                Err(poll_err) => {
+                                    return Err(io(poll_err));
+                                }
+                            }
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            std::thread::sleep(remaining.min(Duration::from_micros(250)));
+                        }
+                    }
+                    Err(error) => {
+                        // A blocking send timeout leaves the TCP stream in an indeterminate
+                        // state even when zero bytes are reported; never append another frame.
+                        if !self.nonblocking
+                            && matches!(
+                                error.kind(),
+                                ErrorKind::TimedOut | ErrorKind::WouldBlock
+                            )
+                        {
+                            self.write_corrupted = true;
+                        }
+                        return Err(io(error));
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if result.is_err() && written > 0 && written < total {
+            self.write_corrupted = true;
+        }
+        if adjusted_write_timeout {
+            let _ = self.stream.set_write_timeout(Some(TIMEOUT));
+        }
+        result
+    }
+
+    fn try_extract_packet(&mut self) -> Result<Option<(u8, Vec<u8>)>> {
+        let avail = self.rx_buf.len() - self.rx_head;
+        if avail < 5 {
+            return Ok(None);
+        }
+        let tag = self.rx_buf[self.rx_head];
+        let size =
+            u32::from_le_bytes(self.rx_buf[self.rx_head + 1..self.rx_head + 5].try_into().unwrap())
+                as usize;
+        if size > MAX_PACKET {
+            return Err(invalid("oversized tensor-parallel control packet"));
+        }
+        let frame_len = 5 + size;
+        if avail < frame_len {
+            return Ok(None);
+        }
+        let payload_start = self.rx_head + 5;
+        let payload_end = self.rx_head + frame_len;
+        if tag == FAILED {
+            let message = String::from_utf8_lossy(&self.rx_buf[payload_start..payload_end])
+                .into_owned();
+            self.consume_rx(frame_len);
+            return Err(invalid(format!("tensor-parallel peer failed: {message}")));
+        }
+        let payload = self.rx_buf[payload_start..payload_end].to_vec();
+        self.consume_rx(frame_len);
+        Ok(Some((tag, payload)))
+    }
+
+    fn consume_rx(&mut self, count: usize) {
+        self.rx_head += count;
+        if self.rx_head == self.rx_buf.len() {
+            self.rx_buf.clear();
+            self.rx_head = 0;
+            if self.rx_buf.capacity() > MAX_RETAINED_RX_CAPACITY {
+                self.rx_buf = Vec::with_capacity(INITIAL_RX_CAPACITY);
+            }
+        } else if self.rx_head >= INITIAL_RX_CAPACITY && self.rx_head * 2 >= self.rx_buf.len() {
+            let remaining = self.rx_buf.len() - self.rx_head;
+            self.rx_buf.copy_within(self.rx_head.., 0);
+            self.rx_buf.truncate(remaining);
+            self.rx_head = 0;
+        }
     }
 
     pub fn poll(&mut self) -> Result<Option<(u8, Vec<u8>)>> {
+        self.poll_until(None)
+    }
+
+    fn poll_until(&mut self, deadline: Option<Instant>) -> Result<Option<(u8, Vec<u8>)>> {
         loop {
-            let needed = if self.received.len() < 5 {
-                5
-            } else {
-                let size = u32::from_le_bytes(self.received[1..5].try_into().unwrap()) as usize;
-                if size > MAX_PACKET {
-                    return Err(invalid("oversized tensor-parallel control packet"));
-                }
-                5 + size
-            };
-            if self.received.len() == needed && needed >= 5 {
-                let bytes = std::mem::take(&mut self.received);
-                if bytes[0] == FAILED {
-                    return Err(invalid(format!(
-                        "tensor-parallel peer failed: {}",
-                        String::from_utf8_lossy(&bytes[5..])
-                    )));
-                }
-                return Ok(Some((bytes[0], bytes[5..].to_vec())));
+            if let Some(packet) = self.try_extract_packet()? {
+                return Ok(Some(packet));
             }
-            let mut bytes = [0; 8192];
-            let count = bytes.len().min(needed - self.received.len());
-            match self.stream.read(&mut bytes[..count]) {
+            if let Some(deadline) = deadline {
+                remaining(deadline)?;
+            }
+            if self.rx_head > 0 && self.rx_buf.capacity() - self.rx_buf.len() < READ_CHUNK_SIZE {
+                let remaining = self.rx_buf.len() - self.rx_head;
+                self.rx_buf.copy_within(self.rx_head.., 0);
+                self.rx_buf.truncate(remaining);
+                self.rx_head = 0;
+            }
+            match self.stream.read(&mut self.read_scratch) {
                 Ok(0) => return Err(invalid("tensor-parallel peer disconnected")),
-                Ok(count) => self.received.extend_from_slice(&bytes[..count]),
+                Ok(count) => self.rx_buf.extend_from_slice(&self.read_scratch[..count]),
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(None),
+                Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    return Ok(None);
+                }
                 Err(error) => return Err(io(error)),
             }
         }
@@ -133,23 +333,53 @@ impl Channel {
 
     /// Wait for the next message, without a deadline when `idle`.
     pub fn wait(&mut self, idle: bool) -> Result<(u8, Vec<u8>)> {
-        self.idle(idle)?;
-        let message = self.poll();
-        self.idle(false)?;
-        message?.ok_or_else(|| invalid("tensor-parallel control deadline expired"))
+        self.wait_until((!idle).then(|| Instant::now() + TIMEOUT))
+    }
+
+    fn wait_until(&mut self, deadline: Option<Instant>) -> Result<(u8, Vec<u8>)> {
+        if self.nonblocking || deadline.is_none() {
+            return self.wait_for_packet(deadline);
+        }
+        // A deadline bounds reads, not delivery of a packet already in memory.
+        if let Some(message) = self.try_extract_packet()? {
+            return Ok(message);
+        }
+        self.nonblocking(true)?;
+        let result = self.wait_for_packet(deadline);
+        self.nonblocking(false)?;
+        result
+    }
+
+    fn wait_for_packet(&mut self, deadline: Option<Instant>) -> Result<(u8, Vec<u8>)> {
+        loop {
+            if let Some(message) = self.poll_until(deadline)? {
+                return Ok(message);
+            }
+            if !self.nonblocking {
+                // Blocking receives run with SO_RCVTIMEO unset; if a native timeout fires anyway,
+                // fail closed rather than retrying on a potentially indeterminate socket.
+                return Err(io(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    "blocking tensor-parallel read timed out",
+                )));
+            }
+            let timeout = deadline.map(remaining).transpose()?;
+            #[cfg(unix)]
+            match timeout {
+                Some(left) => self.stream.poll_readable_once(left).map_err(io)?,
+                None => self.stream.poll_readable_until(None).map_err(io)?,
+            };
+            #[cfg(not(unix))]
+            std::thread::sleep(timeout.unwrap_or(Duration::MAX).min(Duration::from_micros(250)));
+        }
     }
 
     pub fn receive(&mut self, expected: u8) -> Result<Vec<u8>> {
-        self.receive_with_timeout(expected, TIMEOUT)
+        self.receive_until(expected, Instant::now() + TIMEOUT)
     }
 
-    pub fn receive_with_timeout(&mut self, expected: u8, timeout: Duration) -> Result<Vec<u8>> {
-        let timeout = timeout.max(Duration::from_secs(1));
-        self.stream.set_read_timeout(Some(timeout)).map_err(io)?;
-        let message = self.poll();
-        let _ = self.stream.set_read_timeout(Some(TIMEOUT));
-        let (tag, data) =
-            message?.ok_or_else(|| invalid("tensor-parallel control deadline expired"))?;
+    pub fn receive_until(&mut self, expected: u8, deadline: Instant) -> Result<Vec<u8>> {
+        let (tag, data) = self.wait_until(Some(deadline))?;
         if tag != expected {
             return Err(invalid(format!(
                 "expected rank message {expected}, received {tag}"
@@ -232,8 +462,21 @@ pub(super) fn validate_completion_packet(manifest: &ExecutionManifest) -> Result
         .and_then(|n| manifest.request_capacity().checked_mul(manifest.completion_token_capacity - 1)
             .and_then(|sidecar| sidecar.checked_mul(4 * sidecars)).and_then(|sidecar| n.checked_add(sidecar)))
         .and_then(|n| n.checked_add((9 + 2 * readiness) * 8));
-    if bytes.is_none_or(|bytes| bytes > MAX_PACKET) {
-        return Err(invalid("prepared completion frame exceeds the tensor-parallel control packet capacity"));
+    let too_large = || invalid("prepared completion frame exceeds the tensor-parallel control packet capacity");
+    let room = bytes.and_then(|n| MAX_PACKET.checked_sub(n)).ok_or_else(too_large)?;
+    // Only the completing graph contributes a trailer: an 8-byte count word plus 40 bytes
+    // (8-byte nbytes + 32-byte Blake2b-256 digest) per all-rank output binding.
+    // No all-rank outputs means no trailer bytes.
+    for graph in &manifest.graphs {
+        let count = graph.all_rank_output_bindings().count();
+        if count > 0 {
+            let trailer = count
+                .checked_mul(OUTPUT_DIGEST_WIRE_BYTES)
+                .and_then(|n| n.checked_add(8));
+            if trailer.and_then(|n| room.checked_sub(n)).is_none() {
+                return Err(too_large());
+            }
+        }
     }
     Ok(())
 }
@@ -242,7 +485,7 @@ pub(super) fn validate_completion_packet(manifest: &ExecutionManifest) -> Result
 pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
     let mut bytes = Vec::new();
     for value in [
-        10,
+        11,
         manifest.completion_token_capacity,
         manifest.max_active,
         manifest.input_frame_bytes,
@@ -322,21 +565,27 @@ pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
     bytes
 }
 
-/// Split validated uploads into bounded packets while preserving element alignment.
-pub(super) fn prepare(
+/// Split validated uploads into bounded packets while preserving element alignment,
+/// reusing `packet` across steps.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_into(
+    packet: &mut Vec<u8>,
     manifest: &ExecutionManifest,
     fence: Fence,
     graph: usize,
-    grammar: bool,
+    requires_empty_queue: bool,
+    blocks_following: bool,
     uploads: &[Upload<'_>],
     mut send: impl FnMut(u8, &[u8]) -> Result<()>,
 ) -> Result<()> {
     let capacity = uploads.iter().fold(32usize, |size, upload| {
         size.saturating_add(24).saturating_add(upload.bytes.len())
     }).min(MAX_PACKET);
-    let mut packet = Vec::with_capacity(capacity);
-    for value in [fence.0 as usize, graph, usize::from(grammar), 0] {
-        number(&mut packet, value);
+    packet.clear();
+    packet.reserve(capacity);
+    let step_flags = (usize::from(requires_empty_queue) << 1) | usize::from(blocks_following);
+    for value in [fence.0 as usize, graph, step_flags, 0] {
+        number(packet, value);
     }
     let mut count = 0;
     let mut flush = |packet: &mut Vec<u8>, count: &mut usize, tag| -> Result<()> {
@@ -357,11 +606,11 @@ pub(super) fn prepare(
             let available = MAX_PACKET.saturating_sub(packet.len() + 24);
             let size = (available / alignment * alignment).min(bytes.len());
             if size == 0 {
-                flush(&mut packet, &mut count, PREPARE_MORE)?;
+                flush(packet, &mut count, PREPARE_MORE)?;
                 continue;
             }
             for value in [index, offset, size] {
-                number(&mut packet, value);
+                number(packet, value);
             }
             packet.extend_from_slice(&bytes[..size]);
             count += 1;
@@ -369,7 +618,12 @@ pub(super) fn prepare(
             bytes = &bytes[size..];
         }
     }
-    flush(&mut packet, &mut count, PREPARE)
+    flush(packet, &mut count, PREPARE)?;
+    packet.clear();
+    if packet.capacity() > MAX_RETAINED_RX_CAPACITY {
+        *packet = Vec::with_capacity(INITIAL_RX_CAPACITY);
+    }
+    Ok(())
 }
 
 pub(super) fn receive_prepare(
@@ -377,7 +631,7 @@ pub(super) fn receive_prepare(
     manifest: &ExecutionManifest,
     mut tag: u8,
     mut bytes: Vec<u8>,
-) -> Result<(Fence, usize, bool, Vec<OwnedUpload>)> {
+) -> Result<(Fence, usize, bool, bool, Vec<OwnedUpload>)> {
     let mut identity = None;
     let mut remaining = manifest.input_frame_bytes;
     let mut owned: Vec<OwnedUpload> = Vec::new();
@@ -388,12 +642,14 @@ pub(super) fn receive_prepare(
         let mut reader = Reader(&bytes);
         let fence = Fence(reader.number()? as u64);
         let graph = reader.number()?;
-        let grammar = match reader.number()? {
-            0 => false,
-            1 => true,
-            _ => return Err(invalid("invalid grammar flag")),
+        let (requires_empty_queue, blocks_following) = match reader.number()? {
+            0 => (false, false),
+            1 => (false, true),
+            2 => (true, false),
+            3 => (true, true),
+            _ => return Err(invalid("invalid step barrier flags")),
         };
-        let received = (fence, graph, grammar);
+        let received = (fence, graph, requires_empty_queue, blocks_following);
         if identity.is_some_and(|expected| expected != received) {
             return Err(invalid("rank prepare packet identity differs"));
         }
@@ -414,7 +670,7 @@ pub(super) fn receive_prepare(
             }
         }
         if tag == PREPARE {
-            return Ok((fence, graph, grammar, owned));
+            return Ok((fence, graph, requires_empty_queue, blocks_following, owned));
         }
         (tag, bytes) = channel.wait(false)?;
     }
@@ -450,28 +706,35 @@ pub(super) fn uploads(
     Ok(uploads)
 }
 
+#[cfg(test)]
 pub(super) fn completion(value: &FrameCompletion) -> Vec<u8> {
     let mut bytes = Vec::new();
-    number(&mut bytes, value.fence.0 as usize);
-    number(&mut bytes, value.graph_index);
-    number(&mut bytes, usize::from(value.timing.gpu_ns[0].is_some()));
-    number(&mut bytes, value.timing.gpu_ns[0].unwrap_or(0) as usize);
-    number(&mut bytes, value.timing.wall_ns as usize);
-    number(&mut bytes, usize::from(value.timing.queued));
-    number(&mut bytes, value.timing.readiness.map_or(0, |samples| samples.len));
+    completion_into(value, &mut bytes);
+    bytes
+}
+
+pub(super) fn completion_into(value: &FrameCompletion, bytes: &mut Vec<u8>) {
+    bytes.clear();
+    number(bytes, value.fence.0 as usize);
+    number(bytes, value.graph_index);
+    number(bytes, usize::from(value.timing.gpu_ns[0].is_some()));
+    number(bytes, value.timing.gpu_ns[0].unwrap_or(0) as usize);
+    number(bytes, value.timing.wall_ns as usize);
+    number(bytes, usize::from(value.timing.queued));
+    number(bytes, value.timing.readiness.map_or(0, |samples| samples.len));
     if let Some(samples) = value.timing.readiness {
         for pair in &samples.intervals[..samples.len] {
-            number(&mut bytes, pair[0] as usize);
-            number(&mut bytes, pair[1] as usize);
+            number(bytes, pair[0] as usize);
+            number(bytes, pair[1] as usize);
         }
     }
-    number(&mut bytes, usize::from(value.proposal_confidence.is_some()));
+    number(bytes, usize::from(value.proposal_confidence.is_some()));
     if let Some(rows) = &value.proposal_confidence {
         for value in rows.iter().flatten() {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
     }
-    number(&mut bytes, usize::from(value.speculative_survival.is_some()));
+    number(bytes, usize::from(value.speculative_survival.is_some()));
     if let Some(rows) = &value.speculative_survival {
         for value in rows.iter().flatten() {
             bytes.extend_from_slice(&value.to_le_bytes());
@@ -482,7 +745,6 @@ pub(super) fn completion(value: &FrameCompletion) -> Vec<u8> {
             bytes.extend_from_slice(&field.to_le_bytes());
         }
     }
-    bytes
 }
 
 pub(super) fn proposal_confidence(reader: &mut Reader<'_>, slots: usize, token_capacity: usize) -> Result<Option<Vec<Vec<f32>>>> {
@@ -537,6 +799,7 @@ pub(super) fn timing(reader: &mut Reader<'_>) -> Result<super::super::ExecutionT
     };
     Ok(super::super::ExecutionTiming {
         readiness,
+        grammar_wait_ns: None,
         gpu_ns: [
             (present == 1).then_some(gpu_ns),
             None,
@@ -558,4 +821,70 @@ pub(super) fn timing(reader: &mut Reader<'_>) -> Result<super::super::ExecutionT
         wall_ns,
         queued: queued == 1,
     })
+}
+
+/// Per-binding socket trailer width: 8-byte byte length + 32-byte Blake2b-256 digest.
+pub(super) const OUTPUT_DIGEST_WIRE_BYTES: usize = 8 + OUTPUT_DIGEST_BYTES;
+
+/// Append compact `(nbytes, blake2b-256)` digests of a rank's all-rank output readbacks
+/// to an encoded `COMPLETE` packet: a count word, then one 8-byte byte length and 32-byte
+/// Blake2b-256 digest per output in binding declaration order. A frame without all-rank
+/// outputs appends nothing, so its packet is unchanged.
+pub(super) fn append_output_digests(bytes: &mut Vec<u8>, outputs: &[BufferReadback]) {
+    if outputs.is_empty() {
+        return;
+    }
+    bytes.reserve(8 + outputs.len() * OUTPUT_DIGEST_WIRE_BYTES);
+    number(bytes, outputs.len());
+    for output in outputs {
+        number(bytes, output.bytes.len());
+        bytes.extend_from_slice(&output_digest(&output.bytes));
+    }
+}
+
+/// Read a peer's `(nbytes, blake2b-256)` digests for `graph`'s all-rank output readbacks
+/// from the rest of an encoded `COMPLETE` packet. Names, dtypes, and shapes come from rank
+/// zero's manifest, which the peer's `HELLO` layout matched.
+pub(super) fn output_digests(
+    reader: &mut Reader<'_>,
+    manifest: &ExecutionManifest,
+    graph: usize,
+) -> Result<Vec<OutputDigest>> {
+    let Some(descriptor) = manifest.graphs.get(graph) else {
+        return end_without_outputs(reader);
+    };
+    let expected = descriptor.all_rank_output_bindings().count();
+    if expected == 0 {
+        return end_without_outputs(reader);
+    }
+    if reader.number()? != expected {
+        return Err(invalid("rank output readback count differs from its ABI"));
+    }
+    descriptor
+        .all_rank_output_bindings()
+        .map(|binding| {
+            let buffer = manifest.buffer(&binding.buffer_name)?;
+            let nbytes = reader.number()?;
+            if nbytes != buffer.nbytes {
+                return Err(invalid("rank output readback size differs from its ABI"));
+            }
+            let digest: [u8; OUTPUT_DIGEST_BYTES] = reader
+                .bytes(OUTPUT_DIGEST_BYTES)?
+                .try_into()
+                .expect("exact digest length");
+            Ok(OutputDigest {
+                buffer_name: binding.buffer_name.clone(),
+                nbytes,
+                digest,
+            })
+        })
+        .collect()
+}
+
+fn end_without_outputs(reader: &mut Reader<'_>) -> Result<Vec<OutputDigest>> {
+    if reader.0.is_empty() {
+        Ok(Vec::new())
+    } else {
+        Err(invalid("rank completion size differs from its ABI"))
+    }
 }

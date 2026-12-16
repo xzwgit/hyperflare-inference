@@ -352,6 +352,9 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("server", "advertise"): "false",
         ("server", "thinking_token_budget"): "1024",
         ("server", "scheduler_checkpoint_extra_work_fraction"): "0.1",
+        ("server", "sleep_on_idle"): '"5m"',
+        ("server", "sleep_on_idle_level"): '"auto"',
+        ("server", "wake_on_request"): "true",
         ("defaults", "max_concurrency"): "4",
         ("models", "max_concurrency"): "2",
         ("memory", "reserve"): '"4G"',
@@ -367,8 +370,10 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("paths", "core_cache"): '"/tmp/cores"',
         ("paths", "prefix_cache"): '"/tmp/prefix"',
         ("paths", "hub_cache"): '"/tmp/hub"',
+        ("paths", "video_dir"): '"/tmp/videos"',
         ("roce", "devices"): '["rocep1s0f1", "roceP2p1s0f1"]',
         ("roce", "traffic_class"): "106",
+        ("preparation", "checkout"): '"/tmp/recipes"',
     }
     rust_pairs = {(section, field) for section, fields in rust_sections.items() for field in fields}
     assert set(sample_values) == rust_pairs, (

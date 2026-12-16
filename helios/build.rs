@@ -64,6 +64,7 @@ fn main() {
                 "#[serde(default)]",
             )
             .field_attribute(".flare.runtime.Sizing.minimum", "#[serde(default)]")
+            .field_attribute(".flare.runtime.Sizing.pin_in_device", "#[serde(default)]")
             .field_attribute(".flare.runtime.ToolParser.open", "#[serde(default)]")
             .field_attribute(".flare.runtime.ToolParser.close", "#[serde(default)]")
             .field_attribute(".flare.runtime.ModelContract.iteration_bounds", "#[serde(default)]")
@@ -71,7 +72,13 @@ fn main() {
             .field_attribute(".flare.runtime.OutputBinding.rate_hz", "#[serde(default)]")
             .field_attribute(".flare.runtime.OutputBinding.default_variant", "#[serde(default)]")
             .field_attribute(".flare.runtime.ExecutionGraph.output_bindings", "#[serde(default)]")
+            .field_attribute(".flare.runtime.ExecutionGraph.grammar_delivery", "#[serde(default)]")
+            .field_attribute(".flare.runtime.Execution.grammar_delivery", "#[serde(default)]")
             .field_attribute(".flare.runtime.OutputReadback.rank_zero_only", "#[serde(default)]")
+            .field_attribute(
+                ".flare.runtime.VisionCapacity.patch_features",
+                "#[serde(default)]",
+            )
             .compile_protos(&["proto/runtime_core.proto"], &["proto"])
             .expect("compile runtime core protobuf schema");
         // The payload schema imports the execution schema and refers to the generated types

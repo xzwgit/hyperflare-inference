@@ -18,8 +18,13 @@ All modes share the same native core receiver and ConnectX-7 (CX7) transport; se
 Graph input uploads use rank-control packets of at most 64 MiB. Larger input sets split on
 tensor-element boundaries within the prepared input-frame extent; small inputs fit in one
 packet. Peers validate the complete upload set before acknowledging readiness, and graph
-replay begins only after every rank is ready. Ranks must match the rank-control protocol
-version (`9`); packet-framing changes do not require core re-export. When idle (no
+replay begins only after every rank is ready. Each peer's `COMPLETE` (`5`) packet carries
+its completion records and, for a graph that declares an `OutputReadback` with
+`rank_zero_only = false`, a compact `(nbytes, 32-byte Blake2b-256 digest)` entry (40 bytes
+per binding, preceded by an 8-byte count word) so rank zero can verify cross-rank output
+agreement without shipping raw payloads over the control socket; the records and digest
+trailer of one frame must fit the 64 MiB packet. Ranks must match the rank-control protocol
+version (`11`); packet-framing changes do not require core re-export. When idle (no
 outstanding frames on any rank), rank zero coordinates GPU VMM sleep and wake over
 `SLEEP` (`14`), `SLEPT` (`15`), `WAKE` (`16`), and `WOKEN` (`17`), synchronizing local and
 peer CUDA streams before any rank unmaps physical VMM backing and re-creating mappings and
@@ -195,10 +200,10 @@ payloads.
 
 ## Prepare the core
 
-Multi-host preparation runs directly on each host via `ignition export` and `ignition join`
-(never through Orbit agents). This repository provides the recipe-free `ignition-core` entry
-point (`pyproject.toml`); official model recipes, supported rank counts, and the
-recipe-bundled `ignition` CLI live in
+Multi-host preparation runs `ignition export` on rank zero and `ignition join` on the peers.
+Operators can start these processes directly or use paired Orbit agents as described below.
+This repository provides the recipe-free `ignition-core` entry point (`pyproject.toml`);
+official model recipes, supported rank counts, and the recipe-bundled `ignition` CLI live in
 [`local-inference-lab/hyperflare-recipes`](https://github.com/local-inference-lab/hyperflare-recipes).
 Every host must run matching Flare, Ignition, and FlashInfer sources
 (`flashinfer-python` tracks `local-inference-lab/flashinfer` `main` in
@@ -206,14 +211,31 @@ Every host must run matching Flare, Ignition, and FlashInfer sources
 
 `HostRendezvous` ([`ignition/preparation/host_ranks.py`](../ignition/preparation/host_ranks.py))
 admits 2 through 16 ranks (`2..=16`); `--rendezvous` and `ignition join` require `IPv4:PORT`.
-Provision identical `[preparation] checkpoint_token_file` contents (default
-`~/.config/flare/agent.token`, mode `0600`, at least 32 random bytes, separate from Orbit
-keys) on every host for unencrypted HMAC frame authentication:
+Preparation can run directly on each host (below) or through paired Orbit agents via
+`flare orbit prepare` (which generates and distributes an ephemeral 32-byte `0600` token per
+run and overrides `[preparation] checkpoint_token_file` automatically via
+`--checkpoint-token-file`; see [Orbit](orbit.md)). For direct runs, provision identical
+`[preparation] checkpoint_token_file` contents (default `~/.config/flare/agent.token`, mode
+`0600`, at least 32 random bytes, separate from Orbit keys) on every host for unencrypted
+HMAC frame authentication:
 
 ```sh
-.venv/bin/ignition export RECIPE --ranks 4 --rendezvous 10.200.0.12:29630 --gpus 0 [--roce-ring | --roce-chain]
+.venv/bin/ignition export RECIPE --ranks 4 --rendezvous 10.200.0.12:29630 --gpus 0 [--tp 3,4] [--roce-ring | --roce-chain]
 .venv/bin/ignition join 10.200.0.12:29630 --rank R --ranks 4   # run for each peer R = 1..3
 ```
+
+When `--tp` names multiple tensor-parallel sizes (for example `--tp 3,4 --ranks 4`,
+or through `flare orbit prepare RECIPE --cluster NAME -- --tp 3,4`), rank zero requires the
+checkpoint to be cached locally, opens a
+`HostSessionRendezvous`, validates every planned deployment against the joined cluster
+GPUs up front, and runs each child size sequentially in fresh child processes on ranks
+`0..tp-1` while idle ranks remain connected without initializing CUDA. Peers stage LCM
+atoms in a peer-local temporary directory under `export_staging` (falling back to
+`core_cache` when `export_staging` is unset), transfer only atoms
+absent from rank zero's coordinator atom store over the authenticated fabric channels,
+and release their staging directory after transfer; rank zero then assembles the child
+cores into one signed multi-deployment core sharing canonical LCM weights and Engram
+shards.
 
 Key preparation constraints:
 
@@ -247,8 +269,8 @@ mutually exclusive, and ranks reject shape mismatches before route planning:
   Every rank opens direct RC queue pairs to every peer (`relays() == false`, zero CPU relay
   mailboxes), relying on ConnectX-7 NIC-level hardware hairpin (`tc flower skip_sw` `in_hw`)
   on intermediate hosts to forward non-neighbor RoCEv2 UDP/4791 packets directly in hardware.
-  `flare run` also accepts explicit `--roce-hairpin` (mutually exclusive with `--roce-proxy`)
-  so Orbit agents fail fast against pre-hairpin executables.
+  `flare run` and `flare orbit run` also accept explicit `--roce-hairpin` (mutually exclusive
+  with `--roce-proxy`) so Orbit agents fail fast against pre-hairpin executables.
 - **Host CPU proxy relay (`--roce-ring --roce-proxy` / `--roce-chain --roce-proxy`,
   `Shape::Ring` / `Shape::Chain`, `2..=16` ranks):** Connects neighboring queue pairs only
   (even on a switch) and forwards non-neighbor transfers on host CPUs—following the shorter

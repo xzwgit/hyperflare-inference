@@ -33,6 +33,38 @@ alongside autoregressive steps via `RequestScheduler::plan_unified`,
 Ignition captures mixed graphs only with `--mixed-prefill` for recipes declaring
 mixed capture.
 
+## Policy purity and anti-heuristic invariants
+
+Every Helios scheduling decision must follow from declared contract geometry,
+measured physical-program timings, and exact continuation/cohort valuation
+mirrored in `scripts/scheduling_sim/`. Keep `helios/src/scheduler/` free of
+ad-hoc policy heuristics:
+
+- **Physical padding dominance stays within one graph family:** `prune_padding`
+  eliminates only strictly larger padded shapes of the same graph kind performing
+  identical work. Never merge distinct graph kinds (such as `Prefill` and
+  `TerminalPrefill`) into one dominance family or scatter cross-kind exclusion
+  overrides across candidate enumeration, `service_rates`,
+  `PrefillCoverCatalog::solve_dp`, `IntervalPrefillPricer`, and fast paths.
+- **Exact parity across pricing solvers:** `PrefillCoverCatalog::solve_dp`, its
+  `all_constant` and `all_affine` fast paths, `PrefillCoverCatalog::build`,
+  `PrefillCoverCatalog::from_catalog_costs`, and `IntervalPrefillPricer` must
+  evaluate identical feasibility and dominance rules.
+- **No tokenizer or prompt-format magic constants in checkpoint selection:**
+  `helios/src/scheduler/checkpoints.rs` operates on declared token counts,
+  message boundaries, and measured split costs—never hardcoded token-count
+  cutoffs for chat-template headers or reasoning suffixes. Request-level anchor
+  intent (such as `preserve_message_anchor`) belongs at admission/frontend.
+- **Fix cost and discovery semantics at the root:** When an unmeasured shape
+  competes unfavorably with a measured shape or a pricing model misestimates a
+  regime, repair discovery or cost estimation uniformly and validate the change
+  through `scripts/scheduling_sim/` (`learning.py` screening and the 64-seed
+  validation catalog) rather than adding hard exclusion rules.
+- **Isolate lifecycle fixes from policy changes:** Structural state-machine
+  bugfixes (such as draining completions on errored requests) belong in their
+  own focused changes verified by lifecycle conformance (`verification/helios-lifecycle/check.py`),
+  never bundled with scheduling heuristics.
+
 ## Speculative graph coverage
 
 A speculative physical program declares four explicit extents: request capacity
@@ -158,7 +190,10 @@ bonus valuing the `K -> K + m` decode-batch throughput surplus at intrinsic
 (`coalescing_horizon_tokens`, default `64.0`, clamping each decoder's remaining
 budget and expected speculative output to the prefiller's post-prefill budget
 and configured horizon), amortized uniformly across `initial_prefill` uncached
-tokens (1x total regardless of chunking; zero when saturated or
+tokens (1x total regardless of chunking; except when the remaining prompt suffix
+is an indivisible completing tail fitting the smallest eligible prefill capacity
+with no remaining interior cut or prefill limit, where the completing launch
+receives the full unlocked surplus; zero when saturated or
 `max_new_tokens == 1`).
 
 Only excluded decoders pay linear waiting cost `c_j*(A_j*T + T^2/2)` over `T`
@@ -199,8 +234,9 @@ on partial chunks (propagated through `Init`/`Restore`/`Vision`/`Snapshot`
 lookahead). `first_output_wait_ns` is preserved across progress on (1) an armed
 interior `RetentionRole::Anchor` split and boundary snapshot when the pre-chunk
 remainder fits in one eligible prefill graph (even if anchor equals chosen
-capacity), and (2) an age-priced non-terminal `Prefill` chunk without capture
-when the admission uncached prompt fit in one eligible prefill graph; if a
+capacity), and (2) an age-priced intermediate `Prefill` or `TerminalPrefill`
+chunk without capture when the admission uncached prompt fit in one eligible
+prefill graph; if a
 `deferred_prefill` request lands `TerminalPrefill` on an interior cut before
 `prompt_tokens`, `first_output_value` credits `(end - prefix_tokens) /
 initial_prefill` while token credit stays proportional to chunk tokens.
@@ -214,8 +250,12 @@ and adaptive GPU ragged checks cohort prefixes under three orderings (total
 value, pending-token delivery value, value per target row) priced with their
 causal allocation. `prune_padding` discards physically dominated shapes for the
 same kind, cohort, prefill row, and logical prefixes (plus `D` for speculative
-and prompt work for mixed), keeping dominated candidates only in the tail for
-timing refresh.
+and prompt work for mixed), as well as strictly wider padded GPU-allocated
+ragged speculative batches when a surviving (non-dominated, ascending-batch)
+strictly tighter witness covers the active cohort (including strict superset
+cohorts) with identical `(W, D)` and `packed_token_capacity >=
+min(lane_ceilings_sum, larger.packed_token_capacity)`, keeping dominated
+candidates only in the tail for timing refresh.
 
 Prefill planning predicts checkpoint-cut work without quoting storage (estimate
 and quote selections cache separately per planning scope, reusing entries with
@@ -238,6 +278,20 @@ checkpoints/early retirement). Under active age-priced streams, prompts fitting
 the largest terminal capacity still allow non-terminal `PREFILL` chunks leaving
 more than the tail-protection window; cut budgeting uses separate non-terminal
 and terminal durations (with sibling fallback).
+
+Measured solo prefill candidates (`batch == 1`, no atomic prefill spans) that
+do not finish the current segment (up to the next checkpoint cut, conditioned
+window limit, or prompt end) are capped by `ValueRate::sequence` whenever their
+launch plus the cheapest measured cover of the remaining segment takes longer
+than the cheapest measured cover of the full segment. Sequence valuation spreads
+the whole segment's value over the sequence duration while charging decoder-age
+waiting only for the single launch duration, so padded larger graphs win when
+splitting leaves a slower tail, while launches on a cheapest cover, finishing
+launches, unmeasured or interpolated discovery candidates, packed multi-request
+prefills, mixed graphs, and active-decoder age-price knees retain their normal
+rates. The cover dynamic program respects position- and partial-fill-dependent
+`PrefillPredictor` durations as well as `TERMINAL_PREFILL` catalogs,
+`deferred_prefill`, and the tail-protection window.
 
 ## Prerequisites and completion
 
@@ -278,10 +332,10 @@ nonzero manifest values. `cost.rs` keys entries by `(kind, batch, tokens,
 drafts, prefill, packed)`—where `packed` identifies packed verification or
 packed multi-request prefill—independent of active row count (smaller captured
 producers retain actual `B/D/W/P`). Observations take max positive rank-local
-CUDA replay interval minus exposed frame-owned embedding-readiness delay
-(RAM/disk/mailbox); service charges and throughput use raw replay/wall times,
-host dispatch/polling are excluded, and missing/zero intervals neither update
-nor freshen estimates.
+CUDA replay interval minus exposed frame-owned embedding-readiness and
+grammar-readiness delay (RAM/disk/mailbox); service charges and throughput use
+raw replay/wall times, host dispatch/polling are excluded, and missing/zero
+intervals neither update nor freshen estimates.
 
 Fixed-work graphs and packed multi-request prefill graphs (`batch >= 2`) take
 the flat 9-sample rolling median (middle-pair mean for even counts `< 9`). Solo
@@ -420,21 +474,27 @@ earlier pipelined `PREFILL` chunk preserves captures armed for a chained tail
 chunk (while still releasing unconsumed captures whose fence has completed).
 `SCORED_PREFILL`, `MIXED`, `RESUME`, `VISION`, `DIFFUSION_ENCODE`,
 `DIFFUSION_DECODE`, any graph declaring `ExecutionGraph.output_bindings`, state
-ops, unknown/stale costs, grammar, copy-only proposals, host-fed pending
-tokens/committed cursors, history inputs, and phase transitions drain the
-window before replay (and graphs declaring `output_bindings` also set a
-trailing barrier so single-buffered readback storage cannot be overwritten
-before host copy completion; `DIFFUSION_DENOISE` without `output_bindings`
-pipelines and may chain a trailing barrier behind non-barrier
-`DIFFUSION_DENOISE` in the transport layer). Note that
-multi-process / cross-node `RankPeers::Processes` (`TensorParallelExecutor`)
-conservatively collapses both flags to an empty-queue drain; tail chaining
-applies to single-rank `GraphExecutor` and same-process `ThreadedExecutor`. Checkpoint cuts budget
+ops, unknown/stale costs, synchronous host-uploaded grammar constraints,
+copy-only proposals, host-fed pending tokens/committed cursors, history inputs,
+and phase transitions drain the window before replay (graphs declaring
+`ExecutionGraph.grammar_delivery = true` serve asynchronous-grammar requests at
+full speculative widths with two-frame pipelining, while `MIXED` graphs without
+`grammar_delivery` exclude asynchronous-grammar lanes; graphs declaring
+`output_bindings` also set a trailing barrier so single-buffered readback
+storage cannot be overwritten before host copy completion; `DIFFUSION_DENOISE`
+without `output_bindings` pipelines and may chain a trailing barrier behind
+non-barrier `DIFFUSION_DENOISE` in the transport layer). Tail chaining applies
+across single-rank `GraphExecutor`, same-process `ThreadedExecutor`, and
+multi-process / cross-node `RankPeers::Processes` (`TensorParallelExecutor`,
+over rank-control protocol version 11's split step barrier flags). Checkpoint
+cuts budget
 exact frontend endpoints against `checkpoint_extra_work_fraction`
 (`checkpoints.rs`, `cache_memory.rs`) using retained prefill/snapshot-copy
 durations (skipping unmeasured extras while keeping the anchor, allowing at
 most one zero-priced terminal discovery capture when snapshot-copy cost is
-unmeasured, and earning terminal budget from productive completed decode). For
+unmeasured, adding an uncharged prompt-end capture for an intra-batch
+shared-prompt fan-out leader when snapshot capacity is nonzero, and earning
+terminal budget from productive completed decode). For
 packed multi-request prefill steps, `plan_checkpoints` advances a read-only
 snapshot pool simulation (`SnapshotQuotePool`) sequentially across lanes so
 each lane quotes disjoint destinations against preceding lanes' simulated
@@ -490,7 +550,10 @@ sources and re-plan image work from the restored endpoint
 When host-backed CUDA VMM extends the KV pool beyond device VRAM
 (`device_pages < pages`, configured via `RequestScheduler::set_device_pages`),
 physical `PageId` slots `[0, device_pages)` reside in device VRAM on every rank
-and `[device_pages, pages)` reside in host-backed CUDA VMM on at least one rank.
+and `[device_pages, pages)` reside in host-backed CUDA VMM for unpinned
+`KV_PAGES` planes on at least one rank (planes marked `Sizing.pin_in_device =
+true` stay in device VRAM across all `[0, pages)` and still participate in
+page-table remapping via D2D copies during page migration).
 Active requests allocate lowest page IDs first (`BTreeSet::pop_first`), filling
 device VRAM before overflowing into host VMM.
 
@@ -521,6 +584,42 @@ concurrent decoders or mutate VRAM for rejected requests:
   ownership, pin/quiescence gating, snapshot-alias disjointness, and rollback
   conservation across demotion, promotion, and abort paths.
 
+### Reclaimed snapshot-aliased KV pages (read-side masking contract)
+
+When a snapshot shares physical backing with KV page IDs (`snapshot_pages`) and
+`release_snapshot` drops the last reference on an aliased page, Helios returns
+the page directly to `free_pages` without zeroing. Reclaimed pages therefore
+re-enter allocation carrying whatever prior row bytes (such as `0x7F`/`0xFF`
+FP8 E4M3FN NaN) occupy that backing storage, and are reused without pre-zeroing
+across GPU request allocations, `HostStore::fetch` prefix restores, and
+two-tier device↔host migrations (`GraphExecutor::migrate_kv_pages`).
+Complete-page transfers (published checkpoint migrations and full-page writes)
+overwrite all destination `plane.unit_bytes`, whereas partial GPU request
+allocations and any stored page carrying unwritten tail bytes retain prior
+bytes in slots at or past the valid token length.
+
+Correctness relies on read-side KV masking:
+- Masked KV read kernels clamp token loads to `[window_start, cache_seqlens)`
+  (or `valid_count` / `bound` for sparse indices and paged indexer gathers) and
+  replace/predicate out-of-range V, scale, and index operands with zero (never
+  multiplying an unsanitized operand by `0.0`) before MMA or reduction, so
+  `0.0 * NaN` never enters softmax or output accumulation.
+- **Support scope and compatibility:** SM120 `b12x` attention, MLA, and indexer
+  kernels enforce read-side masking once `local-inference-lab/flashinfer#444`
+  lands (head `7576cee88`, to be pinned after merge). SM103 `inkling2` TMA
+  V-tile masking remains open (`#116`), and pre-fix exported cores embed
+  unmasked kernel cubins and require re-export to obtain kernel-side masking.
+- **Verification:** `verification/helios-lifecycle/ReclaimedPageMasking.tla`
+  and `helios/src/scheduler/reclaimed_masking_lifecycle_tests.rs` verify
+  `RequestScheduler` page-ownership partitioning under unzeroed reuse and
+  read-side bounds over junk-bearing pages across snapshot release/re-alias,
+  partial/full GPU reuse, host restore, and complete-page two-tier migration.
+  `two_gpu_local_threaded_and_parallel_mask_0xff_reclaimed_kv_pages_in_place`
+  in `helios/src/execution/threaded/cuda_tests.rs` exercises a synthetic PTX
+  FP8 masked reader through Helios's real `Local`, `Threaded`, and `Parallel`
+  executors and `HostStore` with `0xFF`/`0x7F` tails left untouched in VRAM,
+  while shipping `b12x` kernels are tested in `local-inference-lab/flashinfer`.
+
 ## Policy preferences
 
 `PolicyConfig` (`helios/src/scheduler/policy.rs`), set before admission via
@@ -537,17 +636,32 @@ concurrent decoders or mutate VRAM for rejected requests:
 | `adaptation_ms` | 100 | Service-price adaptation time |
 | `estimate_ttl_ns` | 30,000,000,000 | Timing freshness interval (30 s) |
 | `adaptive_verification_alpha` | 1 | Exponent on prefix-survival estimates (`> 0`) |
-| `checkpoint_extra_work_fraction` | 0.05 | Fraction (`0..=1`) of prefill/decode time budgeted for optional checkpoint splits and copies |
+| `adaptive_verification_alpha_by_batch` | `[]` | Optional ascending `(max_batch, alpha)` schedule overriding `adaptive_verification_alpha` per physical batch |
+| `checkpoint_extra_work_fraction` | 0.05 | Fraction (`0..=1`) of prefill/decode time budgeted for optional checkpoint splits and copies (mandatory anchors and intra-batch fan-out leader prompt-end captures are uncharged) |
+| `ttft_target_ms` | 0 (`interactive`: 50) | First-token wait threshold (ms) after which an overdue prompt forces the next round (`0` disables) |
+| `ttft_max_chunk` | 0 | Maximum prefill chunk size on a TTFT-forced round (`0` allows largest prepared) |
+| `ttft_decode_interleave` | 1 | Non-forced rounds permitted between two forced rounds of one overdue prompt |
+| `ttft_order` | `oldest` | Overdue prompt tie-break: `oldest` (arrival order) or `shortest` (fewest remaining chunks, alternating back to oldest) |
+| `prefill_tail_merge` | `false` | Absorb a tiny final message tail (`<= chunk/16`, clamped 64–512 tokens) across a message-checkpoint boundary into the preceding chunk when `!preserve_message_anchor` |
+| `prefill_tail_balance` | `false` | Rebalance the penultimate chunk of a single-request non-terminal prefill across two balanced page-aligned catalog chunks when `chunk_size >= 12288` and `chunk_size < remaining < chunk_size + min(4096, chunk_size / 4)` (preserving atomic `prefill_spans`, checkpoint cuts, and interactive age-priced streams) |
+| `prefill_merge_min_rows` | 0 | Merge interior message pieces shorter than `ROWS` into the following piece when starting from the request's own checkpoint (`0` disables) |
 | `coalescing_horizon_tokens` | 64 | Output-token horizon for decode-batch coalescing bonus on queued prefills |
 
-Coefficients express throughput/cadence preferences, not latency guarantees
+Coefficients express throughput/cadence preferences, not hard latency guarantees
 (zero disables a term). `flare run` defaults to `--scheduler-policy balanced`;
 `--scheduler-policy throughput` selects both `PolicyConfig::throughput()`
 (zeroing `delivery_fairness` and `decode_age_price` while keeping token
 fairness, output-token value, and terminal terms) and
 `DiffusionPolicyConfig::throughput()` (zeroing `delivery_fairness` and
-`step_age_price`). `--scheduler-terminal-value`, `--scheduler-terminal-age-price`,
-and `--mtp-adaptive-verification-alpha` override those fields ([CLI design](cli-design.md)).
+`step_age_price`); `--scheduler-policy interactive` keeps `balanced`
+coefficients with `ttft_target_ms = 50`. All policy fields can be overridden
+via `--scheduler-*` and `--mtp-adaptive-verification-alpha`
+([CLI design](cli-design.md)). On Linux, authenticated single-device and
+local-TP deployments persist measured graph duration priors (including separate
+shallow/deep speculative context bins and prefill/mixed context slopes) under
+`~/.cache/flare/scheduler-costs` (disable explicitly via
+`--no-scheduler-cost-cache`) and restore them as stale priors across restarts so
+the scheduler avoids cold-start mispredictions.
 
 `DiffusionPolicyConfig` (`helios/src/scheduler/diffusion.rs`, mirrored by
 `DiffusionUtilityConfig` in `scripts/scheduling_sim/diffusion.py`) sets the

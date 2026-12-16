@@ -189,10 +189,11 @@ impl RequestScheduler {
                 }
             };
             if matches!(kind, GraphKind::Speculative) {
+                let spec_bin = self.active_spec_bin_for_mask(mask);
                 if self.speculative_fixed_width.is_some() {
                     let mut eligible_lanes = [(0usize, 0usize); REQUEST_LANES];
                     let mut sorted_lengths = [0usize; REQUEST_LANES];
-                    for shape in self.costs.packed_round_shapes() {
+                    for shape in self.costs.packed_round_shapes_for_bin(spec_bin) {
                         if shape.nanos == 0 {
                             continue;
                         }
@@ -255,7 +256,9 @@ impl RequestScheduler {
                 } else {
                     for &(batch, ref widths) in &self.speculative_catalog {
                         for &width in widths {
-                            if let Some(ns) = self.costs.packed_round_duration(batch, width) {
+                            if let Some(ns) =
+                                self.costs.packed_round_duration_for_bin(spec_bin, batch, width)
+                            {
                                 consider(&mut best, ns, batch, mask);
                                 consider_decode(ns, batch.min(streams));
                             }
@@ -346,7 +349,7 @@ impl RequestScheduler {
                 if work == 0 {
                     continue;
                 }
-                let first_output = start + work == request.prompt_tokens;
+                let first_output = request.prefill_emits_token(start + work);
                 let kind = self.resolve_prefill_kind_from(request, start, capacity, work, cut);
                 if terminal_only && kind == GraphKind::Prefill {
                     continue;
@@ -361,7 +364,7 @@ impl RequestScheduler {
                 }
             }
         } else {
-            let mut curve = None;
+            let mut curve: Option<(u64, Vec<f64>)> = None;
             if request.generated_tokens == 0 {
                 for &batch in self.costs.batches(GraphKind::Resume) {
                     consider(GraphKind::Resume, batch, 1, 1.0, true);
@@ -373,15 +376,18 @@ impl RequestScheduler {
                     }
                 } else {
                     for &(batch, ref widths) in &self.speculative_catalog {
+                        let alpha_bits = self.policy.alpha_for_batch(batch).to_bits();
                         for &width in widths {
                             let tokens = self.speculative_tokens(request, width);
                             if tokens > 0 {
-                                let curve = curve.get_or_insert_with(|| self.powered_curve(request, false));
+                                if curve.as_ref().is_none_or(|(bits, _)| *bits != alpha_bits) {
+                                    curve = Some((alpha_bits, self.powered_curve(request, batch, false)));
+                                }
                                 consider(
                                     GraphKind::Speculative,
                                     batch,
                                     width,
-                                    super::rounds::forecast_tokens(curve, tokens),
+                                    super::rounds::forecast_tokens(&curve.as_ref().unwrap().1, tokens),
                                     true,
                                 );
                             }
@@ -391,7 +397,7 @@ impl RequestScheduler {
             }
         }
         if !policy::terminal_cleanup(request) {
-            let mut mixed_curve = None;
+            let mut mixed_curve: Option<(u64, Vec<f64>)> = None;
             for &(batch, width, capacity) in &self.mixed_catalog {
                 let Some(predictor) = self
                     .costs
@@ -415,7 +421,7 @@ impl RequestScheduler {
                         let ns = predictor.predict(work, request.consumed_tokens);
                         if ns > 0 {
                             let per_ms = 1e6 / ns as f64;
-                            let first = start + work == request.prompt_tokens;
+                            let first = request.prefill_emits_token(start + work);
                             token_rate = token_rate.max((work as f64 + f64::from(first)) * per_ms);
                         }
                     }
@@ -430,9 +436,12 @@ impl RequestScheduler {
                         let expected = if self.speculative_widths.is_empty() {
                             1.0
                         } else {
-                            let curve = mixed_curve
-                                .get_or_insert_with(|| self.powered_curve(request, false));
-                            super::rounds::forecast_tokens(curve, tokens)
+                            let alpha_bits = self.policy.alpha_for_batch(batch).to_bits();
+                            if mixed_curve.as_ref().is_none_or(|(bits, _)| *bits != alpha_bits) {
+                                mixed_curve =
+                                    Some((alpha_bits, self.powered_curve(request, batch, false)));
+                            }
+                            super::rounds::forecast_tokens(&mixed_curve.as_ref().unwrap().1, tokens)
                         };
                         token_rate = token_rate.max(expected * per_ms);
                         delivery_rate = delivery_rate.max(per_ms);

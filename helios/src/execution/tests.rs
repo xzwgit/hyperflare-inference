@@ -166,6 +166,7 @@ pub(super) fn manifest() -> ExecutionManifest {
     ];
     let graph = GraphDescriptor { tuned_bindings: vec![], confidence_width: 0, draft_tokens: 0, packed_token_capacity: 0,
         output_bindings: vec![],
+        grammar_delivery: false,
         name: "decode4".into(),
         kind: GraphKind::Decode,
         sampling_mode: SamplingMode::General,
@@ -194,6 +195,7 @@ pub(super) fn manifest() -> ExecutionManifest {
     };
     ExecutionManifest { completion_token_capacity: 16, tuning_graphs: vec![], persistent_workers: vec![],
         engram: None,
+        grammar_delivery: None,
         collectives: None,
         async_transfers: None,
         cache: None,
@@ -207,7 +209,7 @@ pub(super) fn manifest() -> ExecutionManifest {
         graphs: vec![graph],
         async_transfer_channels: 0,
         queued_upload_module: None,
-        peer_copy_graphs: vec![],
+        peer_copy_graphs: vec![], video_outputs: Vec::new(),
     }
 }
 
@@ -1028,7 +1030,7 @@ fn packed_combined_peer_agreement_checks_the_complete_committed_vector() {
     vector.offered_drafts = 1;
     let record = CompletionRecord { generation: 1, submission_sequence: 1, consumed_tokens: 65,
         token_id: -1, status: 1, vector: Some(vector), ..Default::default() };
-    let completion = || FrameCompletion { speculative_survival: None, prompt_logprobs: None, outputs: vec![], fence: crate::cache::Fence(1), graph_index: 0,
+    let completion = || FrameCompletion { speculative_survival: None, prompt_logprobs: None, outputs: vec![], video_outputs: Vec::new(), fence: crate::cache::Fence(1), graph_index: 0,
         records: vec![record.clone(); 4].into(), timing: Default::default(), logprobs: None, proposal_confidence: None };
     for mutation in 0..5 {
         let root = completion(); let mut peer = completion();
@@ -1050,7 +1052,7 @@ fn packed_combined_peer_agreement_ignores_only_undefined_inactive_vector_payload
     let active = CompletionRecord { generation: 1, submission_sequence: 1, consumed_tokens: 65,
         token_id: -1, status: 1, vector: Some(TokenVector { verification_width: 6, tokens: vec![-1; 16], ..Default::default() }),
         ..Default::default() };
-    let mut root = FrameCompletion { speculative_survival: None, prompt_logprobs: None, outputs: vec![], fence: crate::cache::Fence(1), graph_index: 0,
+    let mut root = FrameCompletion { speculative_survival: None, prompt_logprobs: None, outputs: vec![], video_outputs: Vec::new(), fence: crate::cache::Fence(1), graph_index: 0,
         records: vec![active.clone(); 4].into(), timing: Default::default(), logprobs: None, proposal_confidence: None };
     root.records[3].status = 0;
     let mut peer_records = root.records.clone();
@@ -1064,7 +1066,7 @@ fn packed_combined_peer_agreement_ignores_only_undefined_inactive_vector_payload
         let bytes: Vec<_> = records.iter().flat_map(|r| r.fields()).flat_map(i64::to_le_bytes).collect();
         transport::decode_records(&bytes, crate::cache::Fence(1), 4, VECTOR_RECORD_FIELDS).unwrap();
     }
-    let mut peer = FrameCompletion { speculative_survival: None, prompt_logprobs: None, outputs: vec![], records: peer_records, fence: root.fence, graph_index: root.graph_index,
+    let mut peer = FrameCompletion { speculative_survival: None, prompt_logprobs: None, outputs: vec![], video_outputs: Vec::new(), records: peer_records, fence: root.fence, graph_index: root.graph_index,
         timing: Default::default(), logprobs: None, proposal_confidence: None };
     parallel::agree_speculative(&root, &peer).unwrap();
     peer.records[3].generation += 1;
@@ -1686,13 +1688,364 @@ fn output_readback_manifest_validation_checks_generic_bindings_drain_and_overlap
     changed_buf.graphs[2].output_bindings[0].buffer_name = "out_other".into();
     assert_ne!(layout_base, parallel::wire::layout(&changed_buf));
 
-    // ThreadedExecutor rejects peer output readbacks (`rank_zero_only: false`) on multi-rank cores.
-    assert!(base.has_peer_output_readbacks());
-    let threaded_err = unsafe { threaded::ThreadedExecutor::new(base.clone(), vec![base.clone()]) }
-        .err()
-        .expect("ThreadedExecutor::new must reject rank_zero_only = false output bindings");
-    assert!(
-        threaded_err.to_string().contains("rank_zero_only"),
-        "unexpected error: {threaded_err}"
+    // Bindings copied on every rank are distinct from those only rank zero copies.
+    assert_eq!(
+        base.graphs[2]
+            .all_rank_output_bindings()
+            .map(|binding| binding.buffer_name.as_str())
+            .collect::<Vec<_>>(),
+        ["out_sidecar"]
     );
+}
+
+#[test]
+fn mixed_graph_sampling_rows_and_grammar_delivery_validation_cover_decode_only_cohorts() {
+    let mut base = manifest();
+    let req_cap = base.request_capacity();
+    let commit_cap = base.completion_token_capacity;
+    let mask_words = 4;
+
+    // Mixed(B=4, W=6, prefill=64): decode-only cohorts need B * W = 24 sampling rows,
+    // not 1 + (B - 1) * W = 19.
+    let mut mixed = base.graphs[0].clone();
+    mixed.name = "mixed_b4_w6_p64".into();
+    mixed.handle = 0x7777;
+    mixed.kind = GraphKind::Mixed;
+    mixed.batch_capacity = 4;
+    mixed.token_capacity = 6;
+    mixed.draft_tokens = 0;
+    mixed.prefill_capacity = 64;
+    mixed.packed_token_capacity = 0;
+    mixed.grammar_delivery = true;
+    assert_eq!(mixed.sampling_rows(), 24);
+
+    base.buffers.push(BufferDescriptor {
+        name: "prefill_row".into(),
+        address: 0x30_0000,
+        nbytes: 4,
+        dtype: Dtype::Int32,
+        shape: vec![1],
+        strides: vec![1],
+    });
+    let prefill_row_offset = base.input_frame_bytes;
+    mixed.input_bindings.push(InputBinding {
+        buffer_name: "prefill_row".into(),
+        host_offset: prefill_row_offset,
+        nbytes: 4,
+    });
+    base.input_frame_bytes = prefill_row_offset + 8;
+    base.graphs.push(mixed);
+
+    let attach_grammar = |m: &mut ExecutionManifest, max_packed_rows: usize| {
+        let controller = crate::grammar_delivery::Controller::new_for_test(
+            crate::grammar_delivery::Descriptor {
+                mailbox_buffer: "grammar_proposal_mailbox".into(),
+                row_mask_index_buffer: "grammar_row_mask_index".into(),
+                masks_buffer: "grammar_masks".into(),
+                ready_event: "grammar_ready".into(),
+                max_packed_rows,
+                mask_words,
+                commit_token_capacity: commit_cap,
+                readiness_interval: None,
+            },
+            req_cap,
+            commit_cap,
+        )
+        .unwrap();
+        m.grammar_delivery = Some(crate::grammar_delivery::Binding {
+            controller,
+            event: 0x1234,
+        });
+        let mb_words = crate::grammar_delivery::mailbox_words(req_cap, commit_cap).unwrap();
+        m.buffers.push(BufferDescriptor {
+            name: "grammar_proposal_mailbox".into(),
+            address: 0x40_0000,
+            nbytes: mb_words * 8,
+            dtype: Dtype::Int64,
+            shape: vec![mb_words],
+            strides: vec![1],
+        });
+        m.buffers.push(BufferDescriptor {
+            name: "grammar_row_mask_index".into(),
+            address: 0x50_0000,
+            nbytes: max_packed_rows * 4,
+            dtype: Dtype::Int32,
+            shape: vec![max_packed_rows],
+            strides: vec![1],
+        });
+        m.buffers.push(BufferDescriptor {
+            name: "grammar_masks".into(),
+            address: 0x60_0000,
+            nbytes: max_packed_rows * mask_words * 4,
+            dtype: Dtype::Int32,
+            shape: vec![max_packed_rows, mask_words],
+            strides: vec![mask_words, 1],
+        });
+    };
+
+    // max_packed_rows = 19 (1 + 3 * 6) must be rejected.
+    let mut undersized = base.clone();
+    attach_grammar(&mut undersized, 19);
+    let err = undersized
+        .validate()
+        .expect_err("Mixed grammar_delivery graph must reject max_packed_rows < B * W")
+        .to_string();
+    assert!(err.contains("24"), "unexpected error: {err}");
+
+    // max_packed_rows = 24 (4 * 6) is accepted.
+    let mut sized = base;
+    attach_grammar(&mut sized, 24);
+    sized.validate().unwrap();
+}
+
+#[test]
+fn grammar_delivery_manifest_rejects_overlapping_engram_readiness_interval() {
+    use crate::engram::{Binding, Index, Plane, Shared, Table};
+
+    let make_manifest = |readiness_intervals: usize, grammar_interval: usize| {
+        let mut m = manifest();
+        let req_cap = m.request_capacity();
+        let commit_cap = m.completion_token_capacity;
+        let max_packed_rows = 8;
+        let mask_words = 4;
+        let shared = Shared::layout_fixture(
+            Index {
+                tables: vec![Table {
+                    layer: 1,
+                    planes: crate::engram::Planes::two(
+                        Plane::single(0, 0, 25600, 256),
+                        Plane::single(0, 0, 800, 8),
+                    ),
+                    partition: None,
+                    heads: 24,
+                    per_rank: false,
+                    weights: "weights".into(),
+                    scales: Some("scales".into()),
+                    hashes: "hashes".into(),
+                    event: "ready".into(),
+                    request: Some("requests".into()),
+                    prefetch: None,
+                }],
+            },
+            1,
+        );
+        m.engram = Some(Binding {
+            shared,
+            rank: 0,
+            events: vec![0x5555],
+        });
+        let controller = crate::grammar_delivery::Controller::new_for_test(
+            crate::grammar_delivery::Descriptor {
+                mailbox_buffer: "grammar_proposal_mailbox".into(),
+                row_mask_index_buffer: "grammar_row_mask_index".into(),
+                masks_buffer: "grammar_masks".into(),
+                ready_event: "grammar_ready".into(),
+                max_packed_rows,
+                mask_words,
+                commit_token_capacity: commit_cap,
+                readiness_interval: Some(grammar_interval),
+            },
+            req_cap,
+            commit_cap,
+        )
+        .unwrap();
+        m.grammar_delivery = Some(crate::grammar_delivery::Binding {
+            controller,
+            event: 0x1234,
+        });
+        let mb_words = crate::grammar_delivery::mailbox_words(req_cap, commit_cap).unwrap();
+        m.buffers.push(BufferDescriptor {
+            name: "grammar_proposal_mailbox".into(),
+            address: 0x40_0000,
+            nbytes: mb_words * 8,
+            dtype: Dtype::Int64,
+            shape: vec![mb_words],
+            strides: vec![1],
+        });
+        m.buffers.push(BufferDescriptor {
+            name: "grammar_row_mask_index".into(),
+            address: 0x50_0000,
+            nbytes: max_packed_rows * 4,
+            dtype: Dtype::Int32,
+            shape: vec![max_packed_rows],
+            strides: vec![1],
+        });
+        m.buffers.push(BufferDescriptor {
+            name: "grammar_masks".into(),
+            address: 0x60_0000,
+            nbytes: max_packed_rows * mask_words * 4,
+            dtype: Dtype::Int32,
+            shape: vec![max_packed_rows, mask_words],
+            strides: vec![mask_words, 1],
+        });
+        let cols = readiness_intervals * 3;
+        m.buffers.push(BufferDescriptor {
+            name: "readiness_timestamps".into(),
+            address: 0x70_0000,
+            nbytes: 2 * cols * 8,
+            dtype: Dtype::Int64,
+            shape: vec![2, cols],
+            strides: vec![cols, 1],
+        });
+        m
+    };
+
+    // Overlapping interval 0 (engram uses interval 0) must be rejected.
+    let err = make_manifest(2, 0)
+        .validate()
+        .expect_err("grammar readiness_interval overlapping engram must fail")
+        .to_string();
+    assert!(err.contains("engram"), "unexpected error: {err}");
+
+    // Extra unused intervals beyond engram + grammar must be rejected.
+    assert!(make_manifest(3, 1).validate().is_err());
+
+    // Interval 1 with 2 total intervals (1 engram + 1 grammar) is accepted.
+    make_manifest(2, 1).validate().unwrap();
+}
+
+#[test]
+fn video_outputs_require_rank_zero_output_binding_and_bypass_host_readback_budget() {
+    use crate::model::contract::{GraphContract, GraphOperation, OutputBinding, OutputKind};
+
+    let width = 64usize;
+    let height = 32usize;
+    let nv12_h = height * 3 / 2;
+    let frames = 8usize;
+    let video_bytes = frames * nv12_h * width;
+    let audio_samples = 8_000usize;
+    let audio_bytes = 2 * audio_samples * 4;
+
+    let mut base = manifest();
+    base.buffers.push(BufferDescriptor {
+        name: "video_nv12".into(),
+        address: 0x30_0000,
+        nbytes: video_bytes,
+        dtype: Dtype::Uint8,
+        shape: vec![1, frames, nv12_h, width],
+        strides: vec![video_bytes, nv12_h * width, width, 1],
+    });
+    base.buffers.push(BufferDescriptor {
+        name: "audio_pcm".into(),
+        address: 0x40_0000,
+        nbytes: audio_bytes,
+        dtype: Dtype::Float32,
+        shape: vec![1, 2, audio_samples],
+        strides: vec![2 * audio_samples, audio_samples, 1],
+    });
+    base.graphs.push(GraphDescriptor {
+        name: "decode_video".into(),
+        kind: GraphKind::DiffusionDecode,
+        sampling_mode: SamplingMode::General,
+        handle: 0x104,
+        batch_capacity: 1,
+        token_capacity: 64,
+        packed_token_capacity: 0,
+        prefill_capacity: 0,
+        confidence_width: 0,
+        draft_tokens: 0,
+        estimated_duration_ns: 0,
+        input_bindings: vec![
+            InputBinding {
+                buffer_name: "frame_index".into(),
+                host_offset: 0,
+                nbytes: 4,
+            },
+            InputBinding {
+                buffer_name: "submission_sequence".into(),
+                host_offset: 8,
+                nbytes: 8,
+            },
+        ],
+        tuned_bindings: vec![],
+        output_bindings: vec![
+            OutputReadback {
+                buffer_name: "video_nv12".into(),
+                rank_zero_only: true,
+            },
+            OutputReadback {
+                buffer_name: "audio_pcm".into(),
+                rank_zero_only: true,
+            },
+        ],
+        grammar_delivery: false,
+    });
+
+    let mut contract = crate::model::testing::metadata();
+    contract.graphs.push(GraphContract {
+        graph: "decode_video".into(),
+        kind: GraphOperation::DiffusionDecode,
+        inputs: vec![],
+        state: vec![],
+        state_rows_per_request: 1,
+        draft_cursor: None,
+        embedding_tables: vec![],
+        pending_token: None,
+        tuned_bindings: vec![],
+        outputs: vec![
+            OutputBinding {
+                buffer: "video_nv12".into(),
+                kind: OutputKind::VideoNv12U8,
+                rate_hz: 24,
+                default_variant: true,
+            },
+            OutputBinding {
+                buffer: "audio_pcm".into(),
+                kind: OutputKind::AudioPcmF32,
+                rate_hz: 24_000,
+                default_variant: false,
+            },
+        ],
+    });
+
+    // Valid rank_zero_only binding binds cleanly and excludes NV12 bytes from pinned readback.
+    let mut valid = base.clone();
+    valid.bind_video_outputs(&contract).unwrap();
+    valid.validate().unwrap();
+    assert_eq!(valid.video_outputs.len(), 1);
+    assert_eq!(valid.max_output_readback_bytes(true).unwrap(), audio_bytes);
+    assert_eq!(valid.max_output_readback_bytes(false).unwrap(), 0);
+
+    // rank_zero_only = false must be rejected by both bind_video_outputs and validate().
+    let mut not_rank_zero = base.clone();
+    not_rank_zero.graphs.last_mut().unwrap().output_bindings[0].rank_zero_only = false;
+    assert!(not_rank_zero.bind_video_outputs(&contract).is_err());
+
+    let mut tampered = valid.clone();
+    tampered.graphs.last_mut().unwrap().output_bindings[0].rank_zero_only = false;
+    assert!(tampered.validate().is_err());
+
+    // Missing output_bindings entry must be rejected by both bind_video_outputs and validate().
+    let mut missing = base.clone();
+    missing.graphs.last_mut().unwrap().output_bindings.remove(0);
+    assert!(missing.bind_video_outputs(&contract).is_err());
+
+    let mut tampered_missing = valid.clone();
+    tampered_missing.graphs.last_mut().unwrap().output_bindings.remove(0);
+    assert!(tampered_missing.validate().is_err());
+
+    // batch_capacity != 1 must be rejected by both bind_video_outputs and validate().
+    let mut batched = base.clone();
+    batched.graphs.last_mut().unwrap().batch_capacity = 2;
+    if let Some(buf) = batched.buffers.iter_mut().find(|b| b.name == "video_nv12") {
+        buf.shape[0] = 2;
+        buf.nbytes *= 2;
+    }
+    if let Some(buf) = batched.buffers.iter_mut().find(|b| b.name == "audio_pcm") {
+        buf.shape[0] = 2;
+        buf.nbytes *= 2;
+    }
+    assert!(batched.bind_video_outputs(&contract).is_err());
+
+    let mut tampered_batch = valid.clone();
+    tampered_batch.graphs.last_mut().unwrap().batch_capacity = 2;
+    if let Some(buf) = tampered_batch.buffers.iter_mut().find(|b| b.name == "video_nv12") {
+        buf.shape[0] = 2;
+        buf.nbytes *= 2;
+    }
+    if let Some(buf) = tampered_batch.buffers.iter_mut().find(|b| b.name == "audio_pcm") {
+        buf.shape[0] = 2;
+        buf.nbytes *= 2;
+    }
+    assert!(tampered_batch.validate().is_err());
 }

@@ -7,7 +7,7 @@
 //! Persistent WebSocket transport for `GET /v1/responses` with connection-local
 //! continuation state (`previous_response_id`) dropped on disconnect.
 
-use super::{HttpState, admit_generation, http, inference, protocol::Protocol};
+use super::{HttpState, admit_generation_with_wake, http, inference, protocol::Protocol};
 use crate::frontend::RenderedPrefix;
 use axum::{
     extract::{
@@ -203,7 +203,7 @@ async fn serve_socket(state: Arc<HttpState>, mut socket: WebSocket, local_max_by
                     &mut shutdown,
                     &mut local_cache,
                     local_max_bytes,
-                    text.as_bytes(),
+                    text.into(),
                 )
                 .await
                 {
@@ -241,9 +241,9 @@ async fn handle_text_frame(
     shutdown: &mut watch::Receiver<bool>,
     local_cache: &mut Option<Arc<CachedResponse>>,
     local_max_bytes: usize,
-    raw_bytes: &[u8],
+    raw_bytes: axum::body::Bytes,
 ) -> bool {
-    let parsed: Value = match serde_json::from_slice(raw_bytes) {
+    let parsed: Value = match serde_json::from_slice(&raw_bytes) {
         Ok(value) => value,
         Err(error) => {
             return send_ws_error(
@@ -304,12 +304,19 @@ async fn handle_text_frame(
         )
         .await;
     }
-    let ingress = match admit_generation(state) {
+    let ingress = match admit_generation_with_wake(state).await {
         Ok(permit) => permit,
         Err((status, message)) => {
             return send_ws_error(socket, status, Protocol::Responses.error(status, message)).await;
         }
     };
+    struct TouchActivityOnDrop<'a>(&'a HttpState);
+    impl Drop for TouchActivityOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.touch_activity();
+        }
+    }
+    let _activity_guard = TouchActivityOnDrop(state);
     state.runtime.metrics().http_requests[Protocol::Responses.request_metric(false)]
         .fetch_add(1, Ordering::Relaxed);
     let mut first_response = state.first_response.observe(Instant::now());
@@ -318,7 +325,7 @@ async fn handle_text_frame(
         state.clone(),
         Protocol::Responses,
         http::StartMode::WebSocket,
-        raw_bytes.to_vec(),
+        raw_bytes,
         "identity".into(),
         ingress,
         local_cache.clone(),

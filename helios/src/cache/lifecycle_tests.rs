@@ -77,6 +77,7 @@ impl Fixture {
                                 pins: node.pins,
                                 accessed: node.accessed,
                                 role: node.role,
+                                preserve_boundary: node.preserve_boundary,
                                 reused: node.reused,
                                 prefill_ns: node.prefill_ns,
                                 snapshot_backing_pages: node.snapshot_backing_pages,
@@ -97,6 +98,7 @@ impl Fixture {
                 unready_checkpoints: cache.unready_checkpoints,
                 tail_pages: cache.tail_pages,
                 ready_tail_pages: cache.ready_tail_pages,
+                pinned_tail_pages: cache.pinned_tail_pages,
                 direct_pinned_checkpoints: cache.direct_pinned_checkpoints,
                 inflation_l: cache.inflation_l,
             },
@@ -423,6 +425,8 @@ impl Fixture {
             self.cache.nodes.values().any(|node| node.direct_pins != 0),
             "has_pins drifted from direct_pins"
         );
+        let stats = self.cache.stats();
+        assert_eq!(stats.owned_pages, self.cache.owned_pages.len());
     }
 
     fn assert_rejections_transactional(&self) {

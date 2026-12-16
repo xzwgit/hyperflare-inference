@@ -86,6 +86,7 @@ impl NativeResources {
                             rank_zero_only: binding.rank_zero_only,
                         })
                         .collect(),
+                    grammar_delivery: g.grammar_delivery,
                     input_bindings: g
                         .input_bindings
                         .iter()
@@ -223,6 +224,7 @@ impl NativeResources {
             collectives: None,
             async_transfers,
             engram: None,
+            grammar_delivery: self.grammar_delivery.clone(),
             cache: self.cache.clone(),
             offload: None,
             abi_version: execution.abi_version,
@@ -238,6 +240,7 @@ impl NativeResources {
                 .find(|(name, _)| name == crate::queued_copy::MODULE_NAME)
                 .map(|(_, handle)| *handle as usize),
             peer_copy_graphs,
+            video_outputs: Vec::new(),
         };
         manifest.validate()?;
         Ok(manifest)

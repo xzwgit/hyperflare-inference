@@ -22,14 +22,15 @@ DEFAULT_PATH = Path("~/.config/flare/config.toml")
 _SECTIONS = {
     "publishing": {"signing_key": str, "namespace": str, "official_source": str},
     "server": {"host": str, "port": int, "api_key": str, "advertise": bool, "thinking_token_budget": int,
-               "scheduler_checkpoint_extra_work_fraction": (int, float)},
+               "scheduler_checkpoint_extra_work_fraction": (int, float),
+               "sleep_on_idle": str, "sleep_on_idle_level": str, "wake_on_request": bool},
     "defaults": {"model": str, "max_concurrency": int},
     "memory": {"reserve": str, "pool_vram": str, "pool_ram": str, "kv_cache_extend": str},
-    "preparation": {"compile_workers": int, "autotune_effort": str, "checkpoint_token_file": str},
+    "preparation": {"compile_workers": int, "autotune_effort": str, "checkpoint_token_file": str, "checkout": str},
     "prefix_cache": {"memory": str, "disk_limit": str, "drain_on_shutdown": str, "max_age": str,
                      "compression": str, "background_batch_bytes": str},
     "paths": {"hub_cache": str, "kernel_cache": str, "core_cache": str, "export_staging": str,
-              "prefix_cache": str, "cuda": str},
+              "prefix_cache": str, "video_dir": str, "cuda": str},
     "roce": {"devices": list, "traffic_class": int},
 }
 # A host opens at most this many RoCE devices (`roce_fabric::MAX_DEVICES` in Helios).
@@ -41,6 +42,9 @@ _BUILT_IN = {
     "server.advertise": True,
     "server.thinking_token_budget": None,
     "server.scheduler_checkpoint_extra_work_fraction": 0.05,
+    "server.sleep_on_idle": "off",
+    "server.sleep_on_idle_level": "auto",
+    "server.wake_on_request": False,
     "memory.reserve": "0",
     "memory.pool_vram": "",
     "memory.pool_ram": "",
@@ -48,6 +52,7 @@ _BUILT_IN = {
     "preparation.compile_workers": 0,
     "preparation.autotune_effort": "default",
     "preparation.checkpoint_token_file": "~/.config/flare/agent.token",
+    "preparation.checkout": "",
     "prefix_cache.memory": "", "prefix_cache.disk_limit": "", "prefix_cache.drain_on_shutdown": "", "prefix_cache.max_age": "off",
     "prefix_cache.compression": "off",
     "prefix_cache.background_batch_bytes": "",
@@ -55,6 +60,7 @@ _BUILT_IN = {
     "paths.core_cache": "~/.cache/flare/cores",
     "paths.export_staging": "",
     "paths.prefix_cache": "",
+    "paths.video_dir": "~/.cache/flare/videos",
     "paths.cuda": "",
     "roce.devices": (),
     "roce.traffic_class": 0,
@@ -200,6 +206,23 @@ class Configuration:
                 raise UsageError(f"{path}: {key} in [{section}] must be {name}")
             if key == "scheduler_checkpoint_extra_work_fraction" and not (0 <= value <= 1 and math.isfinite(value)):
                 raise UsageError(f"{path}: {key} in [{section}] must be finite and between zero and one")
+            if key == "sleep_on_idle":
+                text = value.strip()
+                if text in ("", "off"):
+                    continue
+                match = re.fullmatch(r"([0-9.eE+\-]+)(s|m|h)?", text)
+                try:
+                    raw = float(match[1]) if match else float("nan")
+                    seconds = raw * {None: 1, "s": 1, "m": 60, "h": 3600}[match[2]] if match else float("nan")
+                except ValueError:
+                    raw = float("nan")
+                    seconds = float("nan")
+                if not (math.isfinite(raw) and raw > 0 and math.isfinite(seconds) and 1 <= seconds < 2**63 and seconds.is_integer()):
+                    raise UsageError(
+                        f"{path}: sleep_on_idle in [{section}] must be off or a positive whole-second duration of at least 1s (such as 5m or 300s)"
+                    )
+            if key == "sleep_on_idle_level" and value.strip().lower() not in ("", "auto", "1", "2"):
+                raise UsageError(f"{path}: sleep_on_idle_level in [{section}] must be 1, 2, or auto")
             if key in ("drain_on_shutdown", "max_age"):
                 text = value.strip()
                 if text in (("", "on", "off", "0") if key == "drain_on_shutdown" else ("", "off")):

@@ -117,19 +117,19 @@ struct DecodedImageRequest {
     core_parameters: CoreParameters,
 }
 
-struct RawImagePayload {
-    bytes: Vec<u8>,
-    content_type: Option<String>,
+pub(super) struct RawImagePayload {
+    pub(super) bytes: Vec<u8>,
+    pub(super) content_type: Option<String>,
 }
 
-fn unix_timestamp_secs() -> u64 {
+pub(super) fn unix_timestamp_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
 }
 
-fn os_random_seed() -> u64 {
+pub(super) fn os_random_seed() -> u64 {
     #[cfg(target_os = "linux")]
     {
         let mut bytes = [0u8; 8];
@@ -252,7 +252,7 @@ fn parse_optional_f32(object: &Map<String, Value>, field: &str) -> Result<Option
     Ok(Some(narrowed))
 }
 
-fn resolve_diffusion_core_parameters(
+pub(super) fn resolve_diffusion_core_parameters(
     contract: &PreparedContract,
     object: &Map<String, Value>,
 ) -> Result<CoreParameters> {
@@ -692,7 +692,7 @@ fn encode_image_b64(
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
-async fn read_request_body(
+pub(super) async fn read_request_body(
     body: axum::body::Body,
     limit: usize,
 ) -> std::result::Result<axum::body::Bytes, (StatusCode, String)> {
@@ -728,14 +728,14 @@ async fn read_request_body(
     }
 }
 
-fn with_request_id(mut response: Response, id: &str) -> Response {
+pub(super) fn with_request_id(mut response: Response, id: &str) -> Response {
     if let Ok(value) = id.parse() {
         response.headers_mut().insert("x-request-id", value);
     }
     response
 }
 
-fn rejection(state: &HttpState, id: &str, stage: &str, failure: Error) -> Response {
+pub(super) fn rejection(state: &HttpState, id: &str, stage: &str, failure: Error) -> Response {
     if state.log_to_stderr {
         http::log_failure(id, stage, &failure);
     }
@@ -924,7 +924,7 @@ pub(super) async fn generate(
     }
 }
 
-fn sniff_image_encoding(bytes: &[u8], content_type: Option<&str>) -> Option<ImageEncoding> {
+pub(super) fn sniff_image_encoding(bytes: &[u8], content_type: Option<&str>) -> Option<ImageEncoding> {
     if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
         return Some(ImageEncoding::Png);
     }
@@ -953,7 +953,7 @@ fn sniff_image_encoding(bytes: &[u8], content_type: Option<&str>) -> Option<Imag
     }
 }
 
-fn decode_raw_image(processor: &ImageProcessor, payload: &RawImagePayload) -> Result<RgbImage> {
+pub(super) fn decode_raw_image(processor: &ImageProcessor, payload: &RawImagePayload) -> Result<RgbImage> {
     if payload.bytes.is_empty() {
         return Err(Error::admission(
             AdmissionError::Image,
@@ -1041,7 +1041,7 @@ fn decode_base64_image_string(raw: &str, max_encoded_bytes: usize) -> Result<Raw
     })
 }
 
-fn parse_json_image_entry(value: &Value, max_encoded_bytes: usize) -> Result<RawImagePayload> {
+pub(super) fn parse_json_image_entry(value: &Value, max_encoded_bytes: usize) -> Result<RawImagePayload> {
     match value {
         Value::String(s) => decode_base64_image_string(s, max_encoded_bytes),
         Value::Object(obj) => {
@@ -1401,7 +1401,7 @@ fn fit_single_image_patches(
     })
 }
 
-fn fit_images_to_diffusion_budget(
+pub(super) fn fit_images_to_diffusion_budget(
     processor: &ImageProcessor,
     images: &[RgbImage],
     max_patch_cap: usize,
@@ -1439,24 +1439,20 @@ fn fit_images_to_diffusion_budget(
     let final_dims = if total_tokens(&target_dims).is_some_and(|t| t <= available_image_tokens) {
         target_dims
     } else {
-        let min_scale = target_dims
-            .iter()
-            .map(|&(w, h)| 1.0 / (w.min(h).max(1) as f64))
-            .fold(0.0f64, f64::max)
-            .min(1.0);
         let scale_all = |s: f64| -> Vec<(usize, usize)> {
             target_dims
                 .iter()
                 .map(|&(w, h)| scaled_preserving_aspect(w, h, s))
                 .collect()
         };
+        // Each image clamps its own scale so larger images can keep shrinking.
+        let mut lo = 0.0;
+        let mut hi = 1.0f64;
         let mut best: Option<Vec<(usize, usize)>> = None;
-        let min_dims = scale_all(min_scale);
+        let min_dims = scale_all(lo);
         if total_tokens(&min_dims).is_some_and(|t| t <= available_image_tokens) {
             best = Some(min_dims);
         }
-        let mut lo = min_scale;
-        let mut hi = 1.0f64;
         for _ in 0..32 {
             let mid = 0.5 * (lo + hi);
             let cand = scale_all(mid);
@@ -1491,7 +1487,7 @@ fn fit_images_to_diffusion_budget(
         .collect()
 }
 
-fn render_edit_prompt(
+pub(super) fn render_edit_prompt(
     frontend: &Frontend,
     image_count: usize,
     text: &str,
@@ -1917,6 +1913,18 @@ async fn json_response(
                             (idx, encode_image_b64(&image, output_format, output_compression))
                         }));
                     }
+                    Some(DiffusionEvent::CompletedVideo(_)) => {
+                        drop(active);
+                        return rejection(
+                            state,
+                            &id,
+                            "generation",
+                            Error::execution(
+                                ExecutionError::Completion,
+                                "image generation received unexpected video output",
+                            ),
+                        );
+                    }
                     Some(DiffusionEvent::Error(err)) => {
                         drop(active);
                         return rejection(state, &id, "generation", err);
@@ -2047,6 +2055,19 @@ fn stream_response(
                             break;
                         }
                     }
+                }
+                Some(DiffusionEvent::CompletedVideo(_)) => {
+                    let err = Error::execution(
+                        ExecutionError::Completion,
+                        "image generation received unexpected video output",
+                    );
+                    let payload = Protocol::Chat.failure(&err);
+                    yield Ok(
+                        SseEvent::default()
+                            .event("error")
+                            .data(payload.to_string()),
+                    );
+                    break;
                 }
                 Some(DiffusionEvent::Error(err)) => {
                     let payload = Protocol::Chat.failure(&err);
@@ -2255,6 +2276,7 @@ mod tests {
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            videos: None,
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -2263,8 +2285,13 @@ mod tests {
             generated: Default::default(),
             accepting: Mutex::new(true),
             sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2861,6 +2888,8 @@ mod tests {
             ("mtp_adaptive_verification_alpha", json!(0.25)),
             ("scheduler_terminal_value", json!(1.0)),
             ("scheduler_checkpoint_extra_work_fraction", json!(0.1)),
+            ("sleep_on_idle_seconds", json!(60)),
+            ("wake_on_request", json!(true)),
         ] {
             let mut bad = base_config.clone();
             bad[key] = val;
@@ -2872,6 +2901,9 @@ mod tests {
                 "{key}: {err}"
             );
         }
+        let mut wake_false = base_config.clone();
+        wake_false["wake_on_request"] = json!(false);
+        assert!(crate::server::Bootstrap::load(&wake_false.to_string(), &manifest).is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2888,6 +2920,7 @@ mod tests {
             image_editing: false,
             preview_images: false,
             iteration_bounds: None,
+            video_outputs: Vec::new(),
             image_outputs: variants
                 .iter()
                 .enumerate()
@@ -3188,6 +3221,7 @@ mod tests {
             }
             let handle = manifest.graphs.len() + 1;
             manifest.graphs.push(GraphDescriptor {
+                grammar_delivery: false,
                 name: name.into(),
                 kind,
                 sampling_mode: SamplingMode::General,
@@ -3725,11 +3759,13 @@ mod tests {
                 speculative_survival: None,
                 proposal_confidence: None,
                 outputs,
+                video_outputs: Vec::new(),
                 timing: crate::execution::ExecutionTiming {
                     gpu_ns,
                     wall_ns: dur_ns,
                     queued: false,
                     readiness: None,
+                    grammar_wait_ns: None,
                 },
             }))
         }
@@ -3804,9 +3840,9 @@ mod tests {
             stop_sequences: Vec::new(),
             stop_strings: Vec::new(),
             grammar: None,
-            grammar_reasoning: None,
             tml_guard: None,
             ignore_eos: false,
+            cache_salt: None,
             logprobs: false,
             logprob_token_ids: Vec::new(),
             prompt_logprobs: false,
@@ -3873,6 +3909,7 @@ mod tests {
                         break;
                     }
                     DiffusionEvent::Error(err) => panic!("diffusion generation failed: {err}"),
+                    DiffusionEvent::CompletedVideo(_) => panic!("unexpected video completion"),
                 }
             }
             assert_eq!(steps, vec![1, 2, 3]);
@@ -3954,6 +3991,7 @@ mod tests {
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            videos: None,
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -3962,8 +4000,13 @@ mod tests {
             generated: Default::default(),
             accepting: Mutex::new(true),
             sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4188,6 +4231,7 @@ mod tests {
             max_images: 4,
             patches_per_feature: 4,
             patch_capacities: vec![64],
+            patch_features: 0,
         };
         config.contract.frontend.image_preparation = Some(ImagePreparationKind::Qwen);
         config.contract.frontend.image_layout = Some(ImageLayoutKind::Qwen);
@@ -4361,6 +4405,7 @@ mod tests {
             });
         }
         manifest.graphs.push(GraphDescriptor {
+            grammar_delivery: false,
             name: "vision_64".into(),
             kind: GraphKind::Vision,
             sampling_mode: SamplingMode::General,
@@ -4483,6 +4528,7 @@ mod tests {
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            videos: None,
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -4491,8 +4537,13 @@ mod tests {
             generated: Default::default(),
             accepting: Mutex::new(true),
             sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4799,6 +4850,7 @@ mod tests {
             max_images: 4,
             patches_per_feature: 4,
             patch_capacities: vec![64],
+            patch_features: 0,
         };
         config.contract.frontend.image_preparation = Some(ImagePreparationKind::Qwen);
         config.contract.frontend.image_layout = Some(ImageLayoutKind::Qwen);
@@ -4963,6 +5015,7 @@ mod tests {
             });
         }
         manifest.graphs.push(GraphDescriptor {
+            grammar_delivery: false,
             name: "vision_64".into(),
             kind: GraphKind::Vision,
             sampling_mode: SamplingMode::General,
@@ -5017,6 +5070,7 @@ mod tests {
         let decode_32x16_ibs = manifest.graphs[decode_template_idx].input_bindings.clone();
         let decode_32x16_inputs = config.contract.graphs[decode_template_idx].inputs.clone();
         manifest.graphs.push(GraphDescriptor {
+            grammar_delivery: false,
             name: "diffusion_decode_32x16".into(),
             kind: GraphKind::DiffusionDecode,
             sampling_mode: SamplingMode::General,
@@ -5158,6 +5212,7 @@ mod tests {
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            videos: None,
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -5166,8 +5221,13 @@ mod tests {
             generated: Default::default(),
             accepting: Mutex::new(true),
             sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
         });
         let app = router(state, &[], 4 * 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5587,6 +5647,7 @@ mod tests {
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            videos: None,
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -5595,8 +5656,13 @@ mod tests {
             generated: Default::default(),
             accepting: Mutex::new(true),
             sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
         });
         let app = router(state, &[], 4 * 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5909,6 +5975,7 @@ mod tests {
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            videos: None,
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -5917,8 +5984,13 @@ mod tests {
             generated: Default::default(),
             accepting: Mutex::new(true),
             sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6080,6 +6152,7 @@ mod tests {
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            videos: None,
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -6088,8 +6161,13 @@ mod tests {
             generated: Default::default(),
             accepting: Mutex::new(true),
             sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6223,6 +6301,40 @@ mod tests {
     }
 
     #[test]
+    fn edit_canvas_can_shrink_after_palette_reaches_its_minimum_size() {
+        use crate::frontend::images::{ImageLimits, ImageSettings, QwenImageSettings};
+
+        let processor = ImageProcessor::load(
+            ImageSettings::Qwen(QwenImageSettings {
+                min_pixels: 1024,
+                max_pixels: 65_536,
+                position_side: 48,
+                image_token_id: 200,
+                video_token_id: 201,
+            }),
+            ImageLimits {
+                patches_per_feature: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let images = [
+            RgbImage::new(256, 256, pattern_rgb(256, 256, 1)).unwrap(),
+            RgbImage::new(2, 2, pattern_rgb(2, 2, 2)).unwrap(),
+        ];
+
+        // At half scale the palette is one pixel, but the canvas still needs 16 tokens.
+        let fitted = fit_images_to_diffusion_budget(&processor, &images, 256, 10, 128).unwrap();
+        let processed = processor.process(&fitted).unwrap();
+        assert_eq!(processed.geometry[0].tokens, 9);
+        assert_eq!(processed.geometry[1].tokens, 1);
+        assert!(matches!(
+            fit_images_to_diffusion_budget(&processor, &images, 256, 1, 128),
+            Err(Error::Admission(AdmissionError::Context(_)))
+        ));
+    }
+
+    #[test]
     fn extreme_aspect_ratio_image_downscales_within_200_limit() {
         use crate::frontend::images::{
             ImageLimits, ImageProcessor, ImageSettings, QwenImageSettings,
@@ -6233,6 +6345,7 @@ mod tests {
             max_images: 4,
             patches_per_feature: 4,
             patch_capacities: vec![64],
+            patch_features: 0,
         };
         let processor = ImageProcessor::load(
             ImageSettings::Qwen(QwenImageSettings {
@@ -6437,6 +6550,7 @@ mod tests {
             run: crate::server::run_id(),
             ids: Default::default(),
             api_key: None,
+            videos: None,
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -6445,8 +6559,13 @@ mod tests {
             generated: Default::default(),
             accepting: Mutex::new(true),
             sleep_paused_admission: AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6577,6 +6696,499 @@ mod tests {
             StatusCode::OK,
             "{}",
             String::from_utf8_lossy(&img_after_bytes)
+        );
+
+        serving.abort();
+        let shutdown = runtime.close();
+        assert!(shutdown.drained);
+        assert!(shutdown.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn pure_diffusion_http_sleep_drains_active_generation_and_resumes_after_wake() {
+        use crate::execution::{SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        struct MockPureDiffusionSleep {
+            status: Mutex<SleepStatus>,
+        }
+        impl SleepController for MockPureDiffusionSleep {
+            fn validate(&self, _level: SleepLevel) -> Result<()> {
+                Ok(())
+            }
+            fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+                let host_backup_bytes = if level == SleepLevel::Level1 { 1 << 30 } else { 0 };
+                let outcome = SleepOutcome {
+                    level: level.as_u8(),
+                    reclaimed_bytes: 2 << 30,
+                    kept_mapped_bytes: 1 << 20,
+                    host_backup_bytes,
+                };
+                *self.status.lock().unwrap() = SleepStatus {
+                    is_sleeping: true,
+                    level: Some(level.as_u8()),
+                    reclaimed_bytes: outcome.reclaimed_bytes,
+                    kept_mapped_bytes: outcome.kept_mapped_bytes,
+                    host_backup_bytes: outcome.host_backup_bytes,
+                };
+                Ok(outcome)
+            }
+            fn wake(&self) -> Result<WakeOutcome> {
+                *self.status.lock().unwrap() = SleepStatus::default();
+                Ok(WakeOutcome {
+                    restored_bytes: 2 << 30,
+                })
+            }
+            fn status(&self) -> SleepStatus {
+                *self.status.lock().unwrap()
+            }
+        }
+
+        let (manifest, config) = test_diffusion_manifest_and_config(Vec::new());
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_exec = recorded.clone();
+        let denoise_gate = Arc::new(AtomicBool::new(false));
+        let denoise_gate_exec = denoise_gate.clone();
+        let exec_manifest = manifest.clone();
+
+        let runtime = Arc::new(
+            DiffusionRuntime::start_with_executor(
+                &manifest,
+                config,
+                8,
+                32,
+                DiffusionPolicyConfig::default(),
+                move || {
+                    let mut exec =
+                        MockDiffusionExecutor::new(exec_manifest, Arc::new(pattern_rgb));
+                    exec.recorded = recorded_exec;
+                    exec.hold_gates
+                        .insert(GraphKind::DiffusionDenoise, denoise_gate_exec);
+                    Ok(exec)
+                },
+            )
+            .unwrap(),
+        );
+        runtime.attach_sleep_controller(Arc::new(MockPureDiffusionSleep {
+            status: Mutex::new(SleepStatus::default()),
+        }));
+
+        let frontend = Arc::new(raw_text_frontend());
+        let response_model = runtime.config().model_id.clone();
+        let capabilities = Arc::new(runtime.capabilities().clone());
+        let state = Arc::new(HttpState {
+            first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
+            log_to_stderr: false,
+            runtime: ServingRuntime::Diffusion(runtime.clone()),
+            capabilities,
+            frontend,
+            images: None,
+            frontend_slots: Arc::new(Semaphore::new(2)),
+            ingress_slots: Arc::new(Semaphore::new(8)),
+            max_body_bytes: 1024 * 1024,
+            frontend_capacity: 2,
+            ingress_capacity: 8,
+            run: crate::server::run_id(),
+            ids: Default::default(),
+            api_key: None,
+            videos: None,
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model,
+            started: Instant::now(),
+            generated: Default::default(),
+            accepting: Mutex::new(true),
+            sleep_paused_admission: AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+            shutdown_tx: watch::channel(false).0,
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router(state.clone(), &[], 1024 * 1024);
+        let serving = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (health_status, _, health_bytes) = send_json(addr, "GET", "/health", None).await;
+        assert_eq!(health_status, StatusCode::OK);
+        let health_json: Value = serde_json::from_slice(&health_bytes).unwrap();
+        assert_eq!(health_json["status"], "ok");
+
+        // Start an image generation that blocks inside DiffusionDenoise.
+        let active_img = tokio::spawn(async move {
+            send_json(
+                addr,
+                "POST",
+                "/v1/images/generations",
+                Some(json!({
+                    "prompt": "aurora",
+                    "size": "16x16",
+                    "num_inference_steps": 2,
+                    "seed": 11
+                })),
+            )
+            .await
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.kind == GraphKind::DiffusionDenoise)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.kind == GraphKind::DiffusionDenoise));
+
+        // Issue POST /v1/sleep while DiffusionDenoise is held in flight.
+        let sleep_req = tokio::spawn(async move {
+            send_json(addr, "POST", "/v1/sleep", Some(json!({ "level": 1 }))).await
+        });
+
+        // Wait until sleep pauses HTTP admission so new image requests get HTTP 503.
+        let pause_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < pause_deadline {
+            if !*state.accepting.lock().unwrap() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!*state.accepting.lock().unwrap());
+        assert!(!runtime.sleep_status().is_sleeping);
+        let (paused_status, _, _) = send_json(
+            addr,
+            "POST",
+            "/v1/images/generations",
+            Some(json!({ "prompt": "blocked", "size": "16x16" })),
+        )
+        .await;
+        assert_eq!(paused_status, StatusCode::SERVICE_UNAVAILABLE);
+
+        // Release held DiffusionDenoise so active generation finishes and sleep completes.
+        denoise_gate.store(true, Ordering::Release);
+        let (img_status, _, img_bytes) = active_img.await.unwrap();
+        assert_eq!(
+            img_status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&img_bytes)
+        );
+        let (sleep_status, _, sleep_bytes) = sleep_req.await.unwrap();
+        assert_eq!(
+            sleep_status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&sleep_bytes)
+        );
+        let sleep_json: Value = serde_json::from_slice(&sleep_bytes).unwrap();
+        assert_eq!(sleep_json["is_sleeping"], true);
+        assert_eq!(sleep_json["level"], 1);
+        assert_eq!(sleep_json["reclaimed_bytes"], 2u64 << 30);
+        assert_eq!(sleep_json["evicted_checkpoints"], 0);
+        assert_eq!(sleep_json["evicted_pages"], 0);
+
+        // GET /v1/sleep and GET /health reflect sleeping state; POST /v1/cache/reset stays 400.
+        let (status_code, _, status_bytes) = send_json(addr, "GET", "/v1/sleep", None).await;
+        assert_eq!(status_code, StatusCode::OK);
+        let status_json: Value = serde_json::from_slice(&status_bytes).unwrap();
+        assert_eq!(status_json["is_sleeping"], true);
+        assert_eq!(status_json["level"], 1);
+
+        let (health_sleep_status, _, health_sleep_bytes) =
+            send_json(addr, "GET", "/health", None).await;
+        assert_eq!(health_sleep_status, StatusCode::OK);
+        let health_sleep_json: Value = serde_json::from_slice(&health_sleep_bytes).unwrap();
+        assert_eq!(health_sleep_json["status"], "sleeping");
+        assert_eq!(health_sleep_json["level"], 1);
+
+        let (reset_status, _, _) = send_json(addr, "POST", "/v1/cache/reset", None).await;
+        assert_eq!(reset_status, StatusCode::BAD_REQUEST);
+
+        // Downgrade Level 1 -> Level 2 works; Level 2 -> Level 1 returns 400.
+        let (l2_status, _, l2_bytes) =
+            send_json(addr, "POST", "/v1/sleep", Some(json!({ "level": 2 }))).await;
+        assert_eq!(l2_status, StatusCode::OK);
+        let l2_json: Value = serde_json::from_slice(&l2_bytes).unwrap();
+        assert_eq!(l2_json["level"], 2);
+        let (l1_status, _, _) =
+            send_json(addr, "POST", "/v1/sleep", Some(json!({ "level": 1 }))).await;
+        assert_eq!(l1_status, StatusCode::BAD_REQUEST);
+
+        // Wake up and verify normal image generation resumes.
+        let (wake_status, _, wake_bytes) = send_json(addr, "POST", "/v1/wake_up", None).await;
+        assert_eq!(
+            wake_status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&wake_bytes)
+        );
+        let wake_json: Value = serde_json::from_slice(&wake_bytes).unwrap();
+        assert_eq!(wake_json["is_sleeping"], false);
+        assert_eq!(wake_json["restored_bytes"], 2u64 << 30);
+
+        let (after_status, _, after_bytes) = send_json(
+            addr,
+            "POST",
+            "/v1/images/generations",
+            Some(json!({
+                "prompt": "sunrise",
+                "size": "16x16",
+                "num_inference_steps": 2,
+                "seed": 22
+            })),
+        )
+        .await;
+        assert_eq!(
+            after_status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&after_bytes)
+        );
+
+        serving.abort();
+        let shutdown = runtime.close();
+        assert!(shutdown.drained);
+        assert!(shutdown.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn pure_diffusion_http_sleep_drain_timeout_restores_admission() {
+        use crate::execution::{SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        struct NoopSleep;
+        impl SleepController for NoopSleep {
+            fn validate(&self, _level: SleepLevel) -> Result<()> {
+                Ok(())
+            }
+            fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+                Ok(SleepOutcome {
+                    level: level.as_u8(),
+                    reclaimed_bytes: 0,
+                    kept_mapped_bytes: 0,
+                    host_backup_bytes: 0,
+                })
+            }
+            fn wake(&self) -> Result<WakeOutcome> {
+                Ok(WakeOutcome { restored_bytes: 0 })
+            }
+            fn status(&self) -> SleepStatus {
+                SleepStatus::default()
+            }
+        }
+
+        let (manifest, config) = test_diffusion_manifest_and_config(Vec::new());
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_exec = recorded.clone();
+        let denoise_gate = Arc::new(AtomicBool::new(false));
+        let denoise_gate_exec = denoise_gate.clone();
+        let exec_manifest = manifest.clone();
+
+        let runtime = Arc::new(
+            DiffusionRuntime::start_with_executor(
+                &manifest,
+                config,
+                8,
+                32,
+                DiffusionPolicyConfig::default(),
+                move || {
+                    let mut exec =
+                        MockDiffusionExecutor::new(exec_manifest, Arc::new(pattern_rgb));
+                    exec.recorded = recorded_exec;
+                    exec.hold_gates
+                        .insert(GraphKind::DiffusionDenoise, denoise_gate_exec);
+                    Ok(exec)
+                },
+            )
+            .unwrap(),
+        );
+        runtime.attach_sleep_controller(Arc::new(NoopSleep));
+
+        let frontend = Arc::new(raw_text_frontend());
+        let response_model = runtime.config().model_id.clone();
+        let capabilities = Arc::new(runtime.capabilities().clone());
+        let state = Arc::new(HttpState {
+            first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
+            log_to_stderr: false,
+            runtime: ServingRuntime::Diffusion(runtime.clone()),
+            capabilities,
+            frontend,
+            images: None,
+            frontend_slots: Arc::new(Semaphore::new(2)),
+            ingress_slots: Arc::new(Semaphore::new(8)),
+            max_body_bytes: 1024 * 1024,
+            frontend_capacity: 2,
+            ingress_capacity: 8,
+            run: crate::server::run_id(),
+            ids: Default::default(),
+            api_key: None,
+            videos: None,
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model,
+            started: Instant::now(),
+            generated: Default::default(),
+            accepting: Mutex::new(true),
+            sleep_paused_admission: AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+            shutdown_tx: watch::channel(false).0,
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router(state, &[], 1024 * 1024);
+        let serving = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let active_img = tokio::spawn(async move {
+            send_json(
+                addr,
+                "POST",
+                "/v1/images/generations",
+                Some(json!({
+                    "prompt": "held",
+                    "size": "16x16",
+                    "num_inference_steps": 2,
+                    "seed": 17
+                })),
+            )
+            .await
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.kind == GraphKind::DiffusionDenoise)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Sleep with a short 1s timeout hits 409 Conflict while DiffusionDenoise is held.
+        let (sleep_status, _, _) = send_json(
+            addr,
+            "POST",
+            "/v1/sleep?level=1&timeout_seconds=1",
+            None,
+        )
+        .await;
+        assert_eq!(sleep_status, StatusCode::CONFLICT);
+        assert!(!runtime.sleep_status().is_sleeping);
+
+        // Release gate -> original request finishes AND admission was restored for new requests.
+        denoise_gate.store(true, Ordering::Release);
+        let (orig_status, _, _) = active_img.await.unwrap();
+        assert_eq!(orig_status, StatusCode::OK);
+
+        let (next_status, _, next_bytes) = send_json(
+            addr,
+            "POST",
+            "/v1/images/generations",
+            Some(json!({
+                "prompt": "after-timeout",
+                "size": "16x16",
+                "num_inference_steps": 2,
+                "seed": 18
+            })),
+        )
+        .await;
+        assert_eq!(
+            next_status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&next_bytes)
+        );
+
+        // Hold a direct runtime.generate(...) request with HTTP ingress empty so
+        // POST /v1/sleep passes wait_for_ingress_drain and times out inside
+        // DiffusionRuntime::sleep(...), exercising AdmissionPauseGuard::reopen()
+        // end-to-end through HTTP.
+        recorded.lock().unwrap().clear();
+        denoise_gate.store(false, Ordering::Release);
+        let direct_req = crate::server::diffusion_runtime::DiffusionRequest {
+            prompt_tokens: vec![1, 2, 3],
+            prompt_positions: Vec::new(),
+            vision_token_indices: Vec::new(),
+            vision_images: Vec::new(),
+            resolution_index: 0,
+            total_steps: 2,
+            seed: 19,
+            core_parameters: std::collections::BTreeMap::new(),
+        };
+        let mut direct_gens = runtime.generate(vec![direct_req]).unwrap();
+        let direct_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < direct_deadline {
+            if recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.kind == GraphKind::DiffusionDenoise)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (rt_sleep_status, _, _) =
+            send_json(addr, "POST", "/v1/sleep?level=1&timeout_seconds=1", None).await;
+        assert_eq!(rt_sleep_status, StatusCode::CONFLICT);
+        assert!(!runtime.sleep_status().is_sleeping);
+        assert!(runtime.healthy());
+
+        denoise_gate.store(true, Ordering::Release);
+        let mut direct_done = false;
+        while let Some(ev) = direct_gens[0].events.recv().await {
+            if matches!(
+                ev,
+                crate::server::diffusion_runtime::DiffusionEvent::Completed(_)
+            ) {
+                direct_done = true;
+                break;
+            }
+        }
+        assert!(direct_done);
+
+        let (post_rt_status, _, post_rt_bytes) = send_json(
+            addr,
+            "POST",
+            "/v1/images/generations",
+            Some(json!({
+                "prompt": "after-runtime-timeout",
+                "size": "16x16",
+                "num_inference_steps": 2,
+                "seed": 20
+            })),
+        )
+        .await;
+        assert_eq!(
+            post_rt_status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&post_rt_bytes)
         );
 
         serving.abort();

@@ -60,9 +60,13 @@ values must be reserved. Two fields require strict structural validation:
 
 - `vision` (`VisionCapacity` / `VisionCapabilities`) must decode non-null:
   text-only cores encode explicit zeros (`feature_slots`, `features_per_request`,
-  `max_images`, `patches_per_feature` equal to `0` and empty `patch_capacities`),
-  and absent/null `vision` fails with `invalid type: null, expected struct
-  VisionCapabilities`.
+  `max_images`, `patches_per_feature`, and `patch_features` equal to `0` and
+  empty `patch_capacities`), and absent/null `vision` fails with
+  `invalid type: null, expected struct VisionCapabilities`. For `Bracketed`
+  vision cores, `patch_features` declares the per-patch float width (`0`
+  inherits the legacy width `1176`; nonzero values must be a positive multiple
+  of 3 and match the loaded image processor and captured `vision_pixel_values`
+  row stride).
 - Every graph contract's `embedding_tables` indices are checked against the
   core's embedding-table catalog length; cores without embedding-table resources
   require empty `embedding_tables` on every graph, and out-of-range entries fail
@@ -159,8 +163,9 @@ single-buffered bulk readback outputs:
 - **Bulk readback outputs** (`IMAGE_RGB_U8 = 1` with `uint8 [B, H, W, 3]`,
   `IMAGE_RGBA_U8 = 2` with `uint8 [B, H, W, 4]`, `IMAGE_PREVIEW_RGB_U8 = 3`
   with `uint8 [B, Hp, Wp, 3]`, `VIDEO_RGB_U8 = 4` with `uint8 [B, T, H, W, 3]`
-  and positive `rate_hz`, and `AUDIO_PCM_F32 = 5` with `float32 [B, C, S]` and
-  positive `rate_hz`)
+  and positive `rate_hz`, `AUDIO_PCM_F32 = 5` with `float32 [B, C, S]` and
+  positive `rate_hz`, and `VIDEO_NV12_U8 = 9` with `uint8 [B, T, H * 3 / 2, W]`,
+  even `W` and `H`, BT.709 limited-range NV12, and positive `rate_hz` FPS)
   require a 1:1 match with `ExecutionGraph.output_bindings` on the same graph,
   match their registered `Execution.buffers` geometry (`shape[0] ==
   batch_capacity`, contiguous `nbytes`), and allow at most one
@@ -169,20 +174,23 @@ single-buffered bulk readback outputs:
 `CoreCapabilities::from_contract` (`helios/src/model/capabilities.rs`) derives
 input modalities (`text` from `PROMPT_TOKEN` / `PROMPT_AND_PENDING_TOKEN`,
 `image` from `vision` capacity or `IMAGE_TENSOR`), output modalities (`text`,
-`image`, `video`, `audio`), image-editing support (`vision.enabled()` paired
-with a `DIFFUSION_ENCODE` graph binding `IMAGE_FEATURE_SLOT` or `IMAGE_TENSOR`),
-logprob support, image output variants (reading `(width, height)` from each
-output buffer's `[B, H, W, C]` shape and latent `patch_tokens` from the graph's
-`token_capacity`), and `iteration_bounds` from the validated contract and
-manifest. Cores whose graphs all omit `GraphContract.outputs` retain backward
-compatibility by deriving `text` from `vocabulary > 0` with text-forward graphs
-and logprob support from registered `completion_logprobs` / `prompt_logprobs`
-buffers; cores that declare any `GraphContract.outputs` entry derive every
-output capability solely from those bindings. Discovery endpoints
-(`/v1/models`, `/v1/model/info`, `/api/show`), mDNS `protocols`
-advertisement, and HTTP route admission consume `CoreCapabilities` directly.
-Serving routes for `IMAGE_PREVIEW_RGB_U8`, `VIDEO_RGB_U8`, and
-`AUDIO_PCM_F32` are designed, not implemented.
+`image`, `video`, `audio`), image-editing / image-to-video support
+(`vision.enabled()` paired with a `DIFFUSION_ENCODE` graph binding
+`IMAGE_FEATURE_SLOT` or `IMAGE_TENSOR`), logprob support, image output variants
+(reading `(width, height)` from each output buffer's `[B, H, W, C]` shape and
+latent `patch_tokens` from the graph's `token_capacity`), video output variants
+(reading `(width, height, frames, fps)` from each `VIDEO_NV12_U8` output and
+pairing any co-emitted `AUDIO_PCM_F32` binding on the same `DIFFUSION_DECODE`
+graph), and `iteration_bounds` from the validated contract and manifest. Cores
+whose graphs all omit `GraphContract.outputs` retain backward compatibility by
+deriving `text` from `vocabulary > 0` with text-forward graphs and logprob
+support from registered `completion_logprobs` / `prompt_logprobs` buffers;
+cores that declare any `GraphContract.outputs` entry derive every output
+capability solely from those bindings. Discovery endpoints (`/v1/models`,
+`/v1/model/info`, `/api/show`), mDNS `protocols` advertisement, and HTTP route
+admission consume `CoreCapabilities` directly. Serving routes for
+`IMAGE_PREVIEW_RGB_U8`, `VIDEO_RGB_U8`, and standalone `AUDIO_PCM_F32` (without
+a co-emitted `VIDEO_NV12_U8` track) are designed, not implemented.
 
 ### Iterative diffusion and omni graphs
 
@@ -196,9 +204,9 @@ text-forward graphs (with positive `vocabulary`, paged KV storage,
 `sampling_defaults`, and `TEXT_TOKENS` output bindings) and the three diffusion
 graph operations in one `PreparedContract` and `ExecutionManifest`. Diffusion
 graphs may bind `DIFFUSION_STEP_INDEX` (`44`), `DIFFUSION_STEP_COUNT` (`45`),
-`IMAGE_WIDTH` (`46`), and `IMAGE_HEIGHT` (`47`), plus named FP32
-`CORE_PARAMETER` inputs (such as guidance scale). `DIFFUSION_ENCODE` binds one
-conditioning sequence (`PROMPT_TOKEN`, `QUERY_LENGTH`, and optional
+`IMAGE_WIDTH` (`46`), `IMAGE_HEIGHT` (`47`), and `VIDEO_FRAMES` (`48`), plus
+named FP32 `CORE_PARAMETER` inputs (such as guidance scale). `DIFFUSION_ENCODE`
+binds one conditioning sequence (`PROMPT_TOKEN`, `QUERY_LENGTH`, and optional
 `PROMPT_POSITION` (`10`), `IMAGE_FEATURE_INDEX` (`11`), and `IMAGE_FEATURE_SLOT`
 (`38`) to read encoded image features produced by `GraphOperation::VISION`
 graphs into the shared vision feature arena; the scheduler releases each
@@ -210,11 +218,20 @@ require a single conditioning pass, and undistilled classifier-free guidance
 inside the prepared `DIFFUSION_ENCODE` graph rather than extending the runtime
 ABI with CFG-only negative inputs. Each `DIFFUSION_DECODE` graph sets
 `token_capacity` to its latent `patch_tokens` matching the corresponding
-`DIFFUSION_DENOISE` graph and declares an `IMAGE_RGB_U8` or `IMAGE_RGBA_U8`
-`OutputBinding` paired with an `OutputReadback` on `ExecutionGraph.output_bindings`. All stochastic
-noise generation, schedule arithmetic, classifier-free guidance, sampler
-updates, and RGB uint8 conversion execute inside captured CUDA graphs. In the
-execution transport, `DIFFUSION_DECODE` (and any other graph declaring
+`DIFFUSION_DENOISE` graph and declares either an image output (`IMAGE_RGB_U8`
+or `IMAGE_RGBA_U8`) or a video output (`VIDEO_NV12_U8`, optionally paired with
+a co-emitted `AUDIO_PCM_F32` buffer on the same decode graph) as
+`OutputBinding` entries matched 1:1 by `ExecutionGraph.output_bindings`. All
+stochastic noise generation, schedule arithmetic, classifier-free guidance,
+sampler updates, and RGB or BT.709 limited-range NV12 uint8 conversion execute
+inside captured CUDA graphs. For `VIDEO_NV12_U8` (`rank_zero_only = true`),
+the rank-0 executor skips pinned host readback allocation, probes NVENC
+H.264/NV12 support at startup, reserves 256 MiB of transient VRAM headroom
+during core sizing, and encodes frames directly from GPU memory via a per-clip
+NVENC session (`tinymp4`) before releasing the decode graph fence; co-emitted
+`AUDIO_PCM_F32` rides the standard pinned host readback path and is muxed into
+a fast-start MP4 alongside the encoded H.264 stream. In the execution
+transport, `DIFFUSION_DECODE` (and any other graph declaring
 `ExecutionGraph.output_bindings`) drains the shared submission queue before
 launching and blocks follow-on frames until its readback fence completes, while
 `DIFFUSION_DENOISE` graphs without `output_bindings` pipeline and may chain a
@@ -252,9 +269,13 @@ Execution.max_active.next_power_of_two()`, `draft_capacity` in
 The terminal completion reports offers, accepted drafts, and emitted tokens,
 validated against lane ceilings and `P` before advancing state. Compatible
 decode, speculative, and barrier-free non-terminal prefill graphs may occupy
-both frames; grammar constraints, host-fed pending tokens, history inputs,
-unknown/stale costs, checkpoint/logprobs barriers, and phase transitions require
-completion feedback. String and token-sequence host stops do not disable
+both frames; synchronous host-uploaded grammar constraints, host-fed pending
+tokens, history inputs, unknown/stale costs, checkpoint/logprobs barriers, and
+phase transitions require completion feedback. Cores declaring
+`Execution.grammar_delivery` evaluate conditional grammar masks asynchronously
+mid-graph across draft prefixes, keeping two-frame pipelining and full
+speculative widths active on participating graphs without a host feedback
+barrier. String and token-sequence host stops do not disable
 two-frame pipelining or force width one (a matched stop retires any in-flight
 frame without leaking output or publishing a checkpoint). Cancellation keeps
 slots, pages, mailboxes, scratch, and owners through the terminal fence. Engram
@@ -342,6 +363,15 @@ a trailing generation header and rejecting continuation), and the TML encoder
 (deciding from control token IDs and tokenizing request text as ordinary) record
 no ordinary ranges. Image layout data declares feature IDs and atomic spans;
 layout code produces positions, mappings, and vision tensors for generic packing.
+For `Bracketed` vision cores, server bootstrap and `Server::start` verify
+`image_preparation` parity, check `patch_features` and `patches_per_feature`,
+require `frontend.image_tokens` (using its pairwise-distinct `feature_token`,
+`span.start_token`, and `span.end_token` directly when `span` is declared, and
+requiring a processor with envelope token strings only when `span` is absent),
+require `image_tokens.span` whenever graphs bind `ImageLeftContext` or
+`ImageRightContext`, bound the maximum image envelope (`max_image_tokens + 2`)
+against `prefill_chunk_size` and `span.max_tokens`, and verify/cache any
+processor-declared envelope token strings against the loaded tokenizer IDs.
 
 Recipient-header reasoning uses `<|start|>assistant to=RECIPIENT<|message|>`
 frames (`self` = reasoning; `commentary`/`user` = visible content; tool

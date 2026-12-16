@@ -129,14 +129,47 @@ impl DiffusionGraphEntry {
     }
 }
 
-/// Output image geometry, channel count (`3` for RGB8, `4` for RGBA8), and latent patch-token
-/// count derived from a `DiffusionDecode` port.
+/// Media kind carried by a prepared `DiffusionDecode` output variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffusionOutputKind {
+    Image { channels: u8 },
+    Video { frames: u32, fps: u32, has_audio: bool },
+}
+
+/// Output geometry and latent patch-token count derived from a `DiffusionDecode` port.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiffusionResolution {
     pub width: u32,
     pub height: u32,
-    pub channels: u8,
     pub patch_tokens: u64,
+    pub output_kind: DiffusionOutputKind,
+}
+
+impl DiffusionResolution {
+    pub const fn is_video(self) -> bool {
+        matches!(self.output_kind, DiffusionOutputKind::Video { .. })
+    }
+
+    pub const fn channels(self) -> u8 {
+        match self.output_kind {
+            DiffusionOutputKind::Image { channels } => channels,
+            DiffusionOutputKind::Video { .. } => 0,
+        }
+    }
+
+    pub const fn frames(self) -> u32 {
+        match self.output_kind {
+            DiffusionOutputKind::Image { .. } => 1,
+            DiffusionOutputKind::Video { frames, .. } => frames,
+        }
+    }
+
+    pub const fn fps(self) -> u32 {
+        match self.output_kind {
+            DiffusionOutputKind::Image { .. } => 0,
+            DiffusionOutputKind::Video { fps, .. } => fps,
+        }
+    }
 }
 
 /// Validated diffusion graph catalog enumerated from an `ExecutionManifest`
@@ -148,10 +181,13 @@ pub struct DiffusionCatalog {
     pub state_rows_per_request: usize,
     pub resolutions: Vec<DiffusionResolution>,
     pub output_buffers: Vec<String>,
+    pub audio_outputs: Vec<Option<crate::model::AudioOutputSpec>>,
+    pub image_variant_count: usize,
     pub min_steps: u32,
     pub max_steps: u32,
     pub default_steps: u32,
     pub default_resolution: usize,
+    pub default_video_resolution: Option<usize>,
     pub encode_graphs: Vec<DiffusionGraphEntry>,
     pub denoise_graphs: Vec<DiffusionGraphEntry>,
     pub decode_graphs: Vec<DiffusionGraphEntry>,
@@ -177,25 +213,39 @@ impl DiffusionCatalog {
         if state_rows < manifest.max_active || state_rows > REQUEST_LANES {
             return Err("diffusion catalog state_rows must cover max_active within 1..=64".into());
         }
-        if capabilities.image_outputs.is_empty() {
-            return Err("diffusion catalog declares no image output variants".into());
+        if capabilities.image_outputs.is_empty() && capabilities.video_outputs.is_empty() {
+            return Err(
+                "diffusion catalog declares no image or video output variants".into(),
+            );
         }
 
+        let image_variant_count = capabilities.image_outputs.len();
+        let default_video_resolution = capabilities
+            .default_video_output_index()
+            .map(|idx| image_variant_count + idx);
         let default_resolution = capabilities
             .default_image_output_index()
-            .ok_or("diffusion catalog lacks a default image output")?;
-        let mut resolutions = Vec::with_capacity(capabilities.image_outputs.len());
-        let mut output_buffers = Vec::with_capacity(capabilities.image_outputs.len());
-        let mut seen_resolutions = HashSet::with_capacity(capabilities.image_outputs.len());
+            .or(default_video_resolution)
+            .ok_or("diffusion catalog lacks a default output variant")?;
+
+        let total_variants = image_variant_count + capabilities.video_outputs.len();
+        let mut resolutions = Vec::with_capacity(total_variants);
+        let mut output_buffers = Vec::with_capacity(total_variants);
+        let mut audio_outputs = Vec::with_capacity(total_variants);
+        let mut decode_graph_to_variant = std::collections::HashMap::with_capacity(total_variants);
+
+        let mut seen_image_resolutions = HashSet::with_capacity(image_variant_count);
         for variant in &capabilities.image_outputs {
             let descriptor = manifest
                 .graphs
                 .get(variant.graph_index)
                 .ok_or("image output variant references an unknown graph index")?;
             if descriptor.kind != GraphKind::DiffusionDecode {
-                return Err("diffusion catalog image outputs must belong to diffusion_decode graphs".into());
+                return Err(
+                    "diffusion catalog image outputs must belong to diffusion_decode graphs".into(),
+                );
             }
-            if !seen_resolutions.insert((variant.width, variant.height)) {
+            if !seen_image_resolutions.insert((variant.width, variant.height)) {
                 return Err(format!(
                     "duplicate diffusion image resolution {}x{}",
                     variant.width, variant.height
@@ -212,13 +262,47 @@ impl DiffusionCatalog {
                     .into());
                 }
             };
+            let res_idx = resolutions.len();
+            if decode_graph_to_variant.insert(variant.graph_index, res_idx).is_some() {
+                return Err("diffusion_decode graph declares multiple primary output variants".into());
+            }
             resolutions.push(DiffusionResolution {
                 width: variant.width,
                 height: variant.height,
-                channels,
                 patch_tokens: variant.patch_tokens,
+                output_kind: DiffusionOutputKind::Image { channels },
             });
             output_buffers.push(variant.buffer.clone());
+            audio_outputs.push(None);
+        }
+
+        capabilities.validate_unique_video_variants(manifest)?;
+        for variant in &capabilities.video_outputs {
+            let descriptor = manifest
+                .graphs
+                .get(variant.graph_index)
+                .ok_or("video output variant references an unknown graph index")?;
+            if descriptor.kind != GraphKind::DiffusionDecode {
+                return Err(
+                    "diffusion catalog video outputs must belong to diffusion_decode graphs".into(),
+                );
+            }
+            let res_idx = resolutions.len();
+            if decode_graph_to_variant.insert(variant.graph_index, res_idx).is_some() {
+                return Err("diffusion_decode graph declares multiple primary output variants".into());
+            }
+            resolutions.push(DiffusionResolution {
+                width: variant.width,
+                height: variant.height,
+                patch_tokens: variant.patch_tokens,
+                output_kind: DiffusionOutputKind::Video {
+                    frames: variant.frames,
+                    fps: variant.fps,
+                    has_audio: variant.audio.is_some(),
+                },
+            });
+            output_buffers.push(variant.buffer.clone());
+            audio_outputs.push(variant.audio.clone());
         }
 
         let mut encode_graphs = Vec::new();
@@ -298,17 +382,16 @@ impl DiffusionCatalog {
                     if graph.batch_capacity != 1 {
                         return Err("diffusion_decode graphs require batch_capacity == 1".into());
                     }
-                    let res_idx = capabilities
-                        .image_outputs
-                        .iter()
-                        .position(|variant| variant.graph_index == graph_index)
+                    let res_idx = decode_graph_to_variant
+                        .get(&graph_index)
+                        .copied()
                         .ok_or_else(|| {
                             format!(
-                                "diffusion_decode graph {} lacks an image output binding",
+                                "diffusion_decode graph {} lacks an image or video output binding",
                                 graph.name
                             )
                         })?;
-                    let variant = &capabilities.image_outputs[res_idx];
+                    let res = resolutions[res_idx];
                     let profile = u32::try_from(res_idx)
                         .map_err(|_| "resolution index exceeds u32")?;
                     DiffusionGraphEntry {
@@ -317,8 +400,8 @@ impl DiffusionCatalog {
                         profile,
                         batch_capacity: graph.batch_capacity,
                         token_capacity: graph.token_capacity,
-                        output_width: variant.width,
-                        output_height: variant.height,
+                        output_width: res.width,
+                        output_height: res.height,
                         has_output_bindings: !graph.output_bindings.is_empty(),
                     }
                 }
@@ -386,10 +469,13 @@ impl DiffusionCatalog {
             state_rows_per_request,
             resolutions,
             output_buffers,
+            audio_outputs,
+            image_variant_count,
             min_steps: bounds.min_steps,
             max_steps: bounds.max_steps,
             default_steps: bounds.default_steps,
             default_resolution,
+            default_video_resolution,
             encode_graphs,
             denoise_graphs,
             decode_graphs,
@@ -427,6 +513,17 @@ impl DiffusionCatalog {
 
     pub fn output_buffer(&self, resolution_index: usize) -> Option<&str> {
         self.output_buffers.get(resolution_index).map(String::as_str)
+    }
+
+    pub fn audio_output(
+        &self,
+        resolution_index: usize,
+    ) -> Option<&crate::model::AudioOutputSpec> {
+        self.audio_outputs.get(resolution_index).and_then(Option::as_ref)
+    }
+
+    pub fn has_video_variants(&self) -> bool {
+        self.default_video_resolution.is_some()
     }
 
     pub fn max_prompt_tokens(&self) -> usize {
@@ -779,6 +876,7 @@ impl RequestScheduler {
             draft_pages_per_request: 0,
             vision,
             completion_inputs: Vec::new(),
+            async_grammar_graphs: vec![],
             speculative_allocations: Vec::new(),
             core_parameters: Vec::new(),
         };
@@ -802,6 +900,10 @@ impl RequestScheduler {
             page_snapshot_refs: Vec::new(),
             freeable_prefix_scratch: std::cell::RefCell::new(Vec::new()),
             projection_scratch: std::cell::RefCell::new(cache_memory::ProjectionScratch::default()),
+            rounds_scratch: std::cell::RefCell::new(rounds::RoundsScratch::default()),
+            visited_checkpoints_scratch: std::cell::RefCell::new(std::collections::HashSet::new()),
+            prefix_topology_epoch: 0,
+            cached_shared_pages: std::cell::Cell::new((u64::MAX, 0)),
             retired: Vec::new(),
             submissions: BTreeMap::new(),
             completed: Fence(0),
@@ -836,6 +938,8 @@ impl RequestScheduler {
             compacted_ancestors: HashMap::new(),
             pinned_eviction_pressure: false,
             admissions: 0,
+            ttft_interleave: 0,
+            ttft_owe_oldest: false,
         })
     }
 
@@ -2911,6 +3015,7 @@ mod tests {
             wall_ns: ns,
             queued,
             readiness: None,
+            grammar_wait_ns: None,
         }
     }
 
@@ -2931,6 +3036,7 @@ mod tests {
         };
 
         let mut graphs = vec![GraphDescriptor {
+            grammar_delivery: false,
             name: "encode_b1_512".into(),
             kind: GraphKind::DiffusionEncode,
             sampling_mode: SamplingMode::General,
@@ -2967,6 +3073,7 @@ mod tests {
                 for &batch in denoise_batches {
                     let name = format!("denoise_p{patch_tokens}_b{batch}");
                     graphs.push(GraphDescriptor {
+                        grammar_delivery: false,
                         name: name.clone(),
                         kind: GraphKind::DiffusionDenoise,
                         sampling_mode: SamplingMode::General,
@@ -3013,6 +3120,7 @@ mod tests {
             next_addr += nbytes.next_multiple_of(4096);
             let name = format!("decode_{width}x{height}");
             graphs.push(GraphDescriptor {
+                grammar_delivery: false,
                 name: name.clone(),
                 kind: GraphKind::DiffusionDecode,
                 sampling_mode: SamplingMode::General,
@@ -3081,6 +3189,7 @@ mod tests {
             }),
         };
         let manifest = ExecutionManifest {
+            grammar_delivery: None,
             engram: None,
             collectives: None,
             async_transfers: None,
@@ -3096,7 +3205,7 @@ mod tests {
             queued_upload_module: None,
             buffers,
             graphs,
-            peer_copy_graphs: vec![],
+            peer_copy_graphs: vec![], video_outputs: Vec::new(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
         };
@@ -4211,6 +4320,7 @@ mod lifecycle_tests {
         let rgb_bytes = 512 * 512 * 3;
         let graphs = vec![
             GraphDescriptor {
+                grammar_delivery: false,
                 name: "encode_b1".into(),
                 kind: GraphKind::DiffusionEncode,
                 sampling_mode: SamplingMode::General,
@@ -4227,6 +4337,7 @@ mod lifecycle_tests {
                 tuned_bindings: vec![],
             },
             GraphDescriptor {
+                grammar_delivery: false,
                 name: "denoise_b1".into(),
                 kind: GraphKind::DiffusionDenoise,
                 sampling_mode: SamplingMode::General,
@@ -4243,6 +4354,7 @@ mod lifecycle_tests {
                 tuned_bindings: vec![],
             },
             GraphDescriptor {
+                grammar_delivery: false,
                 name: "denoise_b2".into(),
                 kind: GraphKind::DiffusionDenoise,
                 sampling_mode: SamplingMode::General,
@@ -4259,6 +4371,7 @@ mod lifecycle_tests {
                 tuned_bindings: vec![],
             },
             GraphDescriptor {
+                grammar_delivery: false,
                 name: "decode_b1".into(),
                 kind: GraphKind::DiffusionDecode,
                 sampling_mode: SamplingMode::General,
@@ -4364,6 +4477,7 @@ mod lifecycle_tests {
             }),
         };
         let manifest = ExecutionManifest {
+            grammar_delivery: None,
             engram: None,
             collectives: None,
             async_transfers: None,
@@ -4386,7 +4500,7 @@ mod lifecycle_tests {
                 strides: vec![rgb_bytes, 512 * 3, 3, 1],
             }],
             graphs,
-            peer_copy_graphs: vec![],
+            peer_copy_graphs: vec![], video_outputs: Vec::new(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
         };
@@ -4959,6 +5073,7 @@ mod omni_tests {
             wall_ns: ns,
             queued,
             readiness: None,
+            grammar_wait_ns: None,
         }
     }
 
@@ -4983,6 +5098,7 @@ mod omni_tests {
             draft_pages_per_request: 0,
             vision: VisionCapabilities::disabled(),
             completion_inputs: Vec::new(),
+            async_grammar_graphs: vec![],
             speculative_allocations: Vec::new(),
             core_parameters: Vec::new(),
         };
@@ -4999,6 +5115,7 @@ mod omni_tests {
                 (GraphKind::Decode, 4 * MS),
             ] {
                 graphs.push(GraphDescriptor {
+                    grammar_delivery: false,
                     name: format!("{kind:?}_{batch}"),
                     kind,
                     batch_capacity: batch,
@@ -5017,6 +5134,7 @@ mod omni_tests {
             }
         }
         graphs.push(GraphDescriptor {
+            grammar_delivery: false,
             name: "prefill_64".into(),
             kind: GraphKind::Prefill,
             batch_capacity: 1,
@@ -5468,6 +5586,7 @@ mod omni_tests {
             draft_pages_per_request: 0,
             vision: VisionCapabilities::disabled(),
             completion_inputs: Vec::new(),
+            async_grammar_graphs: vec![],
             speculative_allocations: Vec::new(),
             core_parameters: Vec::new(),
         };
@@ -5513,6 +5632,7 @@ mod omni_tests {
             max_images: 4,
             patches_per_feature: 4,
             patch_capacities: vec![32, 64],
+            patch_features: 0,
         };
         let capabilities = SchedulerCapabilities {
             page_tokens: 16,
@@ -5522,6 +5642,7 @@ mod omni_tests {
             draft_pages_per_request: 0,
             vision: vision.clone(),
             completion_inputs: Vec::new(),
+            async_grammar_graphs: vec![],
             speculative_allocations: Vec::new(),
             core_parameters: Vec::new(),
         };
@@ -5529,6 +5650,7 @@ mod omni_tests {
         let rgb_bytes = 512 * 512 * 3;
         let manifest_graphs = vec![
             GraphDescriptor {
+                grammar_delivery: false,
                 name: "encode_b1_512".into(),
                 kind: GraphKind::DiffusionEncode,
                 sampling_mode: SamplingMode::General,
@@ -5545,6 +5667,7 @@ mod omni_tests {
                 tuned_bindings: vec![],
             },
             GraphDescriptor {
+                grammar_delivery: false,
                 name: "denoise_p1024_b1".into(),
                 kind: GraphKind::DiffusionDenoise,
                 sampling_mode: SamplingMode::General,
@@ -5561,6 +5684,7 @@ mod omni_tests {
                 tuned_bindings: vec![],
             },
             GraphDescriptor {
+                grammar_delivery: false,
                 name: "decode_512x512".into(),
                 kind: GraphKind::DiffusionDecode,
                 sampling_mode: SamplingMode::General,
@@ -5580,6 +5704,7 @@ mod omni_tests {
                 tuned_bindings: vec![],
             },
             GraphDescriptor {
+                grammar_delivery: false,
                 name: "vision_64".into(),
                 kind: GraphKind::Vision,
                 sampling_mode: SamplingMode::General,
@@ -5596,6 +5721,7 @@ mod omni_tests {
                 tuned_bindings: vec![],
             },
             GraphDescriptor {
+                grammar_delivery: false,
                 name: "vision_32".into(),
                 kind: GraphKind::Vision,
                 sampling_mode: SamplingMode::General,
@@ -5718,6 +5844,7 @@ mod omni_tests {
             }),
         };
         let manifest = ExecutionManifest {
+            grammar_delivery: None,
             abi_version: crate::execution::ABI_VERSION,
             device: 0,
             context: 1,
@@ -5735,7 +5862,7 @@ mod omni_tests {
                 strides: vec![rgb_bytes, 512 * 3, 3, 1],
             }],
             graphs: manifest_graphs,
-            peer_copy_graphs: vec![],
+            peer_copy_graphs: vec![], video_outputs: Vec::new(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
             cache: None,
@@ -5762,6 +5889,7 @@ mod omni_tests {
                 (GraphKind::Decode, 4 * MS),
             ] {
                 text_graphs.push(GraphDescriptor {
+                    grammar_delivery: false,
                     name: format!("{kind:?}_{batch}"),
                     kind,
                     batch_capacity: batch,
@@ -5780,6 +5908,7 @@ mod omni_tests {
             }
         }
         text_graphs.push(GraphDescriptor {
+            grammar_delivery: false,
             name: "prefill_64".into(),
             kind: GraphKind::Prefill,
             batch_capacity: 1,
@@ -5796,6 +5925,7 @@ mod omni_tests {
             output_bindings: Vec::new(),
         });
         text_graphs.push(GraphDescriptor {
+            grammar_delivery: false,
             name: "vision_32".into(),
             kind: GraphKind::Vision,
             batch_capacity: 1,
@@ -5812,6 +5942,7 @@ mod omni_tests {
             output_bindings: Vec::new(),
         });
         text_graphs.push(GraphDescriptor {
+            grammar_delivery: false,
             name: "vision_64".into(),
             kind: GraphKind::Vision,
             batch_capacity: 1,
@@ -6094,6 +6225,7 @@ mod omni_tests {
 
         let rgb_bytes = 512 * 512 * 3;
         let manifest = ExecutionManifest {
+            grammar_delivery: None,
             abi_version: crate::execution::ABI_VERSION,
             device: 0,
             context: 1,
@@ -6112,6 +6244,7 @@ mod omni_tests {
             }],
             graphs: vec![
                 GraphDescriptor {
+                    grammar_delivery: false,
                     name: "encode_b1_512".into(),
                     kind: GraphKind::DiffusionEncode,
                     sampling_mode: SamplingMode::General,
@@ -6128,6 +6261,7 @@ mod omni_tests {
                     tuned_bindings: vec![],
                 },
                 GraphDescriptor {
+                    grammar_delivery: false,
                     name: "denoise_p1024_b1".into(),
                     kind: GraphKind::DiffusionDenoise,
                     sampling_mode: SamplingMode::General,
@@ -6144,6 +6278,7 @@ mod omni_tests {
                     tuned_bindings: vec![],
                 },
                 GraphDescriptor {
+                    grammar_delivery: false,
                     name: "decode_512x512".into(),
                     kind: GraphKind::DiffusionDecode,
                     sampling_mode: SamplingMode::General,
@@ -6163,6 +6298,7 @@ mod omni_tests {
                     tuned_bindings: vec![],
                 },
                 GraphDescriptor {
+                    grammar_delivery: false,
                     name: "vision_64".into(),
                     kind: GraphKind::Vision,
                     sampling_mode: SamplingMode::General,
@@ -6179,7 +6315,7 @@ mod omni_tests {
                     tuned_bindings: vec![],
                 },
             ],
-            peer_copy_graphs: vec![],
+            peer_copy_graphs: vec![], video_outputs: Vec::new(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
             cache: None,
@@ -6198,6 +6334,7 @@ mod omni_tests {
                 max_images: 2,
                 patches_per_feature: 4,
                 patch_capacities: vec![64],
+                patch_features: 0,
             },
             cache: CacheContract {
                 codec_layout: None,

@@ -73,6 +73,15 @@ impl Configuration {
                 if run.scheduler_checkpoint_extra_work_fraction.is_none() {
                     run.scheduler_checkpoint_extra_work_fraction = self.server.scheduler_checkpoint_extra_work_fraction;
                 }
+                if run.sleep_on_idle.is_none() {
+                    run.sleep_on_idle = self.sleep_on_idle()?;
+                }
+                if run.sleep_on_idle_level.is_none() {
+                    run.sleep_on_idle_level = self.sleep_on_idle_level()?;
+                }
+                if !run.wake_on_request && !run.no_wake_on_request && self.wake_on_request() {
+                    run.wake_on_request = true;
+                }
                 let serving = &mut run.serving;
                 if serving.memory_limit.is_none() {
                     serving.memory_limit = size(self.memory.reserve.as_deref(), "memory.reserve")?
@@ -152,6 +161,12 @@ impl Configuration {
                     serving.prefix_cache_disk = nonempty(self.paths.prefix_cache.as_deref())
                         .map(|path| expand(home, Path::new(path)));
                 }
+                run.video_dir = Some(match run.video_dir.take() {
+                    Some(dir) => expand(home, &dir),
+                    None => self
+                        .video_dir(home)
+                        .unwrap_or_else(|| crate::cache_support::default_video_root(home)),
+                });
                 serving.roce = self.roce_selection();
                 serving.hub.core_cache.get_or_insert(cache);
                 serving.hub.hub_cache = Some(hub_cache.clone());
@@ -256,6 +271,83 @@ mod tests {
         };
         config.apply_model(&mut run.serving, names).unwrap();
         (config, *run)
+    }
+
+    #[test]
+    fn sleep_on_idle_and_wake_on_request_configuration_and_flag_precedence() {
+        let args = ["flare", "run", "model.safetensors"];
+        let (_, defaults) = configured("", &args, &[]);
+        assert_eq!(defaults.sleep_on_idle, None);
+        assert_eq!(defaults.sleep_on_idle_level, None);
+        assert!(!defaults.wake_on_request);
+
+        let text = "[server]\nsleep_on_idle = '5m'\nsleep_on_idle_level = '2'\nwake_on_request = true\n";
+        let (_, from_cfg) = configured(text, &args, &[]);
+        assert_eq!(from_cfg.sleep_on_idle, Some(std::time::Duration::from_secs(300)));
+        assert_eq!(
+            from_cfg.sleep_on_idle_level,
+            Some(flare_helios::execution::IdleSleepLevel::Level2)
+        );
+        assert!(from_cfg.wake_on_request);
+
+        let override_args = [
+            "flare",
+            "run",
+            "model.safetensors",
+            "--sleep-on-idle",
+            "off",
+            "--sleep-on-idle-level",
+            "1",
+            "--no-wake-on-request",
+        ];
+        let (_, overridden) = configured(text, &override_args, &[]);
+        assert_eq!(overridden.sleep_on_idle, Some(std::time::Duration::ZERO));
+        assert_eq!(
+            overridden.sleep_on_idle_level,
+            Some(flare_helios::execution::IdleSleepLevel::Level1)
+        );
+        assert!(!overridden.wake_on_request);
+        assert!(overridden.no_wake_on_request);
+
+        let orbit_no_wake = <cli::Cli as clap::Parser>::try_parse_from([
+            "flare",
+            "orbit",
+            "run",
+            "model.safetensors",
+            "--sleep-on-idle",
+            "2m",
+            "--no-wake-on-request",
+        ])
+        .unwrap();
+        let cli::Command::Orbit(cli::OrbitArgs {
+            command: cli::OrbitCommand::Run(orbit_run),
+            ..
+        }) = orbit_no_wake.command
+        else {
+            panic!("expected orbit run");
+        };
+        let rank_zero = orbit_run.rank_zero_options();
+        assert!(rank_zero.windows(2).any(|w| w == ["--sleep-on-idle", "120s"]));
+        assert!(rank_zero.iter().any(|arg| arg == "--no-wake-on-request"));
+
+        assert!(Configuration::parse("[server]\nsleep_on_idle_level = '3'\n").is_err());
+        for bad in ["0s", "500ms", "1.5s"] {
+            let err = Configuration::parse(&format!("[server]\nsleep_on_idle = '{bad}'\n"))
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(err.contains("sleep_on_idle"), "{bad}: {err}");
+        }
+        assert!(
+            <cli::Cli as clap::Parser>::try_parse_from([
+                "flare",
+                "run",
+                "model.safetensors",
+                "--sleep-on-idle",
+                "500ms",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -407,6 +499,7 @@ disk_limit = "20GiB"
 [paths]
 core_cache = "~/cores"
 prefix_cache = "~/prefix"
+video_dir = "~/videos"
 hub_cache = "/checkpoint-cache"
 kernel_cache = "/kernels"
 export_staging = "/staging"
@@ -439,6 +532,24 @@ namespace = "publisher"
         assert_eq!(
             run.hub.core_cache.as_deref(),
             Some(Path::new("/home/test/cores"))
+        );
+        assert_eq!(
+            run.video_dir.as_deref(),
+            Some(Path::new("/home/test/videos"))
+        );
+        let (_, cli_override) = configured(
+            SETTINGS,
+            &["flare", "run", "model", "--video-dir", "~/custom-videos"],
+            &["org/model", "recipe"],
+        );
+        assert_eq!(
+            cli_override.video_dir.as_deref(),
+            Some(Path::new("/home/test/custom-videos"))
+        );
+        let (_, default_run) = configured("", &["flare", "run", "model"], &["org/model"]);
+        assert_eq!(
+            default_run.video_dir.as_deref(),
+            Some(Path::new("/home/test/.cache/flare/videos"))
         );
         let options = run.load_options();
         assert_eq!(options.max_concurrency, Some(4));

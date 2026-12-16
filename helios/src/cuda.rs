@@ -49,7 +49,8 @@ type MemoryMap = unsafe extern "C" fn(u64, usize, usize, u64, u64) -> c_int;
 type MemoryUnmap = unsafe extern "C" fn(u64, usize) -> c_int;
 type MemoryAccess = unsafe extern "C" fn(u64, usize, *const AccessDescriptor, usize) -> c_int;
 type Granularity = unsafe extern "C" fn(*mut usize, *const AllocationProperties, c_int) -> c_int;
-type MemcpyBatch = unsafe extern "C" fn(
+/// `cuMemcpyBatchAsync_v2` entry point, shared with the `AsyncTransfer` worker.
+pub(crate) type MemcpyBatch = unsafe extern "C" fn(
     *const u64,
     *const u64,
     *const usize,
@@ -88,11 +89,11 @@ const FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
 /// `CUmemcpyAttributes`: source access order, source and destination location
 /// hints as `CUmemLocation {type, id}`, and flags.
 #[repr(C)]
-struct CopyAttributes {
-    source_order: c_int,
-    source_location: [c_int; 2],
-    destination_location: [c_int; 2],
-    flags: c_uint,
+pub(crate) struct CopyAttributes {
+    pub(crate) source_order: c_int,
+    pub(crate) source_location: [c_int; 2],
+    pub(crate) destination_location: [c_int; 2],
+    pub(crate) flags: c_uint,
 }
 
 /// `CUDA_MEMCPY2D`.
@@ -142,7 +143,7 @@ struct AccessDescriptor {
 }
 
 /// `CU_MEMCPY_SRC_ACCESS_ORDER_STREAM`: the source is read in stream order.
-const SOURCE_ORDER_STREAM: c_int = 1;
+pub(crate) const SOURCE_ORDER_STREAM: c_int = 1;
 /// `CU_MEMHOSTREGISTER_PORTABLE`: the registration is visible to every context.
 const HOST_REGISTER_PORTABLE: c_uint = 0x1;
 
@@ -484,6 +485,21 @@ pub(crate) fn device_uuid(device: i32) -> Result<[u8; 16]> {
         (driver.device_uuid)(&mut uuid, device)
     })?;
     Ok(uuid)
+}
+
+/// CUDA driver API version used for graph timing cache compatibility.
+#[cfg(all(feature = "server", feature = "runtime-core", target_os = "linux"))]
+pub(crate) fn driver_version() -> Result<i32> {
+    let driver = Driver::load()?;
+    // SAFETY: CUDA exports this signature and Driver retains the library.
+    let version: libloading::Symbol<'_, unsafe extern "C" fn(*mut c_int) -> c_int> = unsafe {
+        driver._library.get(b"cuDriverGetVersion\0")
+    }
+    .map_err(|_| Error::from("cannot resolve cuDriverGetVersion"))?;
+    let mut value = 0;
+    // SAFETY: value is a valid writable int.
+    driver.check("cuDriverGetVersion", unsafe { version(&mut value) })?;
+    Ok(value)
 }
 
 /// Page-locked registration of process memory, released on drop.
@@ -869,6 +885,17 @@ impl Stream {
     #[cfg(test)]
     pub(crate) fn is_green_ctx(&self) -> bool {
         self.is_green_ctx
+    }
+
+    /// The raw `CUstream`, for tests that issue driver calls `Stream` does not wrap.
+    #[cfg(all(
+        test,
+        feature = "runtime-core",
+        target_arch = "aarch64",
+        target_os = "linux"
+    ))]
+    pub(crate) fn raw_handle(&self) -> usize {
+        self.handle
     }
 
     pub(crate) fn open(context: usize, expected_device: i32) -> Result<Self> {
@@ -1269,6 +1296,10 @@ impl Stream {
         })
     }
 
+    pub(crate) fn raw_handle(&self) -> *mut c_void {
+        self.handle as *mut c_void
+    }
+
     pub(crate) fn synchronize(&self) -> Result<()> {
         self.driver.check("cuStreamSynchronize", unsafe {
             (self.driver.stream_synchronize)(self.handle as Handle)
@@ -1404,7 +1435,6 @@ pub(crate) struct DeviceBuffer {
     driver: Arc<Driver>,
     context: usize,
     ptr: u64,
-    #[cfg_attr(not(test), allow(dead_code))]
     bytes: usize,
 }
 
@@ -1414,8 +1444,77 @@ impl DeviceBuffer {
     }
 
     #[cfg(test)]
-    pub(crate) fn bytes(&self) -> usize {
-        self.bytes
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        if self.ptr == 0 { 0 } else { self.bytes }
+    }
+
+    fn with_context<T>(&self, f: impl FnOnce(&Driver) -> Result<T>) -> Result<T> {
+        let mut previous: Handle = std::ptr::null_mut();
+        let had_previous = unsafe { (self.driver.get_context)(&mut previous) == 0 };
+        let set_result = self
+            .driver
+            .check("cuCtxSetCurrent", unsafe {
+                (self.driver.set_context)(self.context as Handle)
+            });
+        let outcome = set_result.and_then(|()| f(&self.driver));
+        if had_previous && previous != self.context as Handle {
+            let _ = unsafe { (self.driver.set_context)(previous) };
+        }
+        outcome
+    }
+
+    /// Free the underlying CUDA device allocation while retaining its size and context for
+    /// a later [`Self::reallocate`] call. Returns the freed byte count (0 if already released).
+    pub(crate) fn release(&mut self) -> Result<u64> {
+        if self.ptr == 0 {
+            return Ok(0);
+        }
+        let ptr = self.ptr;
+        self.with_context(|driver| {
+            driver.check("cuMemFree_v2", unsafe { (driver.mem_free)(ptr) })
+        })?;
+        self.ptr = 0;
+        Ok(self.bytes as u64)
+    }
+
+    /// Re-allocate a previously released device buffer on its original CUDA context.
+    /// Returns the newly allocated byte count (0 if already allocated).
+    pub(crate) fn reallocate(&mut self) -> Result<u64> {
+        if self.ptr != 0 || self.bytes == 0 {
+            return Ok(0);
+        }
+        let size = self.bytes;
+        let ptr = self.with_context(|driver| {
+            let mut ptr = 0u64;
+            driver.check("cuMemAlloc_v2", unsafe {
+                (driver.mem_alloc)(&mut ptr, size)
+            })?;
+            Ok(ptr)
+        })?;
+        self.ptr = ptr;
+        Ok(size as u64)
+    }
+
+    /// Synchronously copy `src` into this device buffer on its owning CUDA context.
+    pub(crate) fn upload_from_host(&self, src: &[u8]) -> Result<()> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        if self.ptr == 0 || src.len() > self.bytes {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "device buffer is unallocated or smaller than upload payload",
+            ));
+        }
+        let dst = self.ptr;
+        self.with_context(|driver| {
+            driver.check("cuMemcpyHtoDAsync_v2", unsafe {
+                (driver.upload)(dst, src.as_ptr().cast(), src.len(), std::ptr::null_mut())
+            })?;
+            driver.check("cuStreamSynchronize", unsafe {
+                (driver.stream_synchronize)(std::ptr::null_mut())
+            })
+        })
     }
 }
 
@@ -1424,22 +1523,7 @@ impl Drop for DeviceBuffer {
         if self.ptr == 0 {
             return;
         }
-        let result = unsafe {
-            let mut previous: Handle = std::ptr::null_mut();
-            let had_previous = (self.driver.get_context)(&mut previous) == 0;
-            let outcome = self
-                .driver
-                .check("cuCtxSetCurrent", (self.driver.set_context)(self.context as Handle))
-                .and_then(|()| {
-                    self.driver
-                        .check("cuMemFree_v2", (self.driver.mem_free)(self.ptr))
-                });
-            if had_previous && previous != self.context as Handle {
-                let _ = (self.driver.set_context)(previous);
-            }
-            outcome
-        };
-        if let Err(error) = result {
+        if let Err(error) = self.release() {
             eprintln!(
                 "warning: cannot free device buffer at {:#x}: {error}",
                 self.ptr
@@ -1624,6 +1708,13 @@ mod tests {
     fn copy_attributes_match_the_driver_layout() {
         assert_eq!(std::mem::size_of::<CopyAttributes>(), 24);
         assert_eq!(std::mem::align_of::<CopyAttributes>(), 4);
+        assert_eq!(std::mem::offset_of!(CopyAttributes, source_order), 0);
+        assert_eq!(std::mem::offset_of!(CopyAttributes, source_location), 4);
+        assert_eq!(
+            std::mem::offset_of!(CopyAttributes, destination_location),
+            12
+        );
+        assert_eq!(std::mem::offset_of!(CopyAttributes, flags), 20);
     }
 
     #[test]
@@ -2059,6 +2150,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "runtime-core")]
     #[test]
     #[ignore = "requires CUDA device 0"]
     fn write_then_wait_value_round_trips_on_gpu() {
