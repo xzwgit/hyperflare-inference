@@ -1612,6 +1612,7 @@ impl Run {
             host: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             port: 8000,
             served_model_name: None,
+            served_model_aliases: Vec::new(),
             core_parameter: Vec::new(),
             no_advertise: false,
             roce_ring: false,
