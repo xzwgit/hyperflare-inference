@@ -1,10 +1,9 @@
 # Native inference APIs
 
 Helios serves the loaded runtime core through generation, tokenization,
-classification, and discovery endpoints, plus a Gemini `generateContent`
-adapter. The endpoints share the core's tokenizer, prompt encoder, and image
-processor. Generation also uses the core's sampling contract, scheduler,
-prefix cache, and CUDA graph catalog.
+classification, and discovery endpoints. The endpoints share the core's
+tokenizer, prompt encoder, and image processor. Generation also uses the
+core's sampling contract, scheduler, prefix cache, and CUDA graph catalog.
 Clients execute tools and return results in subsequent turns.
 
 | Route | Input | Output |
@@ -14,12 +13,10 @@ Clients execute tools and return results in subsequent turns.
 | `POST /v1/completions` | Raw text or token IDs (optionally batched) | Text choices or completion SSE chunks |
 | `POST /v1/messages` | Anthropic messages and system blocks | Content blocks or named SSE events |
 | `POST /v1/messages/count_tokens` | Anthropic message request | Exact prepared input token count |
-| `POST /v1/responses` | Stateless Responses input items and instructions | Ordered output items or named SSE events |
+| `POST /v1/responses` | Responses input items, optional `previous_response_id`, `store` (default `false`), and `instructions` | Ordered output items or named SSE events |
+| `GET /v1/responses/{id}` / `DELETE /v1/responses/{id}` | Stored response ID (`store: true`) | Stored `response` object or `response.deleted` confirmation |
 | `GET /v1/responses` | WebSocket upgrade (`response.create`, `response.cancel`) | Named Responses JSON events over the persistent socket |
 | `POST /v1/systemone` / `POST /v1/decisions` | Structured classification questions | Exact-ID logprob probabilities and scores |
-| `GET /v1beta/models` | — | Gemini model resources |
-| `POST /v1beta/models/{model}:generateContent` | Gemini `contents`, `tools`, `generationConfig` | Gemini response; `:streamGenerateContent?alt=sse` streams Gemini chunks |
-| `POST /v1beta/models/{model}:countTokens` | Gemini `contents` | `{"totalTokens": exact prepared input token count}` |
 | `POST /v1/images/generations` | Text prompt, `size` (`WxH` snapped to nearest prepared resolution or `auto`), steps, seed, format | Base64 PNG/JPEG/WebP JSON or progress/completion SSE |
 | `POST /v1/images/edits` | Multipart (`image`/`image[]`) or JSON (`image`/`images`) input images plus text prompt, `size` (defaults to nearest prepared resolution to the first input image), steps, seed, format; rejects `mask` | Base64 PNG/JPEG/WebP JSON or progress/completion SSE |
 | `POST /v1/videos` | JSON or multipart text prompt, optional `input_reference` image (I2V), `size` (`WxH` or `auto`), `seconds`, steps, seed, `core_parameters` | Asynchronous `video` job object (`queued`) |
@@ -92,11 +89,6 @@ admission rules, counts every request that reaches it toward
   `model_info` (`general.name`, `flare.context_length`, `flare.vocab_size`),
   `details.format: "flare"`, and a SHA-256 discovery cache key as `digest`.
   `/api/chat` and `/api/generate` are unsupported.
-- **Gemini (`GET /v1beta/models`).** Authenticated like the other discovery
-  routes. Lists one resource per name the loaded model answers to (`models/`
-  plus the alias, `version` and `displayName` equal to the alias), the
-  advertised name first, each declaring `generateContent`, `streamGenerateContent`,
-  and `countTokens`.
 
 ## Generation log probabilities
 
@@ -170,8 +162,8 @@ Generation uses HTTP JSON, `stream: true` SSE, or persistent WebSockets on
 `invalid_request_error`; background execution, `conversation`, and hosted tools
 are unsupported. Anthropic requires `anthropic-version: 2023-06-01`.
 When a serving key is configured (`--api-key-file` overrides `[server]
-api_key`), authenticated routes accept `Authorization: Bearer KEY` and/or `x-api-key: KEY`
-(if both are present, both must match).
+api_key`), OpenAI routes require `Authorization: Bearer KEY`; Anthropic accepts
+Bearer and/or `x-api-key: KEY` (if both are present, both must match).
 `/health`, `/metrics`, and `/v1/worker` are unauthenticated.
 
 Generation bodies accept `identity`, `gzip`, `deflate`, `br`, and `zstd`
@@ -227,15 +219,63 @@ See `helios/src/server/metrics.rs` and
 [tiered prefix cache offload](prefix-cache-offload.md) for full counter, gauge,
 offload, and async-transfer series. Key invariants:
 
-- **Histograms.** Four host prefix-cache histograms:
-  `flare_host_cache_retirement_seconds`, `flare_host_cache_missing_tokens`,
-  `flare_host_cache_estimated_transfer_ns`, and
-  `flare_host_cache_estimated_prefill_ns`.
+- **Histograms.** Prometheus-only, cumulative since server start, each with
+  `# HELP`, `# TYPE`, `_bucket`, `_sum`, and `_count` lines:
+  - *Host prefix-store:* `flare_host_cache_retirement_seconds`,
+    `flare_host_cache_missing_tokens`, `flare_host_cache_estimated_transfer_ns`,
+    and `flare_host_cache_estimated_prefill_ns`.
+  - *HTTP and WebSocket delivery (excluding `/v1/messages/count_tokens` and
+    `generate: false` WebSocket warmups):* `flare_request_e2e_seconds` (once per
+    successful generation response that delivers at least one choice; HTTP SSE
+    on body drain, non-streaming when the body is ready, and WebSocket
+    `GET /v1/responses` turns immediately after writing the terminal
+    `response.completed` or `response.incomplete` frame),
+    `flare_request_choices` and `flare_request_max_choice_generated_tokens` (per
+    prompt across delivered choices; a choice stopped at the
+    `parallel_tool_calls: false` tool limit is counted as cancelled even if
+    generation completed naturally before delivery stopped, so it enters neither
+    choice histogram), and `flare_time_to_first_response_seconds` (server-side
+    generation admission to first offered answer or reasoning text on HTTP or
+    WebSocket, including streams that later fail).
+  - *Runtime per-request (recorded on the same completion transition as
+    `flare_requests_completed_total`, so cancelled and failed requests—including
+    deferred output-validation failures, unread stream drops, and event-budget
+    overflows—never enter them):* `flare_request_queue_seconds` (arrival to the
+    first model step once its inputs are packed; a pre-token park or requeue
+    resets this instant so park/restore wait stays in queue time, whereas a
+    post-token requeue preserves it), `flare_request_prefill_seconds`,
+    `flare_request_inference_seconds`, `flare_time_to_first_token_seconds`,
+    `flare_request_decode_seconds`, `flare_time_per_output_token_seconds`
+    (decode and TPOT require a committing step after the first token; forced
+    reasoning-close tokens are excluded from the TPOT denominator),
+    `flare_inter_token_latency_seconds` (one interval per committing step after
+    the first token, absorbed at completion), `flare_request_prompt_tokens`,
+    `flare_request_prefill_computed_tokens` (excluding preemption recomputation),
+    `flare_request_generated_tokens` (including forced reasoning close),
+    `flare_request_max_tokens` (including deferred reasoning-budget tokens,
+    omitted for zero-limit prompt-scoring requests), and
+    `flare_request_preemptions`. A zero-token prompt-scoring completion enters
+    `flare_request_queue_seconds`, token-count, and preemption histograms (and
+    not `flare_request_max_tokens`).
+  - *Model steps:* `flare_model_step_tokens` (computed prompt tokens plus
+    committed generated tokens for each progressing prefill, resume, decode,
+    speculative, or mixed graph; idle/failed steps and init/restore/vision/snapshot
+    graphs excluded).
 - **Process metrics (Prometheus text only).** Linux scrapes export the standard
   `process_cpu_seconds_total`, `process_resident_memory_bytes`,
   `process_open_fds`, and `process_start_time_seconds` series. Open-descriptor
   counts exclude the descriptor used to read procfs. Each series is omitted when
   its source is unavailable; the JSON metrics snapshot has no process fields.
+- **Queue, lookup, and admission counters/gauges.**
+  `flare_cache_lookup_tokens_total` (prompt tokens offered to GPU prefix
+  lookups, paired with `flare_cache_reused_tokens_total`),
+  `flare_pending_requests` (waiting for first admission),
+  `flare_parked_requests` (live RAII count of requests waiting for readmission
+  after preemption, reasoning budget cut, speculative-grammar transition, TML
+  frame guard transition, or failed/retried host restore;
+  `flare_swapped_requests` is its KV-page preemption subset, so do not sum
+  `parked + swapped`), and `flare_admission_rejections_total{reason}`
+  (`http_slots`, `generation_capacity`, `request_queue`).
 - **Terminal counters.** Every request increments at most one of
   `flare_requests_completed_total`, `flare_requests_cancelled_total`, or
   `flare_requests_failed_total`.
@@ -568,13 +608,26 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   like `0.20` for `maximum: 0.25`). Under active strict tools, TMLv0 and
   `DELIMITED_ARGS_JSON` recognize declared tool names only.
   Reserved delimiters in top-level raw string parameters are rejected in
-  `const`/`enum` and excluded by generation grammar:
+  `const`/`enum` and excluded by generation grammars, including
+  generation-compiled custom tool regex and Lark terminals (`%import` aliases
+  and `%ignore` spans included):
 
 | Tool syntax | Reserved delimiters in top-level raw string parameters |
 | --- | --- |
-| DeepSeek DSML | `｜DSML｜` control token (schema literals also exclude `｜DSML｜` text) |
+| DeepSeek DSML | `｜DSML｜` control token (schema literals and custom tool regex/Lark terminals also exclude literal `｜DSML｜` text) |
 | Qwen function tags | `</parameter>`, `<parameter=`, `</function>`, `</tool_call>` |
 | GLM argument tags | `</arg_value>`, `</tool_call>` |
+
+  On DSML, Qwen/ChatML, and GLM, generation-compiled custom tool Lark
+  grammars are rewritten so the right frontier of `start` consumes the
+  closing parameter delimiter; syntaxes that only post-validate custom tool
+  grammars keep full `llguidance` Lark compilation. Constructs outside that
+  rewrite subset—`@subgrammar` references, `<special_token>` references, rule
+  attributes (`[stop=...]`, `[suffix=...]`, `[max_tokens=...]`, `[capture]`),
+  `%json`/`%llguidance`/`%override`/`%regex`/`%lark`/`%if` directives,
+  parametric rules or templates, nesting deeper than 64 levels, and rewritten
+  grammars exceeding the 256 KiB composed grammar budget—return HTTP 400
+  (`invalid_grammar`).
 
   Strict calls buffer until validated (no partial SSE; limit/stop omits
   incomplete calls, EOS inside errors). Active strict tools, generation-compiled
@@ -609,11 +662,38 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   thinking blocks carry a `flare-thinking-v1:` local round-trip check (readable
   thinking from other providers replays normally).
 
-## Stateless Responses and WebSocket mode
+## Responses storage, chaining, and WebSocket mode
 
-`store` defaults to `false`; `store: true`, `conversation`, background
-requests, and automatic truncation are rejected. On HTTP `POST /v1/responses`,
-`previous_response_id` is also rejected (`unsupported_feature`).
+`store` defaults to `false` (explicit `null` normalizes to `false`);
+`conversation`, background requests, and automatic truncation are rejected.
+Setting `store: true` on HTTP `POST /v1/responses` (buffered JSON, streaming
+SSE, or `generate: false` warmup) or WebSocket `response.create` retains the
+completed or incomplete response in a bounded, process-local in-memory LRU and
+idle-TTL store (`1,024` entries, `256 MiB` estimated total bytes, `3,600 s`
+idle TTL, refreshed on lookup; `helios/src/server/responses.rs`). Entries are
+dropped on process restart, eviction, or expiration, and responses whose
+estimated size exceeds `256 MiB` are not retained. Failed and cancelled
+requests are never stored.
+
+Stored entries hold canonical conversation items (excluding per-request
+top-level `instructions`), a verified rendered-prompt prefix handle, and the
+serialized `response` object. `POST /v1/responses` and WebSocket
+`response.create` resolve `previous_response_id` (checking the WebSocket
+connection-local entry first when on a socket, then the server-wide store),
+splice only the delta `input` items, and reuse verified rendered token prefixes
+without re-tokenizing unchanged prior turns. Multiple responses may chain from
+the same `previous_response_id` to branch a conversation. A request with
+`store: false` may chain from a stored response without retaining its own
+output. Unresolved, expired, evicted, or deleted IDs fail with HTTP 400
+(`status: 400` WebSocket error event), `code: "previous_response_not_found"`,
+and `param: "previous_response_id"`.
+
+`GET /v1/responses/{id}` returns the stored `response` object (omitting the
+transient `timings` extension) or HTTP 404 `not_found_error`.
+`DELETE /v1/responses/{id}` removes the entry and returns
+`{"id": "...", "object": "response.deleted", "deleted": true}` (or HTTP 404
+`not_found_error`). Both routes require the configured serving API key and
+bypass generation admission slots.
 
 `GET /v1/responses` accepts authenticated WebSocket upgrades (bounded by
 `max_body_bytes` per frame/message). Clients send `{"type": "response.create",
@@ -624,33 +704,31 @@ JSON event stream (`response.created` through `response.completed`,
 Each `response.create` turn acquires an HTTP generation admission slot only while
 running (idle sockets hold no generation slots). Sending a second
 `response.create` while a response is already running emits a `status: 400`
-WebSocket error event while leaving the active turn and socket open. Each
-WebSocket connection retains at most one connection-local response entry (capped
-at `64 MiB`, dropped on disconnect, never shared across sockets or HTTP) holding
-canonical conversation items (excluding per-request top-level `instructions`) and
-a verified rendered-prompt prefix handle. The connection-local entry updates only
-after the terminal `response.completed` or `response.incomplete` event is sent;
-if the completed entry exceeds `64 MiB`, the connection-local entry is cleared so
-a subsequent chained turn returns `previous_response_not_found`. Chaining
-`previous_response_id` over the same socket splices only the delta `input` items
-and reuses verified rendered token prefixes without re-tokenizing unchanged prior
-turns; unresolved IDs return a WebSocket error event with `status: 400`,
-`code: "previous_response_not_found"`, and `param: "previous_response_id"`.
-Setting `generate: false` validates and tokenizes the request (updating the
-connection-local entry) without submitting GPU decode, completing with
-`output: []`. Sending `{"type": "response.cancel"}` while a turn is active
-cancels the active generation immediately, drains native work without modifying
-connection-local state, and emits `{"type": "response.cancelled",
+WebSocket error event while leaving the active turn and socket open. For
+`store: false` turns, each WebSocket connection retains at most one
+connection-local response entry (capped at `64 MiB`, dropped on disconnect, and
+never visible to other sockets or HTTP). The connection-local entry updates only
+after the terminal `response.completed` or `response.incomplete` event is sent.
+If a `store: false` entry exceeds `64 MiB`, the connection-local entry is
+cleared so a subsequent chained turn returns `previous_response_not_found`.
+Completing a `store: true` turn also clears the connection-local entry; those
+entries live exclusively in the server-wide store so deletion, expiration, and
+eviction invalidate chaining on the originating socket as well. Setting
+`generate: false` validates and tokenizes the request (updating retained state)
+without submitting GPU decode, completing with `output: []`. Sending `{"type": "response.cancel"}` while a
+turn is active cancels the active generation immediately, drains native work
+without modifying retained state, and emits `{"type": "response.cancelled",
 "sequence_number": N, "response": {"id": "...", "object": "response",
 "status": "cancelled"}}`; sending `response.cancel` when no response is active
 emits a `status: 400` WebSocket error event. Closing the socket cancels active
-generation immediately and drops connection-local state. Pre-generation WebSocket
-rejections emit `{"type": "error", "status": <HTTP status>, "error": {...}}`.
+generation immediately and drops connection-local state. Pre-generation
+WebSocket rejections emit `{"type": "error", "status": <HTTP status>,
+"error": {...}}`.
 
 Output items keep stable IDs across SSE and WebSocket events
 (`response.completed`, `response.incomplete`/`max_output_tokens`,
 `response.failed`, and WebSocket `response.cancelled`; no `[DONE]`). Responses
-echo `store: false`, `previous_response_id`, `tools`, and `text.format` (default
+echo `store`, `previous_response_id`, `tools`, and `text.format` (default
 `{"type":"text"}`); `function_call_output` / `custom_tool_call_output` honor
 optional boolean `is_error`. Readable reasoning emits as `reasoning_text` with
 empty summary; opaque encrypted-only histories are rejected. Plaintext
@@ -685,7 +763,11 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   canonicalizes `-0.0` to `+0.0`, and hashes name + FP32 bits in declaration
   order into the prefix root so distinct values never share checkpoints (cores
   without declared core parameters hash only domain tag and core identity;
-  tracked items in [TODO.txt](TODO.txt)).
+  tracked items in [TODO.txt](TODO.txt)). Starting `flare run` (or
+  `flare orbit run`) with repeatable `--core-parameter NAME=VALUE` replaces the
+  default applied when a request omits `NAME` (and reported by
+  `flare.core_parameters[].default`); explicit per-request values still win and
+  clamp to the declared `range`.
 - **Prefix-cache namespace isolation (`cache_salt`).** Optional top-level
   `cache_salt` accepts a UTF-8 string across Chat, Completions, Messages, and
   Responses requests (HTTP 400 on non-string; `null` and `""` normalize to
@@ -701,10 +783,21 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   `json_schema` or `response_format = "json_object"` natively when a Jinja
   template renders it—or `response_format = "json_object"` on native DeepSeek
   encoders—and otherwise injects schema + JSON-only instruction into the system
-  prompt). Schema nodes must pass the closed
-  allowlist in `helios/src/grammar.rs` (`validate_schema_nodes`), same-document
-  `#` `$ref` only, `<= 262,144` bytes, depth `<= 64`, `<= 8,192` nodes (400 on
-  violation). Active tools, thinking, and string stops (`stop`, `stop_sequences`)
+  prompt). Schema nodes may be booleans or objects whose keys belong to the
+  closed allowlist in `helios/src/grammar.rs` (`validate_schema_nodes`), with
+  same-document `#` `$ref` only, `<= 262,144` bytes, depth `<= 64`, and
+  `<= 8,192` nodes (HTTP 400 on violation). Accepted object keywords are:
+  references and definitions (`$ref`, `$defs`, `definitions`), subschemas and
+  composition (`anyOf`, `oneOf`, `allOf`, `properties`, `patternProperties`,
+  `additionalProperties`, `items`, `prefixItems`, `additionalItems`), metadata
+  annotations (`$anchor`, `$schema`, `$id`, `id`, `$comment`, `title`,
+  `description`, `default`, `readOnly`, `writeOnly`, `examples`,
+  `contentMediaType`, `contentEncoding`), and validation assertions (`const`,
+  `enum`, `type`, `minItems`, `maxItems`, `required`, `minProperties`,
+  `maxProperties`, `minLength`, `maxLength`, `pattern`, `format`, `minimum`,
+  `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`); any other
+  keyword (such as `deprecated`, `nullable`, or `uniqueItems`) is rejected with
+  HTTP 400. Active tools, thinking, and string stops (`stop`, `stop_sequences`)
   stay available under output constraints; assistant continuation, custom token
   stops (`stop_token_ids`, `stop_token_sequences`), and `ignore_eos` cannot be
   combined with output constraints.
@@ -985,52 +1078,3 @@ generated read tokens (`input_tokens_details.cached_tokens`,
 text spelling control tokens tokenizes as ordinary text, and every label is
 verified against the rendered prompt suffix to encode as one additional
 non-special token.
-
-## Gemini generateContent
-
-`POST /v1beta/models/{model}:generateContent` lowers a Gemini
-[`generateContent`](https://ai.google.dev/api/generate-content) request to Chat
-Completions and raises the reply, so it shares admission, scheduling, prefix
-caching, tools, and usage accounting with `/v1/chat/completions`. The model in
-the path is not resolved: generation runs on the loaded model and
-`modelVersion` carries its advertised ID.
-
-- **Request.** `contents` holds `user` and `model` turns of `text` parts (a
-  `thought` part replays as assistant reasoning), `inlineData` images,
-  `functionCall` parts, and `functionResponse` parts (`response.output`, or
-  `response.error` as a failed result; an `id` binds a result to its call, and
-  a result without one pairs with the pending call of the same name, else the
-  oldest unmatched call; `parts` carries inline images). `systemInstruction`
-  is text or a Content.
-  `tools` accepts `functionDeclarations` only, with `parameters` or
-  `parametersJsonSchema` (upper-case Gemini `type` names lower to JSON
-  Schema). `toolConfig.functionCallingConfig` maps `AUTO`, `NONE`, `ANY`, and
-  `VALIDATED`; one `allowedFunctionNames` entry selects that function.
-  `generationConfig` maps `temperature`, `topP`, `topK`, `seed`,
-  `presencePenalty`, `frequencyPenalty`, `maxOutputTokens`, `stopSequences`,
-  and `responseMimeType: application/json` with or without `responseSchema`.
-  `thinkingConfig.thinkingLevel` maps to `reasoning_effort`, `thinkingBudget: 0`
-  to effort `none`, and a positive budget to `thinking_token_budget`;
-  `includeThoughts` decides whether reasoning is returned as `thought` parts.
-  `cachedContent`, built-in tools, `candidateCount` other than 1, non-text
-  `responseModalities`, and logprobs return HTTP 400.
-- **Reply.** `candidates[0].content.parts` holds `thought` parts, `text`, and
-  `functionCall` parts (`name`, `args`, `id`); `finishReason` is `STOP`,
-  `MAX_TOKENS`, or `SAFETY`. `usageMetadata` reports `promptTokenCount`,
-  `candidatesTokenCount` (output without reasoning), `thoughtsTokenCount`,
-  `cachedContentTokenCount`, and `totalTokenCount`.
-- **Streaming.** `:streamGenerateContent?alt=sse` emits one
-  `GenerateContentResponse` per `data:` line and no sentinel: text and thought
-  deltas as they arrive, whole `functionCall` parts with the `finishReason`,
-  then `usageMetadata`. Without `alt=sse` the same chunks return as one JSON
-  array. A failure after the first chunk arrives as a final
-  `{"error": {"code", "message", "status"}}` event.
-- **Token counting.** `POST /v1beta/models/{model}:countTokens` lowers its
-  `contents` the same way and answers `{"totalTokens"}`, the exact size of the
-  rendered prompt.
-- **Authentication and errors.** The serving key is read from `x-goog-api-key`,
-  `x-api-key`, or `Authorization: Bearer`. Every rejection on a `/v1beta/`
-  path uses Google's envelope: `error.code`, `error.message`, and
-  `error.status` such as `UNAUTHENTICATED`, `INVALID_ARGUMENT`, or
-  `RESOURCE_EXHAUSTED`. `flare_http_requests_total{api="gemini"}` counts these
-  requests.
