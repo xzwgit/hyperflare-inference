@@ -1157,10 +1157,18 @@ fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize)
         .route("/v1/cache/reset", post(cache_reset_handler))
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
         .route("/health", get(health))
+        .route("/version", get(version))
         .route("/metrics", get(metrics))
         .route("/v1/worker", get(worker_telemetry))
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .with_state(state)
+}
+
+async fn version() -> Response {
+    Json(json!({
+        "version": option_env!("FLARE_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
+    }))
+    .into_response()
 }
 
 async fn health(State(state): State<Arc<HttpState>>) -> Response {
