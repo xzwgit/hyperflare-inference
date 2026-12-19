@@ -12,10 +12,54 @@ use crate::{
 };
 use base64::Engine;
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
 
 pub(super) mod clamps;
 
 use clamps::{SamplingClamps, SamplingParameter};
+
+const FLARE_IMG_PREFIX: &str = "flare-img:";
+const IMAGE_REF_CACHE_LIMIT: usize = 512 << 20;
+
+#[derive(Default)]
+struct ImageRefCache {
+    entries: HashMap<String, (crate::frontend::images::ImageEncoding, Arc<[u8]>)>,
+    bytes: usize,
+}
+
+impl ImageRefCache {
+    fn get(&self, hash: &str) -> Option<(crate::frontend::images::ImageEncoding, Arc<[u8]>)> {
+        self.entries.get(hash).cloned()
+    }
+
+    fn insert(&mut self, hash: String, encoding: crate::frontend::images::ImageEncoding, bytes: &Arc<[u8]>) {
+        if bytes.len() > 128 << 20 {
+            return;
+        }
+        if self.bytes.saturating_add(bytes.len()) > IMAGE_REF_CACHE_LIMIT {
+            self.entries.clear();
+            self.bytes = 0;
+        }
+        if !self.entries.contains_key(&hash) {
+            self.bytes += bytes.len();
+            self.entries.insert(hash, (encoding, bytes.clone()));
+        }
+    }
+}
+
+static IMAGE_REF_CACHE: LazyLock<Mutex<ImageRefCache>> = LazyLock::new(|| Mutex::new(ImageRefCache::default()));
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
 
 pub struct PreparedRequest {
     pub prompt: Prompt,
@@ -1450,35 +1494,60 @@ fn describe_images(
         processor
             .check_batch(index + 1, 0)
             .map_err(|error| error.admission_context(AdmissionError::Image))?;
-        let (data, encoding) =
-            if let Some(data) = url.strip_prefix("data:image/png;base64,") {
-                (data, ImageEncoding::Png)
-            } else if let Some(data) = url.strip_prefix("data:image/jpeg;base64,") {
-                (data, ImageEncoding::Jpeg)
-            } else if let Some(data) = url.strip_prefix("data:image/webp;base64,") {
-                (data, ImageEncoding::Webp)
-            } else if let Some(data) = url.strip_prefix("data:image/gif;base64,") {
-                (data, ImageEncoding::Gif)
-            } else {
+        let (encoding, bytes): (ImageEncoding, Arc<[u8]>) = if let Some(hash) = url.strip_prefix(FLARE_IMG_PREFIX) {
+            let hash = hash.trim();
+            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(Error::admission(
                     AdmissionError::Image,
-                    "image input requires a base64 PNG, JPEG, WebP, or GIF data URL",
+                    "invalid flare image reference",
                 ));
-            };
-        if data.len() > processor.max_encoded_bytes().div_ceil(3).saturating_mul(4) {
-            return Err(Error::admission(
-                AdmissionError::Image,
-                "encoded image exceeds the configured byte limit",
-            ));
-        }
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(data)
-            .map_err(|error| {
-                Error::Admission(AdmissionError::Image(Failure::caused_by(
-                    format!("invalid image base64: {error}"),
-                    error,
-                )))
-            })?;
+            }
+            let hash = hash.to_ascii_lowercase();
+            let cached = IMAGE_REF_CACHE.lock().unwrap().get(&hash);
+            match cached {
+                Some(entry) => entry,
+                None => {
+                    return Err(Error::admission(
+                        AdmissionError::Image,
+                        format!("unknown flare image reference: {hash}"),
+                    ))
+                }
+            }
+        } else {
+            let (data, encoding) =
+                if let Some(data) = url.strip_prefix("data:image/png;base64,") {
+                    (data, ImageEncoding::Png)
+                } else if let Some(data) = url.strip_prefix("data:image/jpeg;base64,") {
+                    (data, ImageEncoding::Jpeg)
+                } else if let Some(data) = url.strip_prefix("data:image/webp;base64,") {
+                    (data, ImageEncoding::Webp)
+                } else if let Some(data) = url.strip_prefix("data:image/gif;base64,") {
+                    (data, ImageEncoding::Gif)
+                } else {
+                    return Err(Error::admission(
+                        AdmissionError::Image,
+                        "image input requires a base64 PNG, JPEG, WebP, or GIF data URL",
+                    ));
+                };
+            if data.len() > processor.max_encoded_bytes().div_ceil(3).saturating_mul(4) {
+                return Err(Error::admission(
+                    AdmissionError::Image,
+                    "encoded image exceeds the configured byte limit",
+                ));
+            }
+            let bytes: Arc<[u8]> = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .map_err(|error| {
+                    Error::Admission(AdmissionError::Image(Failure::caused_by(
+                        format!("invalid image base64: {error}"),
+                        error,
+                    )))
+                })?
+                .into();
+            let hash = sha256_hex(&bytes);
+            IMAGE_REF_CACHE.lock().unwrap().insert(hash, encoding, &bytes);
+            (encoding, bytes)
+        };
         if bytes.len() > processor.max_encoded_bytes() {
             return Err(Error::admission(
                 AdmissionError::Image,
@@ -1531,7 +1600,7 @@ fn describe_images(
         if overrun.is_none() {
             images.push(ImageInput {
                 description,
-                source: processor.encoded_source(encoding, bytes.into(), decoded),
+                source: processor.encoded_source(encoding, bytes.clone(), decoded),
             });
         }
     }
