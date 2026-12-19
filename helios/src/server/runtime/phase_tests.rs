@@ -237,6 +237,7 @@ impl Fixture {
             logprob_token_ids: vec![],
             prompt_logprobs: false,
             preserve_message_anchor: false,
+            defer_uneconomical_anchor: false,
             ignore_eos: false,
             cache_salt: None,
             grammar: None,
@@ -256,12 +257,15 @@ impl Fixture {
         let cancelled = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
         let outcome = RequestOutcome::new(self.metrics.clone(), false);
+        let prompt = Self::prompt_for(tokens, limit, data);
+        let derived_cache_salt = prompt.derive_cache_salt();
         (
             Incoming {
                 _capacity: None,
                 arrival_ns: super::super::observation::monotonic_ns(),
                 publications: Default::default(),
-                prompt: Self::prompt_for(tokens, limit, data),
+                prompt,
+                derived_cache_salt,
                 events,
                 admission: Mutex::new(Some(admission)),
                 first_token: std::cell::Cell::new(Some(first_token)),
@@ -271,6 +275,7 @@ impl Fixture {
                 metrics: self.metrics.clone(),
                 observation: Some(false),
                 timings: Default::default(),
+                record: Default::default(),
                 host_lookup: true,
                 readmitted: false,
                 prompt_score_end: 0,
@@ -803,6 +808,14 @@ fn reasoning_budget_cuts_or_plainly_continues_with_exact_history_and_usage() {
             assert_eq!(tokens.iter().filter(|&&token| token == 4).count(), 1);
             assert_eq!(finished, vec![(1, 3 + after, "length")]);
             assert_eq!(worker.metrics.completed.load(Ordering::Relaxed), 1);
+            let text = worker.metrics.render();
+            for expected in [
+                "\nflare_request_queue_seconds_count 1\n",
+                "\nflare_request_prefill_seconds_count 1\n",
+                "\nflare_request_prompt_tokens_sum 1\n",
+            ] {
+                assert!(text.contains(expected), "missing {expected}");
+            }
             assert_eq!(worker.metrics.admitted.load(Ordering::Relaxed), 1);
             assert_eq!(
                 worker.metrics.snapshot(false).generated_tokens,
@@ -836,6 +849,35 @@ fn reasoning_budget_cuts_when_ignored_eos_is_the_last_pass_token() {
         budget_events(&mut generation),
         (vec![1, 1, 5, 4, 2, 2], vec![(1, 6, "length")], vec![])
     );
+}
+
+#[test]
+fn a_forced_reasoning_close_without_a_later_step_records_no_decode() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, mut generation) = fixture.incoming(vec![0], 1);
+    incoming.prompt.reasoning_cut = Some(budget_cut(4, 1));
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    let mut worker = fixture.worker(receiver);
+    let _ = worker.admit().unwrap();
+    let mut sequence = 0;
+    // One prefill step commits the only generated token; the budget then forces
+    // the reasoning close, which counts a second token without running a step.
+    budget_pass(&mut worker, &mut sequence, &[1]);
+    assert_eq!(
+        budget_events(&mut generation),
+        (vec![1, 4], vec![(1, 2, "length")], vec![])
+    );
+    assert_eq!(fixture.metrics.snapshot(false).reasoning_budget_cuts, 1);
+    let text = fixture.metrics.render();
+    for expected in [
+        "\nflare_request_decode_seconds_count 0\n",
+        "\nflare_time_per_output_token_seconds_count 0\n",
+        "\nflare_inter_token_latency_seconds_count 0\n",
+        "\nflare_request_generated_tokens_sum 2\n",
+    ] {
+        assert!(text.contains(expected), "missing {expected}");
+    }
 }
 
 #[test]
@@ -898,6 +940,21 @@ fn reasoning_budget_cuts_after_a_multi_token_speculative_completion() {
         budget_events(&mut generation),
         (vec![2], vec![(13, 6, "length")], vec![])
     );
+    // Committing steps: the prefill token, the three-token speculative round, and
+    // the token after readmission; the forced close is no model step. The reasoning
+    // park is not a preemption, and the output limit spans budget and remainder.
+    let text = worker.metrics.render();
+    for expected in [
+        "\nflare_inter_token_latency_seconds_count 2\n",
+        "\nflare_time_to_first_token_seconds_count 1\n",
+        "\nflare_request_inference_seconds_count 1\n",
+        "\nflare_request_generated_tokens_sum 6\n",
+        "\nflare_request_max_tokens_sum 6\n",
+        "\nflare_request_prefill_computed_tokens_sum 13\n",
+        "\nflare_request_preemptions_bucket{le=\"0\"} 1\n",
+    ] {
+        assert!(text.contains(expected), "missing {expected}");
+    }
 }
 
 #[test]
@@ -936,6 +993,8 @@ fn reasoning_budget_injects_content_headers_close_tail_and_accounts_for_capacity
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         ReasoningCut {
             close: vec![end_tok, model_tok, text_tok],
@@ -1154,6 +1213,8 @@ fn reasoning_budget_does_not_inject_a_close_inside_a_tool_call() {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let mut body = json!({"messages":[{"role":"user","content":"a"}],
             "max_tokens":8,"thinking_token_budget":budget,"add_generation_prompt":true,
@@ -1342,6 +1403,9 @@ fn reasoning_budget_does_not_readmit_eos_or_user_stops() {
         );
         assert!(worker.parked.is_empty());
         assert_eq!(worker.metrics.snapshot(false).reasoning_budget_cuts, 0);
+        // EOS, a text stop, and a token stop each complete normally.
+        let text = worker.metrics.render();
+        assert!(text.contains("\nflare_requests_completed_total 1\n"));
     }
 }
 
@@ -1908,6 +1972,44 @@ fn ignored_eos_at_the_output_limit_finishes_for_length() {
         vec![(2, "length", crate::output::Termination::OutputLimit)]
     );
     assert_finish_counts(&worker.metrics.render(), &[("length", 1)]);
+    // The prefill step computes one prompt token and commits one generated token,
+    // the decode step commits one; initialization and snapshots are no text steps.
+    let text = fixture.metrics.render();
+    for expected in [
+        "\nflare_model_step_tokens_count 2\n",
+        "\nflare_model_step_tokens_sum 3\n",
+    ] {
+        assert!(text.contains(expected), "missing {expected}");
+    }
+}
+
+#[test]
+fn prefill_computed_tokens_exclude_the_prefix_reused_at_admission() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut sequence = 0;
+    let mut reused = vec![];
+    for token in [1, 2] {
+        let (incoming, mut generation) = fixture.incoming(vec![0; 13], 1);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let handle = worker.active.iter().flatten().next().unwrap().request;
+        reused.push(worker.scheduler.request(handle).unwrap().reused_prompt_tokens());
+        budget_pass(&mut worker, &mut sequence, &[token]);
+        assert_eq!(budget_events(&mut generation).1, vec![(13, 1, "length")]);
+    }
+    // The second request restores the first one's terminal checkpoint.
+    assert_eq!(reused, [0, 13]);
+    let text = fixture.metrics.render();
+    for expected in [
+        "\nflare_request_prompt_tokens_sum 26\n",
+        "\nflare_request_prefill_computed_tokens_bucket{le=\"1\"} 1\n",
+        "\nflare_request_prefill_computed_tokens_sum 13\n",
+        "\nflare_request_prefill_computed_tokens_count 2\n",
+    ] {
+        assert!(text.contains(expected), "missing {expected}");
+    }
 }
 
 #[test]
@@ -4028,6 +4130,7 @@ fn a_first_pool_lookup_starts_while_blocked_and_retries_when_selected() {
         stats.free_pages,
         stats.free_snapshots,
         stats.free_slots,
+        worker.scheduler.free_audio_slot_count(),
     )));
     worker.enqueue(vec![incoming]);
     assert!(fake_store(&mut worker).begun.is_empty());
@@ -4245,6 +4348,7 @@ fn late_pool_replies_retry_all_capacity_blocked_requests() {
         stats.free_pages,
         stats.free_snapshots,
         stats.free_slots,
+        worker.scheduler.free_audio_slot_count(),
     );
     for incoming in &worker.pending {
         assert_eq!(incoming.blocked, Some(AdmissionBlock::Capacity(resources)));
@@ -4513,6 +4617,96 @@ fn an_idle_worker_holds_a_pending_pool_lookup_until_answer_or_deadline() {
 }
 
 #[test]
+fn requeued_request_reports_queue_time_through_its_readmission() {
+    use std::time::{Duration, Instant};
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.pooled = true;
+    store.pending_tickets = true;
+    worker.attach_store(Some(Box::new(store)));
+    let (incoming, _generation) = fixture.incoming(vec![0; 70], 4);
+    worker.enqueue(vec![incoming]);
+    let hit = host_hit(worker.pending[0].pool_plan.as_ref().unwrap().history(), 70);
+    worker.pending[0].pool_lookup_started = Some(Instant::now() - Duration::from_secs(1));
+    let _ = worker.admit().unwrap();
+
+    // The discarded Init step stamps the first scheduled instant for a request
+    // that generates no token; the late host answer then requeues it.
+    advance(&mut worker, GraphKind::Init, 1, None);
+    let discarded = worker.active[0]
+        .as_ref()
+        .unwrap()
+        .incoming
+        .record
+        .times
+        .first_scheduled_ns
+        .expect("a scheduled step stamps the first scheduled instant");
+    complete_pool_answer(&mut worker, 0, hit.key);
+    fake_store(&mut worker).hit = Some(hit);
+    let (step, progress) = worker.plan().unwrap();
+    assert!(step.is_none() && progress);
+    assert_eq!(
+        worker.parked.front().unwrap().0.record.times.first_scheduled_ns,
+        None,
+        "requeueing clears the discarded step's scheduled instant"
+    );
+
+    // Readmission waits for the host restore; the Restore step that consumes it
+    // stamps a new first scheduled instant, so the wait is queue time.
+    let _ = worker.admit().unwrap();
+    let (_, ticket) = fake_store(&mut worker).fetched.pop().unwrap();
+    fake_store(&mut worker)
+        .events
+        .push_back(flare_selene::StoreEvent::Fetched {
+            key: ticket.key,
+            result: Ok(1 << 20),
+        });
+    worker.service_store().unwrap();
+    std::thread::sleep(Duration::from_millis(1));
+    advance(&mut worker, GraphKind::Restore, 2, None);
+    let handle = worker.active[0].as_ref().unwrap().request;
+    let restamped = worker.active[0]
+        .as_ref()
+        .unwrap()
+        .incoming
+        .record
+        .times
+        .first_scheduled_ns
+        .unwrap();
+    assert!(restamped >= discarded + 1_000_000);
+
+    advance(&mut worker, GraphKind::Resume, 3, Some(1));
+    advance(&mut worker, GraphKind::Decode, 4, Some(2));
+    let step = planned(&mut worker, GraphKind::Decode, 5);
+    let mut frame = completion(&worker, &step, 5, Some(fixture.config.eos_token_ids[0]));
+    frame.records[handle.slot as usize].status = 2;
+    worker.complete(GraphKind::Decode, frame).unwrap();
+    worker.publish().unwrap();
+    assert!(worker.scheduler.request(handle).is_err());
+
+    let text = fixture.metrics.render();
+    for expected in [
+        "\nflare_request_queue_seconds_count 1\n",
+        "\nflare_request_prefill_seconds_count 1\n",
+        "\nflare_request_inference_seconds_count 1\n",
+    ] {
+        assert!(text.contains(expected), "missing {expected}");
+    }
+    let queue: f64 = text
+        .lines()
+        .find_map(|line| line.strip_prefix("flare_request_queue_seconds_sum "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        queue >= 0.001,
+        "queue time {queue}s must cover the wait after the discarded step"
+    );
+}
+
+#[test]
 fn a_pending_pool_lookup_does_not_hold_other_requests() {
     let fixture = Fixture::new();
     let (_sender, receiver) = mpsc::channel();
@@ -4677,6 +4871,40 @@ fn unread_response_keeps_its_budget_through_a_reasoning_continuation() {
 }
 
 #[test]
+fn full_runtime_queue_limits_count_admission_rejections() {
+    let fixture = Fixture::new();
+    let (runtime, _receiver) = group_runtime(&fixture, 3);
+    let prompt = || {
+        Fixture::prompt_for(
+            vec![1, 2],
+            4,
+            PromptData {
+                positions: vec![[0; 3], [1; 3]],
+                vision_token_indices: vec![-1; 2],
+                ..Default::default()
+            },
+        )
+    };
+    // The worker channel holds two groups; the third is refused at the channel and
+    // releases its capacity, after which two choices exceed the one free permit.
+    let held = (0..2)
+        .map(|_| runtime.generate(prompt()).unwrap())
+        .collect::<Vec<_>>();
+    assert!(runtime.generate(prompt()).is_err());
+    assert_eq!(runtime.capacity.available_permits(), 1);
+    assert!(runtime.generate_many(vec![prompt(), prompt()]).is_err());
+    let text = fixture.metrics.render();
+    for line in [
+        "flare_admission_rejections_total{reason=\"http_slots\"} 0",
+        "flare_admission_rejections_total{reason=\"generation_capacity\"} 1",
+        "flare_admission_rejections_total{reason=\"request_queue\"} 1",
+    ] {
+        assert!(text.lines().any(|value| value == line), "{line}");
+    }
+    drop(held);
+}
+
+#[test]
 fn grouped_submission_validates_all_children_before_enqueue_and_releases_capacity() {
     let fixture = Fixture::new();
     let (runtime, receiver) = group_runtime(&fixture, 4);
@@ -4792,6 +5020,12 @@ fn exercise_text_preemption(
     assert!(worker.metrics.render().contains("\nflare_swapped_requests 1\n"));
     let (incoming, parked) = worker.parked.front_mut().unwrap();
     assert!(parked.carried.generated_tokens > 0);
+    assert_eq!(incoming.record.preemptions, 1);
+    worker.update_metrics();
+    let text = worker.metrics.render();
+    assert!(text.contains("\nflare_parked_requests 1\n"));
+    assert!(text.contains("\nflare_pending_requests 0\n"));
+    let (incoming, parked) = worker.parked.front_mut().unwrap();
     assert_eq!(
         incoming
             .prompt
@@ -4930,6 +5164,16 @@ fn exercise_text_preemption(
             assert_eq!(emitted[index], expected);
             assert_eq!(finished, vec![(60, budget + cut.after, "length")]);
             assert!(worker.parked.is_empty());
+            // The count taken at the park reaches the completed request's histogram.
+            let text = worker.metrics.render();
+            for expected in [
+                "\nflare_request_preemptions_bucket{le=\"0\"} 0\n",
+                "\nflare_request_preemptions_bucket{le=\"1\"} 1\n",
+                "\nflare_request_preemptions_count 1\n",
+                format!("\nflare_request_max_tokens_sum {}\n", budget + cut.after).as_str(),
+            ] {
+                assert!(text.contains(expected), "missing {expected}");
+            }
             return;
         }
     }
@@ -5142,7 +5386,7 @@ fn http_state_for_manifest(
         log_to_stderr: false,
         runtime: super::super::ServingRuntime::Text {
             model,
-            grammar: Arc::new(grammar),
+            grammar: Some(Arc::new(grammar)),
         },
         capabilities,
         frontend: Arc::new(fixture.frontend),
@@ -5151,6 +5395,7 @@ fn http_state_for_manifest(
         ingress_slots: Arc::new(Semaphore::new(4)),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
+        chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         max_body_bytes: 65536,
         frontend_capacity: 1,
         ingress_capacity: 4,
@@ -5158,6 +5403,8 @@ fn http_state_for_manifest(
         ids: Default::default(),
         api_key,
         videos: None,
+            voice_store: None,
+            responses: Arc::new(crate::server::responses::ResponseStore::default()),
         thinking_token_budget: None,
         context_hint: String::new(),
         capacity_hint: String::new(),
@@ -5424,6 +5671,12 @@ async fn first_response_http_stream_excludes_pretext_failures_and_unpolled_bodie
         let snapshot = state.first_response.snapshot();
         assert_eq!(snapshot.samples, u64::from(emit_text && poll_body));
         assert_eq!(snapshot.median_seconds.is_some(), emit_text && poll_body);
+        // A failed response records no end-to-end observation in any case.
+        assert!(state
+            .runtime
+            .metrics()
+            .render()
+            .contains("\nflare_request_e2e_seconds_count 0\n"));
     }
 }
 
@@ -5452,6 +5705,11 @@ async fn first_response_http_nonstream_records_only_when_completed_body_is_offer
             drop(response);
         }
         assert_eq!(state.first_response.snapshot().samples, u64::from(poll_body));
+        assert!(state
+            .runtime
+            .metrics()
+            .render()
+            .contains("\nflare_request_e2e_seconds_count 1\n"));
     }
 }
 
@@ -5518,6 +5776,8 @@ async fn disabled_parallel_calls_complete_http_and_stop_decoding() {
                 kind: ToolParserKind::QwenCoder, wrapping_newlines: 0, tag_separator: String::new(),
                 open: String::new(),
                 close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
             });
             let samples = ["</think>", "<tool_call>", "<function=lookup>",
                 "<parameter=n>", "c", "</parameter>", "</function>", "</tool_call>",
@@ -5591,6 +5851,16 @@ async fn disabled_parallel_calls_complete_http_and_stop_decoding() {
             assert!(worker.plan().unwrap().0.is_none(), "request must not keep decoding");
             let bytes = tokio::time::timeout(std::time::Duration::from_secs(5), reader).await.unwrap().unwrap();
             let text = std::str::from_utf8(&bytes).unwrap();
+            // A tool-limit cancellation completes delivery but is not a successful
+            // generation, so it records no end-to-end observation.
+            assert!(
+                state
+                    .runtime
+                    .metrics()
+                    .render()
+                    .contains("\nflare_request_e2e_seconds_count 0\n"),
+                "{path} {stream}"
+            );
             assert!(!text.contains(r#""d""#) && !text.contains(r#"\"d\""#), "{text}");
             let frames: Vec<Value> = if stream {
                 text.lines().filter_map(|line| line.strip_prefix("data: "))
@@ -5695,6 +5965,8 @@ async fn responses_http_generate_echoes_tools_and_text_format_across_lifecycle()
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         for graph in &mut fixture.config.contract.graphs {
             graph.inputs.retain(|binding| {
@@ -6539,6 +6811,47 @@ async fn ollama_discovery_uses_bearer_auth_without_generation_admission() {
 }
 
 #[tokio::test]
+async fn full_http_admission_counts_a_queue_limit_rejection() {
+    use std::io::{Read, Write};
+    let (sender, _receiver) = mpsc::sync_channel(4);
+    let state = http_state(sender, None);
+    let held = state
+        .ingress_slots
+        .clone()
+        .acquire_many_owned(state.ingress_capacity as u32)
+        .await
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = super::super::router(state.clone(), &[], 65536);
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let status = tokio::task::spawn_blocking(move || {
+        let body = r#"{"prompt":"a","max_tokens":1}"#;
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response.split(' ').nth(1).unwrap().parse::<u16>().unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(status, 429);
+    assert!(state
+        .runtime
+        .metrics()
+        .render()
+        .lines()
+        .any(|line| line == "flare_admission_rejections_total{reason=\"http_slots\"} 1"));
+    server.abort();
+    drop(held);
+}
+
+#[tokio::test]
 async fn metrics_route_serves_prometheus_or_json_without_the_api_key() {
     use std::io::{Read, Write};
     let (sender, _receiver) = mpsc::sync_channel(4);
@@ -6624,13 +6937,24 @@ async fn metrics_route_serves_prometheus_or_json_without_the_api_key() {
             (10, 3)
         );
     }
-    state.first_response.observe(std::time::Instant::now()).output();
+    state
+        .first_response
+        .observe(std::time::Instant::now(), state.runtime.metrics_handle())
+        .output();
     let (_, _, body) = get("/metrics?format=json", None).await.unwrap();
     let value: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(value["first_response"]["samples"], 1);
     assert!(value["first_response"]["median_seconds"].is_number());
     let (_, _, body) = get("/metrics", None).await.unwrap();
     assert!(body.contains("\nflare_first_response_median_seconds "));
+    assert!(
+        body.contains("\nflare_time_to_first_response_seconds_count 1\n"),
+        "{body}"
+    );
+    assert!(
+        body.contains("\nflare_request_e2e_seconds_bucket{le=\"+Inf\"} 0\n"),
+        "{body}"
+    );
     assert_eq!(get("/metrics?format=yaml", None).await.unwrap().0, 400);
     assert_eq!(get("/health", None).await.unwrap().0, 200);
     assert_eq!(get("/v1/models", None).await.unwrap().0, 401);
@@ -9851,6 +10175,224 @@ fn async_grammar_admits_selene_inbound_prefix_hit_and_preserves_grammar_across_r
 }
 
 #[test]
+fn prefix_invariant_reasoning_template_clears_preserve_message_anchor_and_passes_admission() {
+    use crate::model::contract::{ReasoningParser, ReasoningParserKind};
+    use crate::output::tagged::OutputStart;
+    use crate::server::protocol::{Protocol, decode};
+    use serde_json::json;
+
+    let invariant_tpl = concat!(
+        "{%- for m in messages -%}",
+        "{{- '<|s|>' + m.role + '\n' -}}",
+        "{%- if m.role == 'assistant' -%}",
+        "{{- '<think>' + (m.reasoning_content | default('')) + '</think>' + m.content -}}",
+        "{%- else -%}{{- m.content -}}{%- endif -%}",
+        "{{- '<|e|>\n' -}}{%- mark -%}{%- endfor -%}",
+        "{%- if add_generation_prompt -%}{{- '<|s|>assistant\n<think>' -}}{%- endif -%}",
+    );
+    let mut fixture = Fixture::with_template(
+        invariant_tpl.as_bytes(),
+        &["<eos>", "<|s|>", "<|e|>", "<think>", "</think>"],
+        &[],
+    );
+    fixture.config.contract.frontend.assistant_marker = "<|s|>assistant".into();
+    fixture.config.contract.frontend.reasoning = Some(ReasoningParser {
+        kind: ReasoningParserKind::ThinkTags,
+        open: "<think>".into(),
+        close: "</think>".into(),
+        wrapping_newlines: 0,
+        terminal_markers: vec![],
+    });
+    for graph in &mut fixture.config.contract.graphs {
+        graph.inputs.retain(|b| !b.buffer.contains("image") && !b.buffer.contains("vision"));
+    }
+
+    let decoded = decode(
+        Protocol::Chat,
+        json!({
+            "model": "qwen-worker-phases",
+            "messages": [
+                {"role": "system", "content": "a"},
+                {"role": "user", "content": "b"}
+            ],
+            "add_generation_prompt": true,
+            "max_tokens": 4
+        }),
+        false,
+    )
+    .unwrap();
+    let compiler = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+    let prepared = crate::server::request::prepare_inference(
+        &fixture.frontend,
+        None,
+        &compiler,
+        &fixture.config,
+        &decoded.request,
+        0,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        prepared.output.as_ref().unwrap().content.start,
+        OutputStart::Reasoning
+    );
+    assert!(
+        !prepared.prompt.preserve_message_anchor,
+        "prefix-invariant reasoning generation prompt must not force interior anchor split"
+    );
+    assert!(
+        prepared
+            .prompt
+            .message_boundaries
+            .iter()
+            .all(|&b| b > 0 && b < prepared.prompt.tokens.len()),
+        "message boundaries must remain strictly within prompt token range"
+    );
+    crate::model::admission::validate_prompt(&fixture.config, &prepared.prompt)
+        .expect("prepared prompt must pass model contract admission validation");
+}
+
+#[test]
+fn chat_prefix_cache_promotes_lru_and_enforces_budgets() {
+    let fixture = Fixture::new();
+    let make_prefix = |s: &str| {
+        let msgs = [serde_json::json!({"role": "user", "content": s})];
+        Arc::new(
+            fixture
+                .frontend
+                .render_chat_with_prefix(&msgs, &serde_json::Map::new(), None)
+                .unwrap()
+                .1
+                .unwrap(),
+        )
+    };
+    let mut cache = crate::server::http::ChatPrefixCache::default();
+    for i in 0..16u64 {
+        cache.store(i, 100 + i, make_prefix("hello"));
+    }
+    // Lookup promotes entry 0 to MRU; entry 1 becomes LRU.
+    assert!(cache.lookup(0, 9999).is_some());
+    cache.store(999, 1999, make_prefix("world"));
+    assert!(cache.lookup(0, 9999).is_some(), "MRU entry 0 must survive capacity eviction");
+    assert!(cache.lookup(1, 101).is_none(), "LRU entry 1 must be evicted");
+    // Head-key fallback matches when full_key differs.
+    assert!(cache.lookup(7777, 1999).is_some());
+}
+
+#[test]
+fn trailing_message_mutated_pops_only_final_message_boundary_when_generation_prompt_follows() {
+    use crate::server::protocol::{Protocol, decode};
+    use serde_json::json;
+
+    let tpl = concat!(
+        "{%- for m in messages -%}",
+        "{{- '<|s|>' + m.role + '\n' + m.content + '<|e|>\n' -}}{%- mark -%}",
+        "{%- endfor -%}",
+        "{%- if add_generation_prompt -%}{{- '<|s|>assistant\n' -}}{%- endif -%}",
+    );
+    let mut fixture = Fixture::with_template(tpl.as_bytes(), &["<eos>", "<|s|>", "<|e|>"], &[]);
+    for graph in &mut fixture.config.contract.graphs {
+        graph
+            .inputs
+            .retain(|b| !b.buffer.contains("image") && !b.buffer.contains("vision"));
+    }
+    let compiler = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+
+    let turn0_msgs = json!([
+        {"role": "system", "content": "S"},
+        {"role": "user", "content": "U0"},
+        {"role": "user", "content": "E0"}
+    ]);
+    let turn1_msgs = json!([
+        {"role": "system", "content": "S"},
+        {"role": "user", "content": "U0"},
+        {"role": "assistant", "content": "A0"},
+        {"role": "user", "content": "U1"},
+        {"role": "user", "content": "E1"}
+    ]);
+
+    for add_gen in [false, true] {
+        let d0 = decode(
+            Protocol::Chat,
+            json!({"model": "m", "messages": turn0_msgs, "add_generation_prompt": add_gen, "max_tokens": 2}),
+            false,
+        )
+        .unwrap();
+        let d1 = decode(
+            Protocol::Chat,
+            json!({"model": "m", "messages": turn1_msgs, "add_generation_prompt": add_gen, "max_tokens": 2}),
+            false,
+        )
+        .unwrap();
+        let p0 = crate::server::request::prepare_validated_inference_with_prefix(
+            &fixture.frontend,
+            None,
+            &compiler,
+            &fixture.config,
+            &d0.request,
+            0,
+            false,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        let p1_plain = crate::server::request::prepare_validated_inference_with_prefix(
+            &fixture.frontend,
+            None,
+            &compiler,
+            &fixture.config,
+            &d1.request,
+            0,
+            false,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let p1_mut = crate::server::request::prepare_validated_inference_with_prefix(
+            &fixture.frontend,
+            None,
+            &compiler,
+            &fixture.config,
+            &d1.request,
+            0,
+            false,
+            None,
+            p0.prefix.as_ref(),
+            true,
+        )
+        .unwrap();
+        assert!(p1_mut.prompt.preserve_message_anchor);
+        assert!(p1_mut.prompt.defer_uneconomical_anchor);
+        if add_gen {
+            assert_eq!(
+                p1_mut.prompt.message_boundaries.len(),
+                p1_plain.prompt.message_boundaries.len() - 1,
+                "with add_generation_prompt=true, ephemeral trailing boundary must be popped"
+            );
+        } else {
+            assert_eq!(
+                p1_mut.prompt.message_boundaries, p1_plain.prompt.message_boundaries,
+                "with add_generation_prompt=false, durable penultimate boundary must remain"
+            );
+        }
+    }
+}
+
+#[test]
 fn prepare_inference_sets_preserve_message_anchor_and_preserves_across_readmission() {
     use crate::model::contract::{ReasoningParser, ReasoningParserKind, ToolParser, ToolParserKind};
     use crate::output::tagged::OutputStart;
@@ -10003,6 +10545,8 @@ fn prepare_inference_sets_preserve_message_anchor_and_preserves_across_readmissi
         tag_separator: String::new(),
         open: String::new(),
         close: String::new(),
+        args_marker: String::new(),
+        call_id_marker: String::new(),
     });
     atem_fixture.config.contract.frontend.reasoning = Some(ReasoningParser {
         kind: ReasoningParserKind::RecipientHeaders,
@@ -10088,6 +10632,8 @@ fn prepare_inference_sets_preserve_message_anchor_and_preserves_across_readmissi
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         tml_fixture.config.contract.frontend.reasoning = Some(ReasoningParser {
             kind: ReasoningParserKind::ContentHeaders,
@@ -10380,7 +10926,7 @@ async fn http_preparation_failures_preserve_typed_error_codes_and_protocol_envel
         ),
         (
             "/v1/responses",
-            json!({"input": "a", "store": true}),
+            json!({"input": "a", "background": true}),
         ),
         (
             "/v1/messages",
@@ -11274,6 +11820,7 @@ fn vlm_feature_token_survives_preemption_and_thinking_budget_readmission() {
         positions: (0..n).map(|p| [p as i64; 3]).collect(),
         vision_token_indices: vec![-1; n],
         spans: vec![],
+            ..PromptData::default()
     };
 
     // 1. KV preemption after decoding in-vocab feature_token (both with and without checkpoint
@@ -11470,6 +12017,7 @@ fn worker_admit_isolates_admission_and_stop_matcher_failures_without_killing_wor
             positions: vec![[0; 3], [1; 3]],
             vision_token_indices: vec![-1, -1],
             spans: vec![],
+            ..PromptData::default()
         };
         let (mut bad, mut bad_generation) = fixture.incoming_for(vec![1, 2], 4, good_data.clone());
         match kind {
@@ -11533,6 +12081,8 @@ fn chatml_tool_fixture() -> Fixture {
         tag_separator: String::new(),
         open: String::new(),
         close: String::new(),
+        args_marker: String::new(),
+        call_id_marker: String::new(),
     });
     fixture
 }
@@ -11851,6 +12401,8 @@ async fn tokenize_matches_prepared_chat_prompt() {
         tag_separator: String::new(),
         open: String::new(),
         close: String::new(),
+        args_marker: String::new(),
+        call_id_marker: String::new(),
     });
     let (sender, receiver) = mpsc::sync_channel(4);
     let state = http_state_for(fixture, sender, None, &[]);
@@ -11920,6 +12472,8 @@ async fn tokenize_continuation_and_strict_tool_validation() {
     fixture.config.contract.frontend.tools = Some(ToolParser {
         kind: ToolParserKind::QwenCoder, wrapping_newlines: 0,
         tag_separator: String::new(), open: String::new(), close: String::new(),
+        args_marker: String::new(),
+        call_id_marker: String::new(),
     });
     let (sender, receiver) = mpsc::sync_channel(4);
     let state = http_state_for(fixture, sender, None, &[]);
@@ -15056,7 +15610,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         log_to_stderr: false,
         runtime: super::super::ServingRuntime::Text {
             model,
-            grammar: Arc::new(grammar),
+            grammar: Some(Arc::new(grammar)),
         },
         capabilities,
         frontend: Arc::new(fixture.frontend),
@@ -15065,6 +15619,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         ingress_slots: Arc::new(Semaphore::new(4)),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
+        chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         max_body_bytes: 65536,
         frontend_capacity: 1,
         ingress_capacity: 4,
@@ -15072,6 +15627,8 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         ids: Default::default(),
         api_key: Some("secret-admin-key".into()),
         videos: None,
+            voice_store: None,
+            responses: Arc::new(crate::server::responses::ResponseStore::default()),
         thinking_token_budget: None,
         context_hint: String::new(),
         capacity_hint: String::new(),
@@ -15398,7 +15955,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         log_to_stderr: false,
         runtime: super::super::ServingRuntime::Text {
             model,
-            grammar: Arc::new(grammar),
+            grammar: Some(Arc::new(grammar)),
         },
         capabilities,
         frontend: Arc::new(fixture.frontend),
@@ -15407,6 +15964,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         ingress_slots: Arc::new(Semaphore::new(4)),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
+        chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         max_body_bytes: 65536,
         frontend_capacity: 1,
         ingress_capacity: 4,
@@ -15414,6 +15972,8 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         ids: Default::default(),
         api_key: None,
         videos: None,
+            voice_store: None,
+            responses: Arc::new(crate::server::responses::ResponseStore::default()),
         thinking_token_budget: None,
         context_hint: String::new(),
         capacity_hint: String::new(),
@@ -16201,7 +16761,7 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
         log_to_stderr: false,
         runtime: ServingRuntime::Text {
             model: model.clone(),
-            grammar: Arc::new(grammar),
+            grammar: Some(Arc::new(grammar)),
         },
         capabilities,
         frontend: Arc::new(fixture.frontend),
@@ -16215,6 +16775,8 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
         ids: Default::default(),
         api_key: None,
         videos: None,
+        voice_store: None,
+        responses: Arc::new(crate::server::responses::ResponseStore::default()),
         thinking_token_budget: None,
         context_hint: String::new(),
         capacity_hint: String::new(),
@@ -16230,6 +16792,7 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
         shutdown_tx: shutdown_tx.clone(),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
+        chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
     });
 
     let idle_state = state.clone();
@@ -16516,7 +17079,7 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         log_to_stderr: false,
         runtime: ServingRuntime::Text {
             model: model.clone(),
-            grammar: Arc::new(grammar),
+            grammar: Some(Arc::new(grammar)),
         },
         capabilities,
         frontend: Arc::new(fixture.frontend),
@@ -16530,6 +17093,8 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         ids: Default::default(),
         api_key: None,
         videos: None,
+        voice_store: None,
+        responses: Arc::new(crate::server::responses::ResponseStore::default()),
         thinking_token_budget: None,
         context_hint: String::new(),
         capacity_hint: String::new(),
@@ -16545,6 +17110,7 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         shutdown_tx: shutdown_tx.clone(),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
+        chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
     });
 
     let router = super::super::router(state.clone(), &[], 65536);
@@ -16697,7 +17263,7 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
         log_to_stderr: false,
         runtime: ServingRuntime::Text {
             model,
-            grammar: Arc::new(grammar),
+            grammar: Some(Arc::new(grammar)),
         },
         capabilities,
         frontend: Arc::new(fixture.frontend),
@@ -16711,6 +17277,8 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
         ids: Default::default(),
         api_key: None,
         videos: None,
+        voice_store: None,
+        responses: Arc::new(crate::server::responses::ResponseStore::default()),
         thinking_token_budget: None,
         context_hint: String::new(),
         capacity_hint: String::new(),
@@ -16726,6 +17294,7 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
         shutdown_tx,
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
+        chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
     });
 
     tokio::time::timeout(
@@ -16999,7 +17568,7 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
         log_to_stderr: false,
         runtime: ServingRuntime::Text {
             model,
-            grammar: Arc::new(grammar),
+            grammar: Some(Arc::new(grammar)),
         },
         capabilities,
         frontend: Arc::new(fixture.frontend),
@@ -17013,6 +17582,8 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
         ids: Default::default(),
         api_key: None,
         videos: None,
+        voice_store: None,
+        responses: Arc::new(crate::server::responses::ResponseStore::default()),
         thinking_token_budget: None,
         context_hint: String::new(),
         capacity_hint: String::new(),
@@ -17028,6 +17599,7 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
         shutdown_tx: shutdown_tx.clone(),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
+        chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
     });
 
     let loop_task = tokio::spawn(super::super::idle_sleep_loop(state.clone(), idle_timeout));
@@ -17608,7 +18180,7 @@ impl ControlledWakeHarness {
             log_to_stderr: false,
             runtime: ServingRuntime::Text {
                 model: model.clone(),
-                grammar: Arc::new(grammar),
+                grammar: Some(Arc::new(grammar)),
             },
             capabilities,
             frontend: Arc::new(fixture.frontend),
@@ -17622,6 +18194,8 @@ impl ControlledWakeHarness {
             ids: Default::default(),
             api_key: None,
             videos: None,
+            voice_store: None,
+            responses: Arc::new(crate::server::responses::ResponseStore::default()),
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -17637,6 +18211,7 @@ impl ControlledWakeHarness {
             shutdown_tx: shutdown_tx.clone(),
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         });
 
         let router = super::super::router(state.clone(), &[], 65536);
@@ -18822,6 +19397,8 @@ async fn chat_multi_choice_parallel_tool_limit_isolates_per_choice() {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let tok = |text: &str| fixture.frontend.tokenizer().token_to_id(text).unwrap();
         let c0_samples = [

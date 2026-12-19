@@ -112,15 +112,21 @@ Temporary preparation PyTorch pools release free segments before forward
 compilation. Within preparation pools (including retired pools with surviving
 tensors), address candidates must fall within requested sizes; inactive blocks
 and allocator rounding padding are cleared and excluded from payload reads and
-address scanning. The private graph pool is excluded from that filter because
-its intermediates stay live across replay after Python tensors drop.
+address scanning. Before export reachability scanning, Ignition marks
+`CoreStorage.warmup_pool()` and `CoreStorage.cublas_workspace_pool()` segments
+disposable (`zero_ranges`) as cuBLAS scratch. The
+private graph pool is excluded from that filter because its intermediates stay
+live across replay after Python tensors drop.
 Argument-relative 8-byte-aligned values inside the recorded address envelope
 that match no active allocation emit a non-blocking per-rank stderr diagnostic
 without retaining inactive storage. Omitted arena allocations remain virtually
 reserved and physically unmapped so unexpected accesses fault. Recipes mark
 disposable KV, scratch, workspaces, and intermediates before export; the graph
-pool and unused allocator bytes are cleared, while weights, rotary/pointer
-tables, and initialized metadata persist.
+pool and unused allocator bytes are cleared (splitting merged disposable
+`zero_ranges` at declared, prepared, and discovered external allocation
+boundaries before issuing `cuMemsetD8_v2` so clears never span adjacent CUDA
+allocations), while weights, rotary/pointer tables, and initialized metadata
+persist.
 
 **Contract and graph framing.** Payload format 2 and signed logical-resource
 formats 4 and 6 carry typed `ServingContract` and `ModelContract` metadata
@@ -136,7 +142,11 @@ under `--lossless-kv-compression gpu`).
 Graph bodies, cubins, globals, packed tensors, and frontend assets occupy
 separate indexed payload spans. Each decoded graph body holds its declared
 `Node` count followed by `Edge` count as little-endian `u32` lengths plus
-Protobuf records (1 MiB record limit). Graph bodies are independent so
+Protobuf records (1 MiB record limit). An edge's data is the captured
+`CUgraphEdgeData`; a programmatic dependent launch appears there as the
+programmatic source port with the programmatic dependency type, because
+`CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION` is a launch attribute
+and not a kernel node attribute. Graph bodies are independent so
 unselected graphs need not be read. Rust uses `prost-build`; Ignition uses
 checked-in `protoc` Python bindings.
 
@@ -373,8 +383,23 @@ sibling Green-Context loop is defensive future-proofing because every current
 production progressive pass runs with `primary_context == false` and
 `green_partition == None`); load modules and
 resolve functions (verifying parameter sizes); set function attributes; build
-graph nodes, attributes, and edges; instantiate and upload graphs; and rebase
-and validate the execution manifest.
+graph nodes, attributes, and edges; read the built dependency set back and
+compare it with the declared edges and their programmatic annotations;
+instantiate and upload graphs; and rebase and validate the execution manifest.
+
+Undefined CUDA `vprintf` symbols are a compatibility exception to external-call
+rejection and static call-tree accumulation. The analyzer retains caller stack
+metadata and analyzes defined functions named `vprintf` normally, but assigns no
+additional bytes to the driver-provided implementation. This permits existing
+cores with diagnostic printf calls to load. Reachable uses propagate through the
+call graph and across all registered kernels and shared GPU codec kernels,
+including callers below the largest analyzed requirement. If any uses this
+exception, automatic sizing preserves the core's recorded stack limit rather
+than lowering it; increases still obey the existing per-thread and aggregate
+memory budgets. Unreachable printf callers do not prevent lowering for other
+registered kernels. The exception does not inspect control flow or prove a
+portable stack bound for printf during either successful execution or failure
+diagnostics; qualification of that contribution is tracked in [TODO.txt](TODO.txt).
 
 **Green Contexts, persistent workers, and teardown.** See
 [persistent worker graphs](../helios/manifest.md#persistent-worker-graphs) and
@@ -639,6 +664,17 @@ counts unowned virtual slots. Loading separates `Allocate model memory`
 (capacity) from `Load weights` (non-elided payload bytes), decodes one graph
 record at a time, drops CUDA graph templates after instantiation/upload, maps
 cubins from file spans, and frees index metadata after startup.
+
+When reconstructing a kernel node, Helios leaves its preferred cluster
+dimension (attribute 11) unset if the recorded value is 64 zero bytes with
+no relocations. This preserves the fresh node's default on drivers that
+reject setting the attribute. All other attributes, including explicit
+preferred dimensions, follow the same validation and CUDA error checks.
+When `cuGraphKernelNodeSetAttribute` returns a non-zero CUDA status, the error
+includes the rank, manifest graph index and name, kernel-node index, attribute
+ID, recorded payload byte count, all-zero flag, relocation count, and loaded CUDA
+driver API version (`unavailable` if `cuDriverGetVersion` fails), without
+exposing raw attribute bytes or pointers.
 
 Before reserving virtual addresses for a green partition, the loader resolves
 `min_compute_sms` and `max_cluster_size` across non-worker graphs. For graphs

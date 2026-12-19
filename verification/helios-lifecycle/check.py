@@ -460,8 +460,14 @@ def main():
                 ("Lifecycle",
                  "       /\\ barrier = 0 \\/ Len(before.queue) = 0\n"
                  "          \\/ (prefill = 1 /\\ \\A i \\in 1..Len(before.queue) :\n"
-                 "                 before.queue[i].prefill = 1 /\\ before.queue[i].barrier = 0)",
+                 "                 before.queue[i].prefill = 1 /\\ before.queue[i].barrier = 0)\n"
+                 "          \\/ (prefill = 0 /\\ \\A i \\in 1..Len(before.queue) :\n"
+                 "                 before.queue[i].barrier = 0 /\\ selected \\cap before.queue[i].members = {})",
                  "       /\\ TRUE",
+                 "FeedbackIsExclusive"),
+                ("Lifecycle",
+                 "                 before.queue[i].barrier = 0 /\\ selected \\cap before.queue[i].members = {})",
+                 "                 before.queue[i].barrier = 0)",
                  "FeedbackIsExclusive"),
                 ("CopyEngineGate",
                  "PeerNeedsWait(st) ==\n    \\/ OffloadActive(st) > 0",
@@ -495,15 +501,17 @@ def main():
                  "       \\/ (graph \\in {1, 2} /\\ \\A i \\in 1..Len(before.queue) :\n"
                  "              before.queue[i].graph = 1 /\\ before.queue[i].barrier = 0)\n"
                  "       \\/ (graph = 3 /\\ \\A i \\in 1..Len(before.queue) :\n"
-                 "              before.queue[i].graph = 3 /\\ before.queue[i].barrier = 0)",
+                 "              before.queue[i].graph = 3 /\\ before.queue[i].barrier = 0)\n"
+                 "       \\/ (graph = 5 /\\ \\A i \\in 1..Len(before.queue) :\n"
+                 "              before.queue[i].graph \\in {0, 1} /\\ before.queue[i].barrier = 0)",
                  "    /\\ TRUE", "FeedbackIsExclusive"),
                 ("RankProtocol",
                  "       \\/ (graph = 3 /\\ \\A i \\in 1..Len(before.queue) :",
                  "       \\/ (graph \\in {3, 4} /\\ \\A i \\in 1..Len(before.queue) :",
                  "FeedbackIsExclusive"),
                 ("RankProtocol",
-                 "    /\\ graph \\in {2, 4} => barrier = 1",
-                 "    /\\ graph = 2 => barrier = 1",
+                 "    /\\ graph \\in {2, 4, 5} => barrier = 1",
+                 "    /\\ graph \\in {2, 5} => barrier = 1",
                  "FeedbackIsExclusive"),
                 ("RankDispatch", "!.failed = TRUE]", "!.failed = TRUE, !.released = TRUE]",
                  "FailureRetainsOwnership"),
@@ -815,13 +823,13 @@ def main():
                  "parallel commit must be dispatched to every peer before local CUDA submission"),
                 ("executor chains blocking prefill behind decode",
                  "    let can_chain = (kind.pipelines() && !blocks_following)\n"
-                 "        || (trailing_barrier_predecessor(kind).is_some() && pending_matches_predecessor);",
+                 "        || (allows_trailing_barrier_chain(kind) && pending_matches_predecessor);",
                  "    let can_chain = kind.pipelines()\n"
-                 "        || (trailing_barrier_predecessor(kind).is_some() && pending_matches_predecessor);",
+                 "        || (allows_trailing_barrier_chain(kind) && pending_matches_predecessor);",
                  "Decode must not chain a blocking Prefill or TerminalPrefill step"),
                 ("trailing barrier ignores predecessor kind",
-                 "        || (trailing_barrier_predecessor(kind).is_some() && pending_matches_predecessor);",
-                 "        || trailing_barrier_predecessor(kind).is_some();",
+                 "        || (allows_trailing_barrier_chain(kind) && pending_matches_predecessor);",
+                 "        || allows_trailing_barrier_chain(kind);",
                  "DiffusionDenoise must not chain a blocking Prefill step"),
                 ("output_bindings graph chains behind denoise",
                  "    let requires_empty_queue = requires_empty_queue || !descriptor.output_bindings.is_empty();",
@@ -1266,6 +1274,26 @@ def main():
                  "accounting.budgeted_anchor = None;",
                  "multi-chunk prefill must retain budgeted-anchor prompt-end fallback"),
             ])
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/checkpoints.rs",
+                "scheduler::checkpoints::tests::defer_uneconomical_anchor_retains_deferred_prompt_end_across_multi_chunk_prefill",
+                [
+                    (
+                        "dropped multi-chunk deferred-anchor latch",
+                        "                } else if request.defer_uneconomical_anchor\n"
+                        "                    && request.prefix_tokens != raw_anchor as u64\n"
+                        "                    && let Some((latched_raw, latched_prompt, chosen)) =\n"
+                        "                        accounting.budgeted_anchor\n"
+                        "                    && latched_raw == raw_anchor\n"
+                        "                    && latched_prompt == request.prompt_tokens\n"
+                        "                {\n"
+                        "                    (chosen, 0)\n",
+                        "                } else if false {\n                    (raw_anchor, 0)\n",
+                        "chunk after raw_anchor must preserve deferred anchor latch",
+                    ),
+                ],
+            )
             check_mutations(cargo, ROOT / "helios/src/async_transfer/scheduler.rs", CHECKS[8][1], [
                 ("unconfirmed async transfer drain",
                  "if stream_drained\n                    && self.inflight_io.is_empty()\n                    && self.inflight_dma.is_empty()\n                    && self.inflight_d2h.is_empty()\n                {\n                    self.state = ChannelState::Stopped;",
@@ -1399,6 +1427,71 @@ def main():
             )
             check_mutations(
                 cargo,
+                ROOT / "helios/src/model/packing.rs",
+                "model::tests::audio_encode_packing_rejects_scalar_packed_prefill_and_validates_prompt_data",
+                [
+                    ("packed prefill audio lane bypass",
+                     "                if live.audio_slot.is_some() {\n"
+                     "                    return Err(\"packed prefill graph does not support audio-conditioned lanes\".into());\n"
+                     "                }",
+                     "                if false {\n"
+                     "                    return Err(\"packed prefill graph does not support audio-conditioned lanes\".into());\n"
+                     "                }",
+                     "packed prefill must reject audio-conditioned lanes"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::policy_tests::audio_encode_lifecycle_guards_ttft_and_packed_prefill_exclusion",
+                [
+                    ("assign_audio_input once-only guard bypass",
+                     "        if request.last_use != Fence(0)\n"
+                     "            || request.audio_encode_pending\n"
+                     "            || request.audio_slot.is_some()\n"
+                     "        {",
+                     "        if false {",
+                     "assign_audio_input must enforce its once-only guard"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/policy.rs",
+                "scheduler::policy_tests::audio_encode_lifecycle_guards_ttft_and_packed_prefill_exclusion",
+                [
+                    ("following_kind audio_encode_pending guard bypass",
+                     "                if r.audio_encode_pending && kind != GraphKind::AudioEncode {\n"
+                     "                    return None;\n"
+                     "                }",
+                     "                if false {\n"
+                     "                    return None;\n"
+                     "                }",
+                     "following_kind must withhold Prefill while audio_encode_pending is true"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/execution/transport.rs",
+                "execution::tests::decode_records_scopes_nonzero_reserved_to_active_audio_lanes_and_validates_sample_bounds",
+                [
+                    ("validate_audio_output_samples upper bound bypass",
+                     "        if count > max_samples {\n"
+                     "            return Err(Error::execution(\n"
+                     "                ExecutionError::Completion,\n"
+                     "                \"audio output_samples exceeds declared AUDIO_PCM_F32 capacity\",\n"
+                     "            ));\n"
+                     "        }",
+                     "        if false {\n"
+                     "            return Err(Error::execution(\n"
+                     "                ExecutionError::Completion,\n"
+                     "                \"audio output_samples exceeds declared AUDIO_PCM_F32 capacity\",\n"
+                     "            ));\n"
+                     "        }",
+                     "validate_audio_output_samples must enforce max_samples"),
+                ],
+            )
+            check_mutations(
+                cargo,
                 ROOT / "helios/src/scheduler.rs",
                 "model::tests::packed_prefill_contract_validation_and_multi_lane_packing",
                 [
@@ -1520,6 +1613,38 @@ def main():
                      "                let _ = page;\n"
                      "                if self.page_snapshot_refs[page as usize] == 0 {",
                      "snapshot-aliased page must be removed from free_pages"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::tests::pipelined_errored_prefill_drains_without_resurrection",
+                [
+                    ("pipelined errored completion resurrection bypass",
+                     "                        let errored = record.status == 3 || request.error_code.is_some();",
+                     "                        let errored = record.status == 3;",
+                     "must not resurrect errored request"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/rounds.rs",
+                "scheduler::policy_tests::pipelined_decode_and_speculative_error_drains_cleanly_without_forecast_pollution",
+                [
+                    ("draining errored speculative forecast pollution bypass",
+                     "            if !matches!(record.status, 1 | 2)\n"
+                     "                || vector.emitted_count == 0\n"
+                     "                || !self.request(lane.request).is_ok_and(|r| r.error_code.is_none())\n"
+                     "            {\n"
+                     "                continue;\n"
+                     "            }",
+                     "            if !matches!(record.status, 1 | 2)\n"
+                     "                || vector.emitted_count == 0\n"
+                     "                || self.request(lane.request).is_err()\n"
+                     "            {\n"
+                     "                continue;\n"
+                     "            }",
+                     "draining errored speculative lane must not pollute forecast population"),
                 ],
             )
             restored_bin = build_test_binary(cargo)

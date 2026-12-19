@@ -2835,8 +2835,8 @@ fn ordinary_income_excludes_queued_wall_wait_and_idle_retains_credit_while_abort
 #[test]
 fn saved_fresh_plans_gain_a_physical_staleness_feedback_barrier_at_commit() {
     // Already-measured ordinary Decode plans refresh expired TTL estimates asynchronously from
-    // queued CUDA event timing (`timing.gpu_ns`), while lifecycle / empty-queue-gated plans (such
-    // as Init) and probes still enforce a staleness barrier at commit.
+    // queued CUDA event timing (`timing.gpu_ns`), while state-lifecycle plans (such as Init)
+    // and probes still enforce a staleness barrier at commit.
     let mut s = engine(2, false);
     let a = add(&mut s, 1, 64, 4096);
     let b = add(&mut s, 2, 64, 4096);
@@ -2860,29 +2860,29 @@ fn saved_fresh_plans_gain_a_physical_staleness_feedback_barrier_at_commit() {
     assert!(s.costs.is_fresh(cost::Key::from_step(&first)));
     complete_timed(&mut s, &second, Fence(fence.0 + 1), 0, false, timing);
 
-    // Conversely, a saved Init plan requires an empty queue (both fresh and stale)
-    // and blocks following work once committed (Lifecycle.tla FeedbackIsExclusive).
+    // Conversely, a saved Init plan is a feedback step that chains behind a slot-disjoint
+    // in-flight Decode only while its cost is fresh; once stale, it requires an empty queue.
     let mut s2 = engine(2, false);
     let d = add(&mut s2, 1, 64, 4096);
     ready(&mut s2, &[d]);
     let w = add(&mut s2, 2, 64, 4096);
     let saved_init = s2.phase_plan(GraphKind::Init, Some(w));
     assert!(s2.plan_requires_feedback(&saved_init));
+    let f_dec = Fence(s2.submitted.0 + 1);
+    let dec = s2.phase_plan(GraphKind::Decode, Some(d));
+    s2.commit(&dec, f_dec).unwrap();
     assert!(
-        s2.plan_requires_empty_queue(&saved_init),
-        "Init must require an empty queue"
+        !s2.plan_requires_empty_queue(&saved_init),
+        "fresh slot-disjoint Init may chain behind an in-flight Decode"
     );
     s2.advance_to(s2.now_ns + s2.policy.estimate_ttl_ns).unwrap();
     assert!(
         s2.plan_requires_empty_queue(&saved_init),
         "stale Init must require an empty queue at commit"
     );
-    let f_dec = Fence(s2.submitted.0 + 1);
-    let dec = s2.phase_plan(GraphKind::Decode, Some(d));
-    s2.commit(&dec, f_dec).unwrap();
     assert!(
         s2.commit(&saved_init, Fence(f_dec.0 + 1)).is_err(),
-        "saved Init must be rejected behind an in-flight Decode"
+        "stale saved Init must be rejected behind an in-flight Decode"
     );
 }
 
@@ -3009,6 +3009,89 @@ fn acceptance_learning_escapes_width_one_and_pays_for_complete_rounds() {
     }
     assert!(recovered, "an improved request must escape width one");
     assert!(probe_charge_ns > 0);
+}
+
+#[test]
+fn width_one_wakeup_probe_ranks_by_optimistic_value_rate_and_respects_guards() {
+    let mut s = engine(1, true);
+    s.configure_policy(PolicyConfig::throughput()).unwrap();
+    let handle = add(&mut s, 1, 64, 4096);
+    ready(&mut s, &[handle]);
+    let generated = s.request(handle).unwrap().generated_tokens;
+    for _ in 0..256 {
+        s.request_mut(handle)
+            .unwrap()
+            .acceptance
+            .observe(generated, 7, 0, true, None);
+    }
+
+    // Width 1 wins both ordinary and optimistic selection so the UCB branch returns None.
+    // Width 4 has strictly higher optimistic ValueRate than narrower width 2.
+    set_cost(&mut s, GraphKind::Speculative, 1, 1, 10 * MS);
+    set_cost(&mut s, GraphKind::Speculative, 1, 2, 18 * MS);
+    set_cost(&mut s, GraphKind::Speculative, 1, 4, 15 * MS);
+    for width in [3, 5, 6, 7, 8] {
+        set_cost(&mut s, GraphKind::Speculative, 1, width, 30 * MS);
+    }
+
+    let (values, age_price, _) = s.lane_values(s.window_remaining().unwrap());
+    let mut ordinary_candidates = Vec::new();
+    s.candidates(&mut ordinary_candidates, &values, age_price);
+    let ordinary_count = s.prune_padding(&mut ordinary_candidates);
+    let ordinary = ordinary_candidates[..ordinary_count]
+        .iter()
+        .copied()
+        .max_by(|a, b| a.rate.compare(b.rate))
+        .unwrap();
+    assert_eq!(ordinary.kind, GraphKind::Speculative);
+    assert_eq!((ordinary.draft_tokens, ordinary.capacity), (0, 1));
+
+    let mut optimistic_candidates = Vec::new();
+    s.packed_round_candidates(&mut optimistic_candidates, &values, age_price, true);
+    assert!(
+        optimistic_candidates
+            .iter()
+            .filter(|c| c.kind == GraphKind::Speculative && c.capacity > 1)
+            .all(|c| !c.rate.compare(ordinary.rate).is_gt()),
+        "precondition: all wider speculative candidates must have optimistic rate <= ordinary"
+    );
+
+    // Fallback selects width 4 over narrower width 2 because width 4 has higher optimistic ValueRate.
+    let probe = s.acceptance_probe(ordinary, &values, age_price).unwrap();
+    assert_eq!(probe.capacity, 4);
+
+    // Non-speculative or non-width-one ordinary winners must not enter the wakeup fallback.
+    let decode_ordinary = Candidate { kind: GraphKind::Decode, ..ordinary };
+    assert!(s.acceptance_probe(decode_ordinary, &values, age_price).is_none());
+    let wide_ordinary = Candidate { draft_tokens: 1, capacity: 2, ..ordinary };
+    assert!(s.acceptance_probe(wide_ordinary, &values, age_price).is_none());
+
+    // eligible_probe requires strictly more remaining output tokens than the probe width.
+    let orig_max_new = s.request(handle).unwrap().max_new_tokens;
+    s.request_mut(handle).unwrap().max_new_tokens = generated + 4;
+    assert_eq!(s.acceptance_probe(ordinary, &values, age_price).unwrap().capacity, 2);
+    s.request_mut(handle).unwrap().max_new_tokens = generated + 2;
+    assert!(s.acceptance_probe(ordinary, &values, age_price).is_none());
+    s.request_mut(handle).unwrap().max_new_tokens = orig_max_new;
+
+    // eligible_probe requires strictly more remaining sequence tokens than the probe width.
+    let orig_max_seq = s.limits.max_sequence_tokens;
+    let consumed = s.request(handle).unwrap().scheduled_consumed as usize;
+    s.limits.max_sequence_tokens = consumed + 4;
+    assert_eq!(s.acceptance_probe(ordinary, &values, age_price).unwrap().capacity, 2);
+    s.limits.max_sequence_tokens = consumed + 2;
+    assert!(s.acceptance_probe(ordinary, &values, age_price).is_none());
+    s.limits.max_sequence_tokens = orig_max_seq;
+
+    // Reversing the duration advantage selects width 2 over width 4.
+    set_cost(&mut s, GraphKind::Speculative, 1, 2, 13 * MS);
+    set_cost(&mut s, GraphKind::Speculative, 1, 4, 25 * MS);
+    assert_eq!(s.acceptance_probe(ordinary, &values, age_price).unwrap().capacity, 2);
+
+    // Verify exact ValueRate::compare score tie prefers shorter duration under max_by.
+    let shorter = ValueRate { duration_ns: 13 * MS, score: 0.08 };
+    let longer = ValueRate { duration_ns: 16 * MS, score: 0.08 };
+    assert!(shorter.compare(longer).is_gt());
 }
 
 #[test]
@@ -3385,7 +3468,7 @@ fn execute_phase(s: &mut RequestScheduler, kind: GraphKind, handle: RequestHandl
 }
 
 #[test]
-fn terminal_snapshot_drains_queued_decode_before_another_submission() {
+fn terminal_snapshot_chains_behind_disjoint_decode_and_blocks_following_submissions() {
     let mut s = engine(2, false);
     s.configure_policy(PolicyConfig::throughput()).unwrap();
     let terminal = add(&mut s, 1, 64, 2);
@@ -3406,16 +3489,22 @@ fn terminal_snapshot_drains_queued_decode_before_another_submission() {
     complete_timed(&mut s, &finish, a, 0, true, gpu_time(MS));
     assert_eq!(s.request(terminal).unwrap().phase, RequestPhase::Snapshot);
     assert_eq!(s.submissions.len(), 1);
-    assert!(s.plan().is_none(), "terminal cleanup must stop refilling the pipeline");
-    complete_timed(&mut s, &other, b, 0, true, gpu_time(MS));
+    // Disjoint-slot terminal Snapshot chains directly behind in-flight Decode (`continuing`)
+    // without draining the pipeline, while still blocking any further submission behind it.
     let publications = s.stats().snapshot_publications;
     let plan = s.plan().unwrap();
     assert_eq!(plan.kind, GraphKind::Snapshot);
     assert_eq!(plan.lanes[0].request, terminal);
+    assert!(s.plan_requires_feedback(&plan));
+    assert!(!s.plan_requires_empty_queue(&plan));
     let c = Fence(b.0 + 1);
     s.commit(&plan, c).unwrap();
+    assert_eq!(s.submissions.len(), 2);
+    assert!(s.plan().is_none(), "terminal Snapshot still blocks following submissions");
+    complete_timed(&mut s, &other, b, 0, true, gpu_time(MS));
     assert_eq!(s.request(terminal).unwrap().phase, RequestPhase::Snapshot);
     assert_eq!(s.stats().snapshot_publications, publications);
+    assert!(s.plan().is_none(), "pending Snapshot blocks following submissions until completion");
     complete_timed(&mut s, &plan, c, 0, true, gpu_time(MS / 10));
     assert!(s.request(terminal).is_err());
     assert_eq!(s.stats().snapshot_publications, publications + 1);
@@ -3635,7 +3724,7 @@ fn feedback_prefill_tails_progress_before_existing_generations_finish() {
 }
 
 #[test]
-fn higher_value_feedback_work_drains_but_never_crosses_an_inflight_barrier() {
+fn higher_value_init_chains_behind_disjoint_decode_but_never_crosses_its_barrier() {
     let mut s = feedback_window_engine(None, PolicyConfig::throughput());
     set_cost(&mut s, GraphKind::Decode, 1, 1, 10 * MS);
     let existing = add(&mut s, 1, 64, 128);
@@ -3648,6 +3737,51 @@ fn higher_value_feedback_work_drains_but_never_crosses_an_inflight_barrier() {
         set_cost(&mut s, GraphKind::Prefill, 1, capacity, MS);
     }
     let waiting = add(&mut s, 2, 54, 128);
+    // Disjoint-slot Init chains directly behind in-flight Decode instead of draining, while
+    // retaining its trailing feedback barrier so nothing crosses it.
+    let feedback = s.plan().unwrap();
+    assert_eq!(feedback.kind, GraphKind::Init);
+    assert!(feedback.requires_feedback && feedback.lanes.iter().any(|l| l.request == waiting));
+    assert!(!s.plan_requires_empty_queue(&feedback));
+    let next = Fence(s.submitted.0 + 1);
+    s.commit(&feedback, next).unwrap();
+    assert!(s.plan().is_none(), "feedback still blocks following work until completion");
+    let finish = s.submissions[&fence].expected_finish_ns;
+    s.advance_to(finish).unwrap();
+    complete_timed(
+        &mut s,
+        &plan,
+        fence,
+        0,
+        true,
+        gpu_time(plan.estimated_duration_ns()),
+    );
+    assert!(s.plan().is_none(), "in-flight Init still blocks following work after Decode finishes");
+}
+
+#[test]
+fn grammar_constrained_init_drains_inflight_decode_and_never_crosses_its_barrier() {
+    // Grammar-constrained lanes need an exclusive feedback window, so an Init that would
+    // otherwise chain on a disjoint slot waits for the queue to drain instead.
+    let mut s = feedback_window_engine(None, PolicyConfig::throughput());
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 10 * MS);
+    let existing = add(&mut s, 1, 64, 128);
+    ready(&mut s, &[existing]);
+    let plan = s.plan().unwrap();
+    assert_eq!(plan.kind, GraphKind::Decode);
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&plan, fence).unwrap();
+    for capacity in [64, 128, 256, 512] {
+        set_cost(&mut s, GraphKind::Prefill, 1, capacity, MS);
+    }
+    let waiting = add(&mut s, 2, 54, 128);
+    s.request_mut(waiting).unwrap().grammar_constrained = true;
+    let init = s.phase_plan(GraphKind::Init, Some(waiting));
+    assert!(s.plan_requires_feedback(&init));
+    assert!(
+        s.plan_requires_empty_queue(&init),
+        "grammar-constrained Init must drain the in-flight Decode"
+    );
     assert!(
         s.plan().is_none(),
         "refilling decode hides higher-value feedback work"
@@ -3663,7 +3797,6 @@ fn higher_value_feedback_work_drains_but_never_crosses_an_inflight_barrier() {
         gpu_time(plan.estimated_duration_ns()),
     );
     let feedback = s.plan().unwrap();
-    // The arriving request first needs its feedback-only initialization.
     assert_eq!(feedback.kind, GraphKind::Init);
     assert!(feedback.requires_feedback && feedback.lanes.iter().any(|l| l.request == waiting));
     let next = Fence(s.submitted.0 + 1);
@@ -8100,9 +8233,7 @@ fn terminal_prefill_clearing_deferred_state_at_interior_anchor_preserves_wait() 
 }
 
 #[test]
-fn nonterminal_prefill_drains_when_active_decoders_exist_and_pipelines_when_idle() {
-    // With an active decoder under balanced policy (decode_age_price > 0), nonterminal
-    // Prefill must require completion feedback so decoders re-compete after every chunk.
+fn nonterminal_prefill_drains_with_age_priced_decoders_but_pipelines_for_throughput() {
     let mut s = interactive_engine(2, false);
     let decoder = add(&mut s, 1, 64, 128);
     ready(&mut s, &[decoder]);
@@ -8110,13 +8241,13 @@ fn nonterminal_prefill_drains_when_active_decoders_exist_and_pipelines_when_idle
     initialize(&mut s, prefill);
     let plan = s.phase_plan(GraphKind::Prefill, Some(prefill));
     assert_eq!((plan.kind, plan.token_capacity), (GraphKind::Prefill, 4096));
-    assert!(
-        s.plan_requires_feedback(&plan),
-        "nonterminal prefill must drain when active age-priced decoders exist"
-    );
+    assert!(s.plan_requires_feedback(&plan));
+    assert!(s.plan_requires_empty_queue(&plan));
     let fence = Fence(s.submitted.0 + 1);
     s.commit(&plan, fence).unwrap();
-    assert!(s.plan().is_none(), "second frame must not queue ahead of active decoders");
+    assert!(s.plan().is_none(), "all streams must re-compete after prefill completes");
+    let decode = s.phase_plan(GraphKind::Decode, Some(decoder));
+    assert!(s.commit(&decode, Fence(fence.0 + 1)).is_err());
     complete(&mut s, &plan, fence, 0, false);
 
     // Under throughput policy (decode_age_price == 0), nonterminal prefill still pipelines
@@ -8325,9 +8456,9 @@ fn gb10_prefill_storm_unblocks_smaller_prefill_chunks_and_eliminates_one_second_
     {
         steps += 1;
         let plan = s.plan().unwrap();
-        // Every nonterminal prefill step must drain while active decoders exist.
         if plan.kind == GraphKind::Prefill {
             assert!(s.plan_requires_feedback(&plan));
+            assert!(s.plan_requires_empty_queue(&plan));
         }
         // Deferred prefill invariant: Prefill(128) must never execute while deferred_prefill is set.
         if plan.kind == GraphKind::Prefill && plan.token_capacity == 128 {
@@ -9101,10 +9232,8 @@ fn has_active_age_priced_stream_covers_resume_and_terminal_cleanup_branches() {
     initialize(&mut s_bal, prefill);
     assert!(s_bal.has_active_age_priced_stream());
     let plan = s_bal.phase_plan(GraphKind::Prefill, Some(prefill));
-    assert!(
-        s_bal.plan_requires_feedback(&plan),
-        "nonterminal Prefill must drain when an active Resume stream is age-priced"
-    );
+    assert!(s_bal.plan_requires_feedback(&plan));
+    assert!(s_bal.plan_requires_empty_queue(&plan));
 
     // Solo prefill and active Decode under throughput (decode_age_price == 0) keep two-frame
     // pipelining without a terminal_cleanup stream.
@@ -9163,10 +9292,8 @@ fn has_active_age_priced_stream_covers_resume_and_terminal_cleanup_branches() {
     initialize(&mut t, prefill_t);
     assert!(t.has_active_age_priced_stream());
     let plan_t = t.phase_plan(GraphKind::Prefill, Some(prefill_t));
-    assert!(
-        t.plan_requires_feedback(&plan_t),
-        "nonterminal Prefill must drain when a terminal-cleanup stream is age-priced"
-    );
+    assert!(t.plan_requires_feedback(&plan_t));
+    assert!(t.plan_requires_empty_queue(&plan_t));
 
     let mut t_zero = interactive_engine(2, false);
     t_zero
@@ -11240,6 +11367,7 @@ fn packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting() {
         let held_page = s.free_pages.pop_first().unwrap();
         s.retired.push(RetiredRequest {
             image_slot: None,
+            audio_slot: None,
             pages: vec![held_page],
             snapshots: [None; 5],
             slot: 3,
@@ -14849,4 +14977,389 @@ fn mixed_resize_prefill_and_discovery_respect_async_grammar_coverage() {
     );
     assert_eq!(plan.lanes.len(), 2);
     assert_eq!(plan.step.mixed.as_ref().unwrap().prefill_capacity, 2048);
+}
+
+#[test]
+fn audio_encode_lifecycle_guards_ttft_and_packed_prefill_exclusion() {
+    let mut scheduler = engine(4, false);
+    let mut graphs = super::tests::duration_graphs(4);
+    graphs.push(crate::execution::GraphDescriptor {
+        name: "audio_encode".into(),
+        kind: GraphKind::AudioEncode,
+        sampling_mode: SamplingMode::General,
+        handle: 99,
+        batch_capacity: 1,
+        token_capacity: 1,
+        packed_token_capacity: 0,
+        prefill_capacity: 0,
+        draft_tokens: 0,
+        confidence_width: 0,
+        grammar_delivery: false,
+        estimated_duration_ns: MS,
+        input_bindings: vec![],
+        output_bindings: vec![],
+        tuned_bindings: vec![],
+    });
+    scheduler.measured_graph_durations(&graphs).unwrap();
+    scheduler.set_audio_input_slots(2);
+    scheduler
+        .packed_prefill_graphs(&[(GraphKind::Prefill, 2, 64, 128)])
+        .unwrap();
+
+    let audio_req = add(&mut scheduler, 1, 32, 8);
+    let audio_req2 = add(&mut scheduler, 2, 32, 8);
+    let text_req = add(&mut scheduler, 3, 32, 8);
+
+    // assign_audio_input succeeds once, consumes slot 0 while slot 1 remains free, and rejects a
+    // second call on the same request via the once-only guard (not Capacity).
+    assert!(scheduler.has_available_audio_slot());
+    assert_eq!(scheduler.free_audio_slot_count(), 2);
+    let slot = scheduler.assign_audio_input(audio_req).unwrap();
+    assert_eq!(slot, 0);
+    assert!(scheduler.has_available_audio_slot());
+    assert_eq!(scheduler.free_audio_slot_count(), 1);
+    let dup_err = scheduler
+        .assign_audio_input(audio_req)
+        .expect_err("assign_audio_input must enforce its once-only guard");
+    assert!(
+        dup_err
+            .to_string()
+            .contains("audio reference must be assigned once"),
+        "unexpected error: {dup_err}"
+    );
+    assert_eq!(scheduler.assign_audio_input(audio_req2).unwrap(), 1);
+    assert!(!scheduler.has_available_audio_slot());
+    assert_eq!(scheduler.free_audio_slot_count(), 0);
+    assert!(
+        matches!(
+            scheduler.assign_audio_input(text_req),
+            Err(crate::Error::Admission(crate::AdmissionError::Capacity(_)))
+        ),
+        "third request must fail with Capacity when audio slots are exhausted"
+    );
+    scheduler.cancel(audio_req2).unwrap();
+    assert_eq!(scheduler.free_audio_slot_count(), 1);
+
+    // Phase begins at Initialize (for cold start) -> AudioEncode -> Prefill.
+    // While audio_encode_pending is true, following_kind must withhold Prefill from Init.
+    {
+        let live = scheduler.request(audio_req).unwrap();
+        assert!(live.audio_encode_pending);
+        assert!(
+            scheduler.following_kind(live, GraphKind::Init).is_none(),
+            "following_kind must withhold Prefill while audio_encode_pending is true"
+        );
+        assert_eq!(
+            scheduler.following_kind(live, GraphKind::AudioEncode),
+            Some(GraphKind::Prefill)
+        );
+    }
+
+    // Initialize both requests; audio_req moves to RequestPhase::AudioEncode (awaiting_first_token == true).
+    initialize(&mut scheduler, audio_req);
+    initialize(&mut scheduler, text_req);
+    assert_eq!(
+        scheduler.request(audio_req).unwrap().phase,
+        RequestPhase::AudioEncode
+    );
+    assert!(policy::awaiting_first_token(
+        scheduler.request(audio_req).unwrap()
+    ));
+
+    // TTFT guard and phase_plan must produce an AudioEncode candidate for audio_req.
+    let (values, age_price, _) = scheduler.lane_values(0);
+    let mut ttft = Vec::new();
+    let mut curves = policy::CurveCache::new(false);
+    scheduler.ttft_candidates(
+        &mut ttft,
+        scheduler.request(audio_req).unwrap(),
+        &values,
+        age_price,
+        &mut curves,
+    );
+    assert!(
+        ttft.iter().any(|c| c.kind == GraphKind::AudioEncode),
+        "ttft_candidates must include GraphKind::AudioEncode"
+    );
+    let forced = scheduler.phase_plan(GraphKind::AudioEncode, Some(audio_req));
+    assert_eq!(forced.kind, GraphKind::AudioEncode);
+    assert_eq!(forced.lanes.len(), 1);
+    assert_eq!(forced.lanes[0].request, audio_req);
+
+    // Complete AudioEncode via normal plan() when audio_req is in AudioEncode -> advances to Prefill
+    // while holding audio_slot 0.
+    let mut saw_audio_encode = false;
+    for _ in 0..16 {
+        let planned = step(&mut scheduler, 0);
+        if planned.kind == GraphKind::AudioEncode {
+            saw_audio_encode = true;
+            break;
+        }
+    }
+    assert!(saw_audio_encode, "scheduler.plan() must schedule GraphKind::AudioEncode");
+    assert_eq!(scheduler.request(audio_req).unwrap().phase, RequestPhase::Prefill);
+    assert!(!scheduler.request(audio_req).unwrap().audio_encode_pending);
+    assert_eq!(scheduler.request(audio_req).unwrap().audio_slot, Some(0));
+
+    // Packed prefill must exclude the audio-conditioned request while admitting text-only requests.
+    let text_req2 = add(&mut scheduler, 4, 32, 8);
+    initialize(&mut scheduler, text_req2);
+    assert!(!RequestScheduler::is_text_only_prefill_request(
+        scheduler.request(audio_req).unwrap()
+    ));
+    assert!(RequestScheduler::is_text_only_prefill_request(
+        scheduler.request(text_req2).unwrap()
+    ));
+
+    // Audio slot is retained until retirement and released back to free_audio_slots once retired.
+    let fence = scheduler.completed();
+    scheduler.cancel(audio_req).unwrap();
+    assert_eq!(scheduler.free_audio_slot_count(), 2);
+    assert!(scheduler.has_available_audio_slot());
+    let _ = fence;
+}
+
+#[test]
+fn winning_prefill_waits_for_observed_decode_or_speculative_service() {
+    for generation in [GraphKind::Decode, GraphKind::Speculative] {
+        let mut s = interactive_engine(2, generation == GraphKind::Speculative);
+        let decoder = add(&mut s, 1, 64, 128);
+        ready(&mut s, &[decoder]);
+        let decode = s.plan().unwrap();
+        assert_eq!(decode.kind, generation);
+        assert!(!decode.requires_feedback);
+
+        let prompt = add(&mut s, 2, 9_621, 128);
+        initialize(&mut s, prompt);
+        set_cost(&mut s, GraphKind::Prefill, 1, 4096, 8 * MS);
+        let prefill = s.plan().unwrap();
+        assert_eq!(prefill.kind, GraphKind::Prefill);
+        assert_eq!(prefill.lanes[0].request, prompt);
+        let fence = Fence(s.submitted.0 + 1);
+        s.commit(&decode, fence).unwrap();
+
+        // The queued decode projects a delivery, but cannot authorize the next chunk.
+        assert!(s.plan().is_none(), "prefill must not follow projected {generation:?} service");
+        let next = Fence(fence.0 + 1);
+        assert!(s.commit(&prefill, next).is_err());
+        s.advance_to(s.submissions[&fence].expected_finish_ns).unwrap();
+        complete_timed(
+            &mut s,
+            &decode,
+            fence,
+            0,
+            true,
+            gpu_time(decode.estimated_duration_ns()),
+        );
+
+        let chunk = s.plan().unwrap();
+        assert_eq!(chunk.kind, GraphKind::Prefill);
+        assert_eq!(chunk.lanes[0].start_position, 0);
+        s.commit(&chunk, next).unwrap();
+        assert!(s.plan().is_none());
+        complete(&mut s, &chunk, next, 0, false);
+        assert_eq!(s.request(prompt).unwrap().consumed_tokens, chunk.lanes[0].tokens as u64);
+    }
+}
+
+#[test]
+fn disjoint_state_lifecycle_micrographs_chain_behind_text_and_block_following() {
+    let mut s = interactive_engine(3, false);
+    let decoder = add(&mut s, 1, 64, 128);
+    ready(&mut s, &[decoder]);
+    let newcomer = add(&mut s, 2, 128, 64);
+    let resumer = add(&mut s, 3, 64, 64);
+    initialize(&mut s, resumer);
+    {
+        let r = s.request_mut(resumer).unwrap();
+        r.phase = RequestPhase::Resume;
+        r.consumed_tokens = 64;
+        r.scheduled_consumed = 64;
+        r.generated_tokens = 0;
+    }
+
+    // Disjoint Init chains behind in-flight Decode, and blocks following frames until done.
+    let dec = s.phase_plan(GraphKind::Decode, Some(decoder));
+    let f1 = Fence(s.submitted.0 + 1);
+    s.commit(&dec, f1).unwrap();
+    let init = s.phase_plan(GraphKind::Init, Some(newcomer));
+    assert!(s.plan_requires_feedback(&init));
+    assert!(!s.plan_requires_empty_queue(&init));
+    let f2 = Fence(f1.0 + 1);
+    s.commit(&init, f2).unwrap();
+    assert_eq!(s.submissions.len(), 2);
+    assert!(s.plan().is_none());
+    complete(&mut s, &dec, f1, 0, false);
+    assert!(s.plan().is_none());
+    complete(&mut s, &init, f2, 0, false);
+
+    // Disjoint Resume chains behind in-flight Decode unless grammar-constrained.
+    let dec2 = s.phase_plan(GraphKind::Decode, Some(decoder));
+    let f3 = Fence(f2.0 + 1);
+    s.commit(&dec2, f3).unwrap();
+    let resume = s.phase_plan(GraphKind::Resume, Some(resumer));
+    assert!(s.plan_requires_feedback(&resume));
+    assert!(!s.plan_requires_empty_queue(&resume));
+    s.request_mut(resumer).unwrap().grammar_constrained = true;
+    assert!(
+        s.plan_requires_empty_queue(&resume),
+        "grammar-constrained Resume must still require an empty queue"
+    );
+    s.request_mut(resumer).unwrap().grammar_constrained = false;
+    let resume = s.phase_plan(GraphKind::Resume, Some(resumer));
+    assert!(!s.plan_requires_empty_queue(&resume));
+    let f4 = Fence(f3.0 + 1);
+    s.commit(&resume, f4).unwrap();
+    assert_eq!(s.submissions.len(), 2);
+    complete(&mut s, &dec2, f3, 0, false);
+    complete(&mut s, &resume, f4, 0, false);
+}
+
+#[test]
+fn pipelined_decode_and_speculative_error_drains_cleanly_without_forecast_pollution() {
+    // Part 1: Pipelined Decode frames where Frame 1 errors (status == 3, error_code == 7)
+    // and Frame 2 drains with status 1 (progressed beyond frozen counters OR zero-token) or status 2.
+    for (frame2_status, gen_delta, tok_id) in [(1, 2i64, 42i64), (1, 0i64, -1i64), (2, 2i64, 42i64)]
+    {
+        let mut s = engine(1, false);
+        let h = add(&mut s, 1, 64, 16);
+        ready(&mut s, &[h]);
+        let frozen_consumed = s.request(h).unwrap().consumed_tokens;
+        let frozen_generated = s.request(h).unwrap().generated_tokens;
+        let pre_error_prefix = s.request(h).unwrap().prefix;
+
+        let frame1 = s.plan().unwrap();
+        assert_eq!(frame1.kind, GraphKind::Decode);
+        let f1 = Fence(s.submitted.0 + 1);
+        s.commit(&frame1, f1).unwrap();
+
+        let frame2 = s.plan().unwrap();
+        assert_eq!(frame2.kind, GraphKind::Decode);
+        let f2 = Fence(s.submitted.0 + 1);
+        s.commit(&frame2, f2).unwrap();
+        assert_eq!(s.request(h).unwrap().pending, 2);
+
+        // Frame 1 fails with status == 3, error_code == 7.
+        let mut rec1 = completion_records(&s, &frame1, f1, 0);
+        let r1 = &mut rec1[h.slot as usize];
+        r1.status = 3;
+        r1.error_code = 7;
+        r1.consumed_tokens = frozen_consumed as i64;
+        r1.generated_tokens = frozen_generated as i64;
+        r1.token_id = -1;
+        let out1 = s.complete(f1, &rec1, gpu_time(MS)).unwrap();
+        assert!(out1.is_empty());
+        assert_eq!(s.request(h).unwrap().phase, RequestPhase::Finishing);
+        assert_eq!(s.request(h).unwrap().error_code, Some(7));
+        assert_eq!(s.request(h).unwrap().pending, 1);
+
+        // Frame 2 drains with progressed/zero-token counters relative to frozen pre-error state.
+        let mut rec2 = completion_records(&s, &frame2, f2, 0);
+        let r2 = &mut rec2[h.slot as usize];
+        r2.status = frame2_status;
+        r2.error_code = 0;
+        r2.consumed_tokens = (frame2.lanes[0].start_position + frame2.lanes[0].tokens as u64) as i64;
+        r2.generated_tokens = frozen_generated as i64 + gen_delta;
+        r2.token_id = tok_id;
+        let out2 = s
+            .complete(f2, &rec2, gpu_time(MS))
+            .expect("draining pipelined Decode frame on errored request must succeed");
+        assert!(out2.is_empty());
+        let req = s.request(h).unwrap();
+        assert_eq!(req.phase, RequestPhase::Finishing);
+        assert_eq!(req.error_code, Some(7));
+        assert_eq!(req.consumed_tokens, frozen_consumed);
+        assert_eq!(req.generated_tokens, frozen_generated);
+        assert_eq!(req.pending, 0);
+        assert_eq!(s.finish(h).unwrap(), pre_error_prefix);
+        s.assert_idle().unwrap();
+    }
+
+    // Part 2: Pipelined packed Speculative frames (with GPU confidence sidecar) where Frame 1
+    // errors and Frame 2 drains with status 1 or 2 and emitted_count > 0 (or zero-token status 1).
+    // Must drain cleanly, emit no tokens, skip acceptance observation, and NOT pollute `self.forecasts`.
+    for (frame2_status, vec_emitted, accepted_drafts, counter_delta) in [
+        (1, 2i64, 1i64, 4i64),
+        (2, 2i64, 1i64, 4i64),
+        (1, 0i64, 0i64, 0i64),
+    ] {
+        let mut s = single_lane_packed_engine(64);
+        let h = add(&mut s, 5, 64, 16);
+        ready(&mut s, &[h]);
+        let frozen_consumed = s.request(h).unwrap().consumed_tokens;
+        let frozen_generated = s.request(h).unwrap().generated_tokens;
+        let pre_error_prefix = s.request(h).unwrap().prefix;
+
+        let frame1 = s.plan().unwrap();
+        assert_eq!(frame1.kind, GraphKind::Speculative);
+        let f1 = Fence(s.submitted.0 + 1);
+        s.commit(&frame1, f1).unwrap();
+
+        let frame2 = s.plan().unwrap();
+        assert_eq!(frame2.kind, GraphKind::Speculative);
+        let f2 = Fence(s.submitted.0 + 1);
+        s.commit(&frame2, f2).unwrap();
+        assert_eq!(s.request(h).unwrap().pending, 2);
+
+        // Frame 1 fails with status == 3, error_code == 7.
+        let mut rec1 = packed_completion_records(&s, &frame1, f1, 0);
+        let r1 = &mut rec1[h.slot as usize];
+        r1.status = 3;
+        r1.error_code = 7;
+        r1.consumed_tokens = frozen_consumed as i64;
+        r1.generated_tokens = frozen_generated as i64;
+        r1.token_id = -1;
+        let v1 = r1.vector.as_mut().unwrap();
+        v1.emitted_count = 0;
+        v1.accepted_drafts = 0;
+        v1.tokens.fill(-1);
+        let out1 = s
+            .complete_packed_round(f1, &rec1, gpu_time(MS), &[vec![0.5; 15]])
+            .unwrap();
+        assert!(out1.is_empty());
+        assert_eq!(s.request(h).unwrap().error_code, Some(7));
+        assert_eq!(s.request(h).unwrap().phase, RequestPhase::Finishing);
+
+        let pop_before = s.forecasts.population.clone();
+        let req_forecast_before = s.forecasts.has_request_forecast(h);
+
+        // Frame 2 drains with GPU confidence sidecar (0.95) and progressed counters.
+        let mut rec2 = packed_completion_records(&s, &frame2, f2, accepted_drafts as usize);
+        let r2 = &mut rec2[h.slot as usize];
+        r2.status = frame2_status;
+        r2.error_code = 0;
+        r2.consumed_tokens = frozen_consumed as i64 + counter_delta;
+        r2.generated_tokens = frozen_generated as i64 + counter_delta;
+        let v2 = r2.vector.as_mut().unwrap();
+        v2.emitted_count = vec_emitted;
+        v2.accepted_drafts = accepted_drafts;
+        if vec_emitted == 0 {
+            v2.tokens.fill(-1);
+            r2.token_id = -1;
+        } else {
+            r2.token_id = v2.tokens[vec_emitted as usize - 1];
+        }
+        let out2 = s
+            .complete_packed_round(f2, &rec2, gpu_time(MS), &[vec![0.95; 15]])
+            .expect("draining pipelined Speculative frame on errored request must succeed");
+        assert!(out2.is_empty());
+        let req = s.request(h).unwrap();
+        assert_eq!(req.phase, RequestPhase::Finishing);
+        assert_eq!(req.error_code, Some(7));
+        assert_eq!(req.consumed_tokens, frozen_consumed);
+        assert_eq!(req.generated_tokens, frozen_generated);
+        assert_eq!(req.pending, 0);
+        assert_eq!(req.acceptance.rounds(), 0);
+        assert_eq!(
+            s.forecasts.population, pop_before,
+            "draining errored speculative lane must not pollute forecast population"
+        );
+        assert_eq!(
+            s.forecasts.has_request_forecast(h),
+            req_forecast_before,
+            "draining errored speculative lane must not create per-request forecast state"
+        );
+        assert_eq!(s.finish(h).unwrap(), pre_error_prefix);
+        s.assert_idle().unwrap();
+    }
 }

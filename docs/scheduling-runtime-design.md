@@ -25,7 +25,7 @@ The native catalog covers solo and optional packed multi-request `PREFILL` and
 `TERMINAL_PREFILL` ([packed-prefill-design.md](packed-prefill-design.md)),
 `SCORED_PREFILL`, `DECODE`, complete `SPECULATIVE` (proposals, optional GPU
 confidence/prefix allocation, verification, and commit as one quantum),
-`MIXED`, `VISION`, `RESUME`, `INIT`, `RESTORE`, and `SNAPSHOT`, plus
+`MIXED`, `VISION`, `AUDIO_ENCODE`, `RESUME`, `INIT`, `RESTORE`, and `SNAPSHOT`, plus
 `DIFFUSION_ENCODE`, `DIFFUSION_DENOISE`, and `DIFFUSION_DECODE` (scheduled
 alongside autoregressive steps via `RequestScheduler::plan_unified`,
 `DiffusionPolicyConfig`, and `FixedCostTable` cost modeling; see
@@ -114,10 +114,12 @@ The population prior starts at `0.5^d` (weight `4.0`, EWMA cap `64.0`) and
 updates once per round: from completed sidecars on models with any
 GPU-allocating graph, or along the survival-weighted conditional chain rule
 (`w_0 = 1.0`, `w_d > 1e-6`, live non-error lanes) otherwise. Per-request step
-estimates seed at weight `2` (population without GPU confidence; conditional
-`0.5` with it), cap at `128`, age with a 128-token half-life, and keep
-unobserved suffixes at conditional means. On GPU-confidence models (`rounds.rs`),
-two completed-round corrections adjust pricing:
+estimates (`PrefixEstimate` in `speculation.rs`, shared by host
+`AcceptanceProfile` and GPU-confidence `Forecast::prefixes`) seed at weight `2`
+(population without GPU confidence; conditional `0.5` with it), cap at `40`,
+age with a 32-token half-life, and keep unobserved suffixes at conditional
+means. On GPU-confidence models (`rounds.rs`), two completed-round corrections
+adjust pricing:
 
 - **Hierarchical calibration (`DepthCalibration` + `RequestCalibration`):**
   models per-step conditional ratio `clamp(realized / predicted, 0.0, 4.0)`
@@ -127,7 +129,9 @@ two completed-round corrections adjust pricing:
   `DepthCalibration` (unobserved `0.5`, prior `4.0`, cap `64.0`) updates once
   per round with weight `clamp(sum(w_d)/count, 0, 1)`; per-request
   `RequestCalibration` seeds at `anchor = max(cond_pred, 0.05)` (decayed prior
-  `2.0`, cap `32.0`, 128-token half-life). Unobserved depths fall back to
+  `2.0`, cap `32.0`, 128-token half-life, retaining a longer window than
+  `PrefixEstimate` because it estimates systematic confidence-head bias rather
+  than short-term acceptance shifts). Unobserved depths fall back to
   observed global depth, then deepest observed shallower depth (local over
   global), else `1.0`; pricing applies the cumulative product, clamps `[0, 1]`,
   and enforces nonincreasing survival.
@@ -142,7 +146,12 @@ two completed-round corrections adjust pricing:
 
 Ordinary selection uses calibrated means plus surplus; funded acceptance
 learning adds Hoeffding UCB `min(1, calibrated_mean + sqrt(ln(20) / (2 *
-aged_weight)))` using the minimum aged weight of forecast and calibration.
+aged_weight)))` (using the minimum aged weight of forecast and calibration on
+the GPU-confidence path). On the host-estimated path (`AcceptanceProfile::curve`),
+each depth's optimistic conditional is clamped by the running minimum of
+shallower raw UCB values and floored at its own clamped conditional mean
+(`max(min(cond_cap, upper), mean)`), preventing unobserved deeper steps from
+flatlining at `1.0` while keeping `optimistic >= mean` at every depth.
 Traces record `B/D/W/P`, duration, age, reason, and exploration credit;
 `flare_speculative_*` counters cover complete speculative programs.
 
@@ -342,18 +351,32 @@ the flat 9-sample rolling median (middle-pair mean for even counts `< 9`). Solo
 (`batch == 1`) pure prefill (`PREFILL`, `TERMINAL_PREFILL`, `SCORED_PREFILL`)
 and `MIXED` graphs define fill fraction `u = clamp(work, 1, capacity) / capacity`
 and context feature `h = u * (start_position / 4096)`, stratifying 9-sample
-medians across 6 positive-fill × context buckets (`u <= 0.5`/`u > 0.5` ×
-`< 4096`, `4096..32768`, `>= 32768`) plus 1 `zero_fill` bucket for decode-only
-`MIXED` (`work == 0`), fitting `theta_0 + theta_1*u + theta_2*h` by
-relative-error NNLS: narrow positive-fill spans (`pos_u_max - pos_u_min < 0.15`)
+medians across 16 positive-fill × context buckets (4 fill strata: `u <= 0.0625`,
+`0.0625 < u <= 0.45`, `0.45 < u <= 0.85`, `u > 0.85` × 4 context strata:
+`< 4096`, `4096..32768`, `32768..131072`, `>= 131072`) plus 1 `zero_fill` bucket
+for decode-only `MIXED` (`work == 0`), fitting `theta_0 + theta_1*u + theta_2*h`
+by relative-error NNLS: narrow positive-fill spans (`pos_u_max - pos_u_min < 0.15`)
 floor base cost for `u > pos_u_max` at `pos_t_at_umax * min(u / pos_u_max, 4)`
-before adding `theta_2*h`; decode-only `MIXED` uses `theta_0` only when anchored
+before adding `theta_2*h`; each model retains its most recent near-full
+(`pos_u_max > 0.85`) zero-context baseline `last_measured_full_nanos` across
+freshness resets (de-biased with any available larger-peer borrowed context
+slope when observed in a single context stratum with `pos_h_at_umax > 0`), and
+when no near-full observation is present (`pos_u_max <= 0.85`) and a nonzero
+baseline exists, base-cost upward extrapolation for `u > pos_u_max` is capped at
+`full_cap_nanos` while `pos_t_at_umax <= full_cap_nanos` and at
+`full_cap_nanos + (pos_t_at_umax - full_cap_nanos) * min(u / pos_u_max, 4)`
+above it (floored at the fitted base cost at `pos_u_max` for monotonicity);
+decode-only `MIXED` uses `theta_0` only when anchored
 by `zero_fill` with `theta_0 > 0` (else `t_at_umin`, and zero-fill-only entries
-keep `work > 0` at `0`); capacities without `start_position >= 4096` borrow
-`theta_2 / peer_capacity` from the largest fresh strictly larger peer of the
-same kind (and `(batch, width)` for `MIXED`). Entries turn stale after 30 s
+keep `work > 0` at `0`); capacities without observations in at least two distinct
+context strata borrow `theta_2 / peer_capacity` from the largest fresh strictly
+larger peer of the same kind (falling back from `TERMINAL_PREFILL` to `PREFILL`,
+and matching `(batch, width)` for `MIXED`). Entries turn stale after 30 s
 (`estimate_ttl_ns`), remain usable for ranking and normalizers, and clear/replace
-on the next valid sample (time never turns a measured graph unknown). Packed
+on the next valid sample (time never turns a measured graph unknown), except that
+a stale `Confirmed` speculative context bin receiving an isolated `> 20%` spike
+(`sample * 5 > prev * 6`) retains the prior duration in `StaleSingleSample` and
+replaces it on a follow-up replay within the freshness window. Packed
 `(batch, width)` lookups take the minimum positive duration (`0` only when all
 matching shapes are unmeasured).
 
@@ -415,7 +438,13 @@ timing refresh takes precedence; one active probe total) offering at least one
 lane depth beyond the ordinary choice, beating it under Hoeffding optimistic
 yield, and leaving output and context to use the observation; probes rank by
 optimistic gain per physical duration, then least-informed added prefix,
-shorter duration, and smaller geometry. A probe pays incremental duration
+shorter duration, and smaller geometry. When no candidate beats a width-one
+ordinary speculative choice (`draft_tokens == 0`) under optimistic yield, the
+wakeup fallback selects the eligible measured speculative candidate
+(`draft_tokens > 0`, `capacity > 1`) for the same cohort with the highest
+optimistic `ValueRate` (breaking ties by shorter duration via
+`ValueRate::compare`, larger capacity, larger packed token capacity, and
+smaller batch) within the same funded budget. A probe pays incremental duration
 beyond the displaced ordinary baseline, floored at `min(duration, 5 ms)`:
 `charge = max(duration - ordinary_duration, min(duration, 5 ms))` (including
 readiness stalls), bounding cumulative charges by
@@ -458,25 +487,44 @@ score; `commit` verifies ownership, epochs, resources, and feedback
 dependencies without rerunning selection. Cancellation stops selection
 immediately while pinning pages and slots through the last submitted fence.
 
-The transport has two frame slots. Ordinary decode, complete speculative
-generation, and consecutive nonterminal `PREFILL` chunks may fill both only
-when neither reaching prompt completion/conditioned-window limit nor arming or
-landing on a checkpoint cut, and only with no active age-priced stream so
-decoders re-compete after every prefill chunk. `RequestScheduler` separates
+The transport has two frame slots. Ordinary decode and complete speculative
+rounds can fill both. While any decoder, resuming request, or terminal cleanup
+has a positive age price, every `PREFILL` chunk requires an empty queue and
+blocks following work until completion. A queued decode projects delivery at
+its expected finish, so its projected age can be zero before it publishes
+output. If prefill wins at that projected time, the scheduler drains and
+replans using observed service rather than committing the chunk behind the
+decode. All streams compete again after the chunk completes.
+
+Without an active age-priced stream, nonterminal `PREFILL` chunks can pipeline
+unless they reach a prompt or conditioned-window boundary, arm or land on a
+checkpoint cut, or require other feedback. `RequestScheduler` separates
 empty-queue admission (`plan_requires_empty_queue`) from trailing feedback
 barriers (`plan_requires_feedback`): `TERMINAL_PREFILL` and sampling `PREFILL`
-tail chunks still set `requires_feedback = true` so nothing can follow them
-until completion, but may chain behind a preceding non-feedback `PREFILL` chunk
-when no age-priced stream, grammar constraint, prompt-logprobs barrier,
-already-armed checkpoint capture, completion input, probe, or stale cost barrier
-is active. Armed checkpoint captures record their arming fence so completing an
-earlier pipelined `PREFILL` chunk preserves captures armed for a chained tail
-chunk (while still releasing unconsumed captures whose fence has completed).
-`SCORED_PREFILL`, `MIXED`, `RESUME`, `VISION`, `DIFFUSION_ENCODE`,
-`DIFFUSION_DECODE`, any graph declaring `ExecutionGraph.output_bindings`, state
-ops, unknown/stale costs, synchronous host-uploaded grammar constraints,
-copy-only proposals, host-fed pending tokens/committed cursors, history inputs,
-and phase transitions drain the window before replay (graphs declaring
+tail chunks block following work until completion, but may chain behind a
+preceding non-feedback `PREFILL` chunk when no age-priced stream, synchronous
+grammar constraint, prompt-logprobs barrier, already-armed checkpoint capture,
+completion input, or probe is active. Lazy prefill prewarming lets a tail
+chain even when its cost is stale.
+
+The state-lifecycle graphs `INIT`, `RESTORE`, `RESUME`, and
+`SNAPSHOT` (`GraphKind::chains_on_disjoint_slots`) also set
+`requires_feedback = true`, and may chain behind exactly one non-blocking
+`DECODE`, `SPECULATIVE`, or `PREFILL` frame on disjoint request slots.
+Chaining requires a fresh state step cost, no completion inputs, no probe,
+and no synchronous grammar constraint on the state step's lanes. Disjoint
+slots use separate state and snapshot rows, and both frames replay in
+submission order on the model stream. Armed checkpoint captures record their
+arming fence so completing an earlier `PREFILL` chunk preserves captures
+armed for a chained tail chunk while releasing unconsumed captures whose
+fence has completed.
+
+`SCORED_PREFILL`, `MIXED`, `VISION`, `DIFFUSION_ENCODE`,
+`DIFFUSION_DECODE`, any graph declaring `ExecutionGraph.output_bindings`,
+state-lifecycle graphs that cannot chain, costs requiring isolated measurement,
+synchronous host-uploaded grammar constraints, copy-only proposals, host-fed
+pending tokens/committed cursors, history inputs, and phase transitions drain
+the window before replay (graphs declaring
 `ExecutionGraph.grammar_delivery = true` serve asynchronous-grammar requests at
 full speculative widths with two-frame pipelining, while `MIXED` graphs without
 `grammar_delivery` exclude asynchronous-grammar lanes; graphs declaring
@@ -486,15 +534,24 @@ without `output_bindings` pipelines and may chain a trailing barrier behind
 non-barrier `DIFFUSION_DENOISE` in the transport layer). Tail chaining applies
 across single-rank `GraphExecutor`, same-process `ThreadedExecutor`, and
 multi-process / cross-node `RankPeers::Processes` (`TensorParallelExecutor`,
-over rank-control protocol version 11's split step barrier flags). Checkpoint
-cuts budget
+over rank-control protocol version 12's split step barrier flags). Checkpoint cuts budget
 exact frontend endpoints against `checkpoint_extra_work_fraction`
 (`checkpoints.rs`, `cache_memory.rs`) using retained prefill/snapshot-copy
-durations (skipping unmeasured extras while keeping the anchor, allowing at
-most one zero-priced terminal discovery capture when snapshot-copy cost is
-unmeasured, adding an uncharged prompt-end capture for an intra-batch
-shared-prompt fan-out leader when snapshot capacity is nonzero, and earning
-terminal budget from productive completed decode). For
+durations (under a nonzero fraction, falling back to minimum padded
+prefill-catalog capacity tokens plus one minimum-capacity fixed launch unit per
+chunk when the baseline prefill interval is unmeasured, persisting spent
+fallback token work across reservation clears and preemption, bounding measured
+`Snapshot(1)` copy nanoseconds against a conservative measured prefill lower
+bound without double-spending across units, skipping candidates whose
+sub-interval split overhead is unmeasured once the baseline prefill interval is
+measured, re-evaluating remaining unmeasured cuts when prefill measurements
+arrive before execution, pricing unmeasured `Snapshot(1)` at zero with at most
+one in-flight unmeasured non-anchor discovery copy across prefill extras and
+terminal captures, deferring uneconomical ephemeral-tail interior anchors via
+`defer_uneconomical_anchor` per [gpu-prefix-cache.md](gpu-prefix-cache.md),
+adding an uncharged prompt-end capture for an intra-batch shared-prompt fan-out
+leader when snapshot capacity is nonzero, and earning terminal budget from
+productive completed decode). For
 packed multi-request prefill steps, `plan_checkpoints` advances a read-only
 snapshot pool simulation (`SnapshotQuotePool`) sequentially across lanes so
 each lane quotes disjoint destinations against preceding lanes' simulated
@@ -654,12 +711,19 @@ Coefficients express throughput/cadence preferences, not hard latency guarantees
 fairness, output-token value, and terminal terms) and
 `DiffusionPolicyConfig::throughput()` (zeroing `delivery_fairness` and
 `step_age_price`); `--scheduler-policy interactive` keeps `balanced`
-coefficients with `ttft_target_ms = 50`. All policy fields can be overridden
-via `--scheduler-*` and `--mtp-adaptive-verification-alpha`
+coefficients with `ttft_target_ms = 50`. The CLI selects among these three named
+presets through `--scheduler-policy` (`balanced`, `throughput`, `interactive`)
+while `[server] scheduler_checkpoint_extra_work_fraction` remains configurable
+in `config.toml`; individual internal utility coefficients are configured only
+in Helios server configuration JSON and the scheduling simulator
 ([CLI design](cli-design.md)). On Linux, authenticated single-device and
 local-TP deployments persist measured graph duration priors (including separate
-shallow/deep speculative context bins and prefill/mixed context slopes) under
-`~/.cache/flare/scheduler-costs` (disable explicitly via
+shallow/deep speculative context bins and prefill/mixed context slopes; solo
+prefill and `MIXED` entries without a near-full observation (`pos_u_max <= 0.85`)
+persist their retained zero-context near-full baseline `last_measured_full_nanos`,
+or `0` when none exists, rather than an extrapolated partial-fill prediction) under
+`~/.cache/flare/scheduler-costs`, scoped by core digest, GPU topology, executable,
+driver, resolved embedding-table storage, and graph catalog (disable explicitly via
 `--no-scheduler-cost-cache`) and restore them as stale priors across restarts so
 the scheduler avoids cold-start mispredictions.
 

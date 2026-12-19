@@ -585,9 +585,42 @@ fn prepare_inference_inner(
     } else {
         None
     };
-    let preserve_message_anchor = output
+    let first_is_system = normalized
+        .first()
+        .is_some_and(|m| matches!(m.get("role").and_then(Value::as_str), Some("system" | "developer")));
+    let min_prev_boundaries = if first_is_system { 3 } else { 2 };
+    let trailing_message_mutated = raw.is_none()
+        && previous_prefix
+            .zip(prefix.as_ref())
+            .is_some_and(|(prev, next)| prev.trailing_message_mutated(next, min_prev_boundaries));
+    let starts_reasoning = output
         .as_ref()
         .is_some_and(|o| o.content.start == crate::output::tagged::OutputStart::Reasoning);
+    let preserve_message_anchor = if trailing_message_mutated {
+        let last_message_end = prefix
+            .as_ref()
+            .and_then(crate::frontend::RenderedPrefix::last_message_token_end)
+            .map(|original| {
+                original
+                    + token_expansions
+                        .iter()
+                        .take_while(|&&(index, _)| index < original)
+                        .map(|&(_, count)| count)
+                        .sum::<usize>()
+            });
+        if message_boundaries.len() >= 2
+            && let Some(end) = last_message_end
+            && end < tokens.len()
+            && message_boundaries.last() == Some(&end)
+        {
+            message_boundaries.pop();
+        }
+        true
+    } else if !starts_reasoning || count_only {
+        false
+    } else {
+        !(raw.is_none() && frontend.generation_prompt_is_prefix_invariant(&options))
+    };
     let sampling_clamps = if no_output {
         SamplingClamps::default()
     } else {
@@ -617,6 +650,7 @@ fn prepare_inference_inner(
                 .map_or_else(Vec::new, |options| options.ids.clone()),
             prompt_logprobs: opts.prompt_logprobs.is_some(),
             preserve_message_anchor,
+            defer_uneconomical_anchor: trailing_message_mutated,
         },
         output,
         rendered_prompt: rendered.text,
@@ -655,26 +689,34 @@ pub(super) fn template_inputs<'a>(
         Input::Raw(prompts) => (vec![], Some(&prompts[index / request.choices])),
     };
     frontend.normalize_inline_system_messages(&mut normalized)?;
-    if raw.is_none() {
-        let schema = match &opts.constraint {
-            Some(Constraint::Json(schema)) => Some(schema.clone()),
-            Some(Constraint::JsonObject) if shared_lowering => {
-                Some(serde_json::json!({"type":"object"}))
-            }
-            _ => None,
-        };
-        if let Some(schema) = schema {
-            super::inference::append_system_instruction(
-                &mut normalized,
-                &format!(
-                    "Return the final answer as a JSON value matching this schema. Do not wrap it in Markdown fences or add text outside the JSON value. Tool calls may precede the final answer.\nJSON schema:\n{schema}"
-                ),
-            )?;
-        }
-    }
     let mut options = opts.template.clone();
-    if !shared_lowering && matches!(opts.constraint, Some(Constraint::JsonObject)) {
-        options.insert("response_format".into(), "json_object".into());
+    let mut system_schema = None;
+    match &opts.constraint {
+        Some(Constraint::Json(schema)) => {
+            if frontend.renders_json_schema() {
+                options.insert("json_schema".into(), schema.clone());
+            } else {
+                system_schema = Some(schema.clone());
+            }
+        }
+        Some(Constraint::JsonObject) => {
+            if frontend.renders_json_object_format() || !shared_lowering {
+                options.insert("response_format".into(), "json_object".into());
+            } else {
+                system_schema = Some(serde_json::json!({"type":"object"}));
+            }
+        }
+        _ => {}
+    }
+    if raw.is_none()
+        && let Some(schema) = system_schema
+    {
+        super::inference::append_system_instruction(
+            &mut normalized,
+            &format!(
+                "Return the final answer as a JSON value matching this schema. Do not wrap it in Markdown fences or add text outside the JSON value. Tool calls may precede the final answer.\nJSON schema:\n{schema}"
+            ),
+        )?;
     }
     let tool_choice = match request.tool_choice {
         ToolChoice::Auto => None,

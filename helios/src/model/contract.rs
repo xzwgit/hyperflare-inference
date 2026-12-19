@@ -62,17 +62,18 @@ contract_enum!(ValueSource {
     CopyGrammarCount = 36, ImageTensor = 37, ImageFeatureSlot = 38, PromptTargetToken = 39, SpeculativePrefixLimit = 40,
     PromptLookaheadToken = 41, PromptLookaheadLength = 42, CoreParameter = 43,
     DiffusionStepIndex = 44, DiffusionStepCount = 45, ImageWidth = 46, ImageHeight = 47, VideoFrames = 48,
+    LanguageIndex = 49, AudioTensor = 50, AudioFeatureSlot = 51, AudioLength = 52,
 });
 contract_enum!(InputIndexing { Scalar = 1, SubmissionRow = 2, RequestRow = 3, PackedToken = 4, ActiveRow = 5 });
 contract_enum!(StateAccessKind { Read = 1, Write = 2, ReadWrite = 3 });
-contract_enum!(ToolParserKind { QwenCoder = 1, GlmArgumentTags = 2, Dsml = 3, Xtml = 4, MiniMaxXml = 5, GemmaCall = 6, Atem = 7, TmlJson = 8, TaggedJson = 9 });
+contract_enum!(ToolParserKind { QwenCoder = 1, GlmArgumentTags = 2, Dsml = 3, Xtml = 4, MiniMaxXml = 5, GemmaCall = 6, Atem = 7, TmlJson = 8, TaggedJson = 9, DelimitedArgsJson = 10 });
 contract_enum!(ReasoningParserKind { ThinkTags = 1, XtmlThink = 2, MmThink = 3, ChannelThought = 4, RecipientHeaders = 5, ContentHeaders = 6 });
-contract_enum!(ImagePreparationKind { Qwen = 1, Mimo = 2, Deepseek = 3, Moonvit = 4, Step = 5, Radio = 6, DeepseekRowMajor = 7, Glm = 8, PatchMerge = 9, PaddedGrid = 10, AreaBudget = 11 });
-contract_enum!(ImageLayoutKind { Qwen = 1, Mimo = 2, Deepseek = 3, Moonvit = 4, Step = 5, Radio = 6, DeepseekRowMajor = 7, Glm = 8, Bracketed = 9, ClassToken = 10 });
+contract_enum!(ImagePreparationKind { Qwen = 1, Mimo = 2, Deepseek = 3, Moonvit = 4, Step = 5, Radio = 6, DeepseekRowMajor = 7, Glm = 8, PatchMerge = 9, PaddedGrid = 10, AreaBudget = 11, MaxSidePatchMerge = 12 });
+contract_enum!(ImageLayoutKind { Qwen = 1, Mimo = 2, Deepseek = 3, Moonvit = 4, Step = 5, Radio = 6, DeepseekRowMajor = 7, Glm = 8, Bracketed = 9, ClassToken = 10, RowBroken = 11 });
 contract_enum!(GraphOperation {
     Init = 1, Restore = 2, Snapshot = 3, Prefill = 4, Decode = 5, Resume = 6,
     Vision = 7, Speculative = 8, Mixed = 9, ScoredPrefill = 12, TerminalPrefill = 14,
-    DiffusionEncode = 15, DiffusionDenoise = 16, DiffusionDecode = 17,
+    DiffusionEncode = 15, DiffusionDenoise = 16, DiffusionDecode = 17, AudioEncode = 18,
 });
 contract_enum!(OutputKind {
     ImageRgbU8 = 1,
@@ -323,6 +324,7 @@ impl TryFrom<GraphKind> for GraphOperation {
             GraphKind::DiffusionEncode => Self::DiffusionEncode,
             GraphKind::DiffusionDenoise => Self::DiffusionDenoise,
             GraphKind::DiffusionDecode => Self::DiffusionDecode,
+            GraphKind::AudioEncode => Self::AudioEncode,
         })
     }
 }
@@ -348,6 +350,76 @@ pub struct PreparedContract {
     pub core_parameters: Vec<CoreParameter>,
     #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
     pub iteration_bounds: Option<IterationBounds>,
+    #[cfg_attr(
+        any(feature = "frontend", feature = "runtime-core"),
+        serde(default, deserialize_with = "deserialize_null_default")
+    )]
+    pub audio_input: AudioInputCapabilities,
+}
+
+#[cfg(any(feature = "frontend", feature = "runtime-core"))]
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(<Option<T> as serde::Deserialize>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Prepared reference-audio input capacity for zero-shot voice cloning.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    serde(deny_unknown_fields)
+)]
+pub struct AudioInputCapabilities {
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub feature_slots: usize,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub sample_rate: u32,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub channels: u8,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub max_samples: usize,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub supports_ref_text: bool,
+}
+
+impl AudioInputCapabilities {
+    pub fn enabled(&self) -> bool {
+        self.max_samples > 0
+    }
+
+    pub fn effective_feature_slots(&self, concurrency: usize) -> usize {
+        if !self.enabled() {
+            0
+        } else if self.feature_slots > 0 {
+            self.feature_slots
+        } else {
+            concurrency
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled() {
+            if self.feature_slots != 0
+                || self.sample_rate != 0
+                || self.channels != 0
+                || self.supports_ref_text
+            {
+                return Err("audio_input requires positive max_samples when configured".into());
+            }
+            return Ok(());
+        }
+        if self.sample_rate == 0 || !(1..=8).contains(&self.channels) || self.max_samples < 16 {
+            return Err("invalid audio_input sample_rate, channels, or max_samples".into());
+        }
+        Ok(())
+    }
 }
 
 /// Inclusive step-count bounds and default for iterative graph families.
@@ -588,6 +660,30 @@ pub struct GraphContract {
     pub outputs: Vec<OutputBinding>,
 }
 
+impl GraphContract {
+    /// Returns the `AUDIO_PCM_F32` output binding when this non-diffusion graph emits
+    /// standalone autoregressive audio (not co-emitted alongside `VIDEO_NV12_U8`).
+    pub fn standalone_ar_audio_output(&self) -> Option<&OutputBinding> {
+        if self.kind.is_diffusion()
+            || self
+                .outputs
+                .iter()
+                .any(|output| output.kind == OutputKind::VideoNv12U8)
+        {
+            return None;
+        }
+        self.outputs
+            .iter()
+            .find(|output| output.kind == OutputKind::AudioPcmF32)
+    }
+
+    /// Whether this non-diffusion graph declares a standalone `AUDIO_PCM_F32` output
+    /// (not co-emitted alongside `VIDEO_NV12_U8`).
+    pub fn has_standalone_ar_audio_output(&self) -> bool {
+        self.standalone_ar_audio_output().is_some()
+    }
+}
+
 #[derive(Clone, Debug)]
 #[cfg_attr(
     any(feature = "frontend", feature = "runtime-core"),
@@ -605,6 +701,10 @@ pub struct ToolParser {
     pub open: String,
     #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
     pub close: String,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub args_marker: String,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub call_id_marker: String,
 }
 
 #[derive(Clone, Debug)]
@@ -663,6 +763,44 @@ pub struct FrontendContract {
     pub message_end_markers: Vec<String>,
     pub prefix_boundary: Option<PrefixBoundary>,
     pub image_tokens: Option<ImageTokenLayout>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub speech: Option<SpeechFrontendContract>,
+}
+
+/// Speech frontend metadata declaring supported languages and style instructions.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    serde(deny_unknown_fields)
+)]
+pub struct SpeechFrontendContract {
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub languages: Vec<String>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub default_language: String,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub supports_instructions: bool,
+}
+
+impl SpeechFrontendContract {
+    pub fn validate(&self) -> Result<()> {
+        let mut seen_languages = std::collections::HashSet::new();
+        for language in &self.languages {
+            if language.is_empty() || !seen_languages.insert(language.as_str()) {
+                return Err("speech frontend languages must be nonempty and unique".into());
+            }
+        }
+        if !self.default_language.is_empty()
+            && !seen_languages.contains(self.default_language.as_str())
+        {
+            return Err("speech frontend default_language must appear in languages".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -713,6 +851,17 @@ pub fn canonical_core_parameter(value: f32) -> f32 {
     if value == 0. { 0. } else { value }
 }
 
+pub fn narrow_core_parameter(value: f64) -> Option<f32> {
+    if !value.is_finite() || value.abs() > f32::MAX as f64 {
+        return None;
+    }
+    let narrowed = value as f32;
+    if !narrowed.is_finite() || (value != 0. && narrowed == 0.) {
+        return None;
+    }
+    Some(canonical_core_parameter(narrowed))
+}
+
 impl CoreParameter {
     pub fn validate(&self) -> Result<()> {
         if self.name.is_empty()
@@ -760,6 +909,56 @@ pub fn validate_core_parameter_declarations(parameters: &[CoreParameter]) -> Res
     Ok(())
 }
 
+pub fn apply_core_parameter_defaults(
+    parameters: &mut [CoreParameter],
+    overrides: &crate::model::CoreParameters,
+) -> Result<()> {
+    let mut updates = Vec::with_capacity(overrides.len());
+    for (name, &value) in overrides {
+        if name.is_empty() {
+            return Err("core parameter names must be nonempty".into());
+        }
+        let Some(index) = parameters.iter().position(|parameter| parameter.name == *name) else {
+            if parameters.is_empty() {
+                return Err(format!(
+                    "core parameter '{name}' is not declared by this model core (the core declares no core parameters)"
+                )
+                .into());
+            }
+            let declared = parameters
+                .iter()
+                .map(|parameter| parameter.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "core parameter '{name}' is not declared by this model core (declared: {declared})"
+            )
+            .into());
+        };
+        if !value.is_finite() {
+            return Err(
+                format!("core parameter '{name}' default must be a finite FP32 number").into(),
+            );
+        }
+        let value = canonical_core_parameter(value);
+        if let Some(range) = parameters[index].range
+            && !(range.min..=range.max).contains(&value)
+        {
+            return Err(format!(
+                "core parameter '{name}' default {value} is outside declared range [{}, {}]",
+                canonical_core_parameter(range.min),
+                canonical_core_parameter(range.max),
+            )
+            .into());
+        }
+        updates.push((index, value));
+    }
+    for (index, value) in updates {
+        parameters[index].default_value = value;
+    }
+    Ok(())
+}
+
 pub fn validate_resolved_core_parameters(
     parameters: &[CoreParameter],
     values: &crate::model::CoreParameters,
@@ -795,6 +994,20 @@ impl PreparedContract {
 
     pub fn is_omni(&self) -> bool {
         self.has_text() && self.has_diffusion()
+    }
+
+    /// True when the core emits text tokens (either via legacy implicit outputs or explicit `TEXT_TOKENS`).
+    pub fn has_text_output(&self) -> bool {
+        if !self.has_text() {
+            return false;
+        }
+        let any_explicit = self.graphs.iter().any(|g| !g.outputs.is_empty());
+        if !any_explicit {
+            return self.vocabulary > 0;
+        }
+        self.graphs
+            .iter()
+            .any(|g| g.outputs.iter().any(|o| o.kind == OutputKind::TextTokens))
     }
 
     pub fn graph(&self, name: &str) -> Result<&GraphContract> {
@@ -861,13 +1074,15 @@ impl PreparedContract {
             return Err("page-table views require a positive cache page size".into());
         }
         self.vision.validate()?;
+        self.audio_input.validate()?;
         validate_core_parameter_declarations(&self.core_parameters)?;
         let mut text_forward_count = 0usize;
         let mut text_parameter_counts: std::collections::HashMap<&str, usize> =
             std::collections::HashMap::new();
         let mut saw_diffusion = false;
+        let mut saw_audio_encode = false;
         let mut bound_diffusion_parameters = std::collections::HashSet::new();
-        self.frontend.validate_for(diffusion_only)?;
+        self.frontend.validate_for(!self.has_text_output())?;
         if self.vision.enabled() != self.frontend.image_layout.is_some()
             || self.frontend.image_layout.is_some() != self.frontend.image_preparation.is_some()
         {
@@ -1077,10 +1292,26 @@ impl PreparedContract {
             }
             let text_forward = descriptor.kind.is_text_forward();
             let is_diffusion_graph = descriptor.kind.is_diffusion();
+            let is_audio_encode = descriptor.kind == GraphKind::AudioEncode;
             if text_forward {
                 text_forward_count += 1;
             }
             saw_diffusion |= is_diffusion_graph;
+            saw_audio_encode |= is_audio_encode;
+            if is_audio_encode {
+                if !self.audio_input.enabled() {
+                    return Err("audio_encode graph requires enabled audio_input capacity".into());
+                }
+                let has_tensor = graph.inputs.iter().any(|i| i.source == ValueSource::AudioTensor);
+                let has_length = graph.inputs.iter().any(|i| i.source == ValueSource::AudioLength);
+                let has_slot = graph.inputs.iter().any(|i| i.source == ValueSource::AudioFeatureSlot);
+                if !has_tensor || !has_length || !has_slot {
+                    return Err(
+                        "audio_encode graph requires AUDIO_TENSOR, AUDIO_LENGTH, and AUDIO_FEATURE_SLOT inputs"
+                            .into(),
+                    );
+                }
+            }
             let mut graph_parameters = std::collections::HashSet::new();
             let mut destinations = std::collections::HashSet::new();
             for input in &graph.inputs {
@@ -1102,6 +1333,35 @@ impl PreparedContract {
                 ) && !is_diffusion_graph
                 {
                     return Err("diffusion value sources belong only to diffusion graphs".into());
+                }
+                if matches!(input.source, ValueSource::AudioTensor | ValueSource::AudioLength)
+                    && !is_audio_encode
+                {
+                    return Err("audio_tensor and audio_length belong only to audio_encode graphs".into());
+                }
+                if input.source == ValueSource::AudioFeatureSlot
+                    && !is_audio_encode
+                    && !descriptor.kind.is_prefill()
+                    && descriptor.kind != GraphKind::Mixed
+                {
+                    return Err("audio_feature_slot belongs only to audio_encode or prefill graphs".into());
+                }
+                if input.source == ValueSource::LanguageIndex {
+                    if !text_forward
+                        && !matches!(descriptor.kind, GraphKind::Init | GraphKind::Restore)
+                    {
+                        return Err("language_index belongs only to autoregressive graphs".into());
+                    }
+                    if !self
+                        .frontend
+                        .speech
+                        .as_ref()
+                        .is_some_and(|speech| !speech.languages.is_empty())
+                    {
+                        return Err(
+                            "language_index requires non-empty frontend.speech.languages".into(),
+                        );
+                    }
                 }
                 let buffer = manifest.buffer(&input.buffer)?;
                 let mut stride = 1;
@@ -1256,6 +1516,9 @@ impl PreparedContract {
                 return Err("decode graph must declare its pending token source".into());
             }
         }
+        if self.audio_input.enabled() && !saw_audio_encode {
+            return Err("enabled audio_input capacity requires an audio_encode graph".into());
+        }
         if !self.core_parameters.is_empty() {
             if diffusion_only {
                 if !saw_diffusion || bound_diffusion_parameters.len() != self.core_parameters.len() {
@@ -1362,15 +1625,38 @@ impl FrontendContract {
         self.validate_for(false)
     }
 
-    fn validate_for(&self, diffusion: bool) -> Result<()> {
-        if (!diffusion && self.assistant_marker.is_empty())
+    fn validate_for(&self, allow_empty_assistant_marker: bool) -> Result<()> {
+        if (!allow_empty_assistant_marker && self.assistant_marker.is_empty())
             || self.message_end_markers.iter().any(String::is_empty)
         {
             return Err("assistant envelope requires nonempty delimiters".into());
         }
+        if let Some(speech) = &self.speech {
+            speech.validate()?;
+        }
         if let Some(tool) = &self.tools {
-            let fixed = (tool.kind != ToolParserKind::TaggedJson).then_some(("", ""));
-            if !valid_delimiters(&tool.open, &tool.close, fixed)
+            let delimiters_ok = match tool.kind {
+                ToolParserKind::TaggedJson => {
+                    valid_delimiters(&tool.open, &tool.close, None)
+                        && tool.args_marker.is_empty()
+                        && tool.call_id_marker.is_empty()
+                }
+                ToolParserKind::DelimitedArgsJson => {
+                    !tool.open.is_empty()
+                        && tool.close.is_empty()
+                        && !tool.args_marker.is_empty()
+                        && tool.open != tool.args_marker
+                        && (tool.call_id_marker.is_empty()
+                            || (tool.call_id_marker != tool.open
+                                && tool.call_id_marker != tool.args_marker))
+                }
+                _ => {
+                    valid_delimiters(&tool.open, &tool.close, Some(("", "")))
+                        && tool.args_marker.is_empty()
+                        && tool.call_id_marker.is_empty()
+                }
+            };
+            if !delimiters_ok
                 || tool.wrapping_newlines > 1
                 || (tool.kind != ToolParserKind::QwenCoder && tool.wrapping_newlines != 0)
                 || (tool.kind != ToolParserKind::Dsml && !tool.tag_separator.is_empty())
@@ -1395,10 +1681,49 @@ impl FrontendContract {
             return Err("XTML framing requires XTML think reasoning syntax".into());
         }
         if let Some(reasoning) = &self.reasoning {
-            let dsml = self.tools.as_ref().is_some_and(|t| t.kind == ToolParserKind::Dsml);
-            if dsml && reasoning.kind != ReasoningParserKind::ThinkTags {
-                return Err("DSML tool syntax supports only think-tag reasoning".into());
-            }
+            let mut dsml = false;
+            let tool_open = match self.tools.as_ref() {
+                Some(tool) => match tool.kind {
+                    ToolParserKind::Dsml => {
+                        dsml = true;
+                        if reasoning.kind != ReasoningParserKind::ThinkTags {
+                            return Err("DSML tool syntax supports only think-tag reasoning".into());
+                        }
+                        None
+                    }
+                    ToolParserKind::DelimitedArgsJson => {
+                        if reasoning.kind != ReasoningParserKind::ThinkTags {
+                            return Err(
+                                "delimited-args tool syntax supports only think-tag reasoning"
+                                    .into(),
+                            );
+                        }
+                        let markers = [
+                            tool.open.as_str(),
+                            tool.args_marker.as_str(),
+                            tool.call_id_marker.as_str(),
+                        ];
+                        if markers
+                            .iter()
+                            .filter(|marker| !marker.is_empty())
+                            .any(|&marker| marker == reasoning.open || marker == reasoning.close)
+                        {
+                            return Err(
+                                "reasoning delimiters must be distinct from delimited-args tool markers"
+                                    .into(),
+                            );
+                        }
+                        Some(tool.open.as_str())
+                    }
+                    ToolParserKind::QwenCoder | ToolParserKind::GlmArgumentTags => {
+                        Some("<tool_call>")
+                    }
+                    ToolParserKind::GemmaCall => Some("<|tool_call>"),
+                    ToolParserKind::TaggedJson => Some(tool.open.as_str()),
+                    _ => None,
+                },
+                None => None,
+            };
             let fixed = match reasoning.kind {
                 ReasoningParserKind::ThinkTags => dsml.then_some(("<think>", "</think>")),
                 ReasoningParserKind::XtmlThink => Some(("<|open|>think<|sep|>", "<|close|>think<|sep|>")),
@@ -1407,12 +1732,6 @@ impl FrontendContract {
                 ReasoningParserKind::RecipientHeaders => Some(("<|start|>assistant to=self<|message|>", "<|eom|>")),
                 ReasoningParserKind::ContentHeaders => Some(("<|content_thinking|>", "<|end_message|>")),
             };
-            let tool_open = self.tools.as_ref().and_then(|tool| match tool.kind {
-                ToolParserKind::QwenCoder | ToolParserKind::GlmArgumentTags => Some("<tool_call>"),
-                ToolParserKind::GemmaCall => Some("<|tool_call>"),
-                ToolParserKind::TaggedJson => Some(tool.open.as_str()),
-                _ => None,
-            });
             if !valid_delimiters(&reasoning.open, &reasoning.close, fixed)
                 || (matches!(
                     reasoning.kind,
@@ -1480,7 +1799,7 @@ mod tests {
             }, buffer],
             async_transfer_channels: 0,
             queued_upload_module: None,
-            graphs: vec![], peer_copy_graphs: vec![], tuning_graphs: vec![], persistent_workers: vec![], video_outputs: vec![],
+            graphs: vec![], peer_copy_graphs: vec![], tuning_graphs: vec![], persistent_workers: vec![], video_outputs: vec![], audio_output_graphs: vec![],
         };
         view.validate(&manifest).unwrap();
         let mut missing = view.clone();
@@ -1524,11 +1843,14 @@ mod tests {
     #[test]
     fn recipient_syntax_requires_matching_typed_parsers_and_known_identifiers() {
         assert_eq!(ToolParserKind::try_from(7).unwrap(), ToolParserKind::Atem);
+        assert_eq!(ToolParserKind::try_from(10).unwrap(), ToolParserKind::DelimitedArgsJson);
+        assert_eq!(ImagePreparationKind::try_from(12).unwrap(), ImagePreparationKind::MaxSidePatchMerge);
+        assert_eq!(ImageLayoutKind::try_from(11).unwrap(), ImageLayoutKind::RowBroken);
         assert_eq!(ReasoningParserKind::try_from(5).unwrap(), ReasoningParserKind::RecipientHeaders);
-        for value in [0, 10, 999] { assert!(ToolParserKind::try_from(value).is_err()); }
+        for value in [0, 11, 999] { assert!(ToolParserKind::try_from(value).is_err()); }
         for value in [0, 7, 999] { assert!(ReasoningParserKind::try_from(value).is_err()); }
         let mut syntax = crate::model::testing::metadata().frontend;
-        syntax.tools = Some(ToolParser {kind: ToolParserKind::Atem, wrapping_newlines: 0, tag_separator: String::new(), open: String::new(), close: String::new() });
+        syntax.tools = Some(ToolParser {kind: ToolParserKind::Atem, wrapping_newlines: 0, tag_separator: String::new(), open: String::new(), close: String::new(), args_marker: String::new(), call_id_marker: String::new() });
         assert!(syntax.validate().is_err());
         syntax.reasoning = Some(ReasoningParser {kind: ReasoningParserKind::ThinkTags, open: "<think>".into(), close: "</think>".into(), wrapping_newlines: 0, terminal_markers: vec![]});
         let reasoning = syntax.reasoning.as_mut().unwrap();
@@ -1550,6 +1872,8 @@ mod tests {
             wrapping_newlines: 0, tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         assert!(syntax.validate().is_err());
         syntax.reasoning = Some(ReasoningParser { kind: ReasoningParserKind::ContentHeaders,
@@ -1699,6 +2023,8 @@ mod tests {
                 tag_separator: String::new(),
                 open: String::new(),
                 close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
             });
             syntax.reasoning = Some(ReasoningParser {
                 kind,
@@ -1721,6 +2047,8 @@ mod tests {
             tag_separator: String::new(),
             open: "<ctrl3>".into(),
             close: "<ctrl4>".into(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         syntax.reasoning = Some(ReasoningParser {
             kind: ReasoningParserKind::ThinkTags,
@@ -1759,8 +2087,45 @@ mod tests {
             tag_separator: String::new(),
             open: "<ctrl3>".into(),
             close: "<ctrl4>".into(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         assert!(bad_fixed.validate().is_err());
+
+        // DelimitedArgsJson requires open and args_marker, forbids close, and validates distinctness.
+        let mut delimited = syntax.clone();
+        delimited.tools = Some(ToolParser {
+            kind: ToolParserKind::DelimitedArgsJson,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: "[CALL]".into(),
+            close: String::new(),
+            args_marker: "[ARGS]".into(),
+            call_id_marker: "[ID]".into(),
+        });
+        delimited.reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::ThinkTags,
+            open: "[THINK]".into(),
+            close: "[/THINK]".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec!["[CALL]".into()],
+        });
+        delimited.validate().unwrap();
+        let mut delimited_no_id = delimited.clone();
+        delimited_no_id.tools.as_mut().unwrap().call_id_marker.clear();
+        delimited_no_id.validate().unwrap();
+        let mut delimited_with_close = delimited.clone();
+        delimited_with_close.tools.as_mut().unwrap().close = "[/CALL]".into();
+        assert!(delimited_with_close.validate().is_err());
+        let mut delimited_no_args = delimited.clone();
+        delimited_no_args.tools.as_mut().unwrap().args_marker.clear();
+        assert!(delimited_no_args.validate().is_err());
+        let mut delimited_dup = delimited.clone();
+        delimited_dup.tools.as_mut().unwrap().call_id_marker = "[ARGS]".into();
+        assert!(delimited_dup.validate().is_err());
+        let mut delimited_reason_collision = delimited.clone();
+        delimited_reason_collision.reasoning.as_mut().unwrap().open = "[CALL]".into();
+        assert!(delimited_reason_collision.validate().is_err());
 
         // Tool-free outputs accept custom ThinkTags delimiters.
         let mut tool_free = syntax.clone();
@@ -1775,6 +2140,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         };
         let mut dsml_default = syntax.clone();
         dsml_default.tools = Some(dsml_tool.clone());
@@ -1813,6 +2180,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         };
         let xtml_reason = ReasoningParser {
             kind: ReasoningParserKind::XtmlThink,
@@ -1968,7 +2337,7 @@ mod tests {
                     input_bindings: base_bindings, tuned_bindings: vec![],
                 },
             ],
-            peer_copy_graphs: vec![], video_outputs: Vec::new(), tuning_graphs: vec![], persistent_workers: vec![],
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(), tuning_graphs: vec![], persistent_workers: vec![],
         };
 
         let contract = PreparedContract {
@@ -2018,6 +2387,7 @@ mod tests {
                 rejected_tokens: vec![], position_dimensions: 0,
                 assistant_marker: String::new(),
                 message_end_markers: vec![], prefix_boundary: None, image_tokens: None,
+                speech: None,
             },
             core_parameters: vec![CoreParameter {
                 name: "guidance_scale".into(),
@@ -2025,6 +2395,7 @@ mod tests {
                 range: Some(CoreParameterRange { min: 1.0, max: 12.0 }),
             }],
             iteration_bounds: Some(valid_bounds),
+            audio_input: Default::default(),
         };
         contract.validate(&manifest).unwrap();
 
@@ -2696,6 +3067,8 @@ mod tests {
             tag_separator: String::new(),
             open: "<tool_call>".into(),
             close: "</tool_call>".into(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         config.contract.frontend.reasoning = Some(ReasoningParser {
             kind: ReasoningParserKind::ThinkTags,

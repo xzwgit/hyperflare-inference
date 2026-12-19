@@ -189,8 +189,27 @@ cores that declare any `GraphContract.outputs` entry derive every output
 capability solely from those bindings. Discovery endpoints (`/v1/models`,
 `/v1/model/info`, `/api/show`), mDNS `protocols` advertisement, and HTTP route
 admission consume `CoreCapabilities` directly. Serving routes for
-`IMAGE_PREVIEW_RGB_U8`, `VIDEO_RGB_U8`, and standalone `AUDIO_PCM_F32` (without
-a co-emitted `VIDEO_NV12_U8` track) are designed, not implemented.
+`IMAGE_PREVIEW_RGB_U8`, `VIDEO_RGB_U8`, and standalone diffusion `AUDIO_PCM_F32`
+(without a co-emitted `VIDEO_NV12_U8` track) are designed, not implemented.
+
+### Autoregressive speech and voice cloning
+
+Autoregressive text-to-speech cores declare `AUDIO_PCM_F32` (`float32 [B, C, S]`,
+where the leading batch axis `B` is indexed by submission lane row `row` rather
+than physical request slot, with positive `rate_hz`) on `DECODE` (or
+`TERMINAL_PREFILL`/`MIXED`) graphs and write each lane's emitted sample count
+per step (`0..=S`) into `CompletionRecord` word 7 (`reserved`). Helios validates
+`0 <= output_samples <= S` on every completed step and streams non-empty chunks
+directly to `/v1/audio/speech` (`wav`, `pcm`, and RFC 9639 verbatim `flac` in
+one-shot, chunked binary, or SSE mode).
+`FrontendContract.speech` (`SpeechFrontend`) declares optional `languages`,
+`default_language`, and `supports_instructions`; autoregressive graphs may bind
+`LANGUAGE_INDEX` (`49`). Voice conditioning uses reference audio via
+`ModelContract.audio_input` (`AudioInputCapacity`) and an exclusive
+`AUDIO_ENCODE` (`18`) graph binding `AUDIO_TENSOR` (`50`), `AUDIO_LENGTH`
+(`52`), and `AUDIO_FEATURE_SLOT` (`51`), which `PREFILL` reads via
+`AUDIO_FEATURE_SLOT` (`51`). Reference voices are passed inline via `ref_audio`
+or managed through `/v1/audio/voices` and stored under `--audio-voices-dir`.
 
 ### Iterative diffusion and omni graphs
 
@@ -344,16 +363,20 @@ and readmission, and packing verifies bit-exact agreement on every upload.
 
 ## Frontend implementations
 
-Independent enums in `proto/runtime_core.proto` (lines 455–501) select tool
+Independent enums in `proto/runtime_core.proto` (lines 515–565) select tool
 parsers, reasoning parsers, image preparation, and image layouts as reusable
 algorithms. `TAGGED_JSON` and `THINK_TAGS` require nonempty distinct `open` and
-`close` delimiters; `DSML` pairs only with fixed `<think>`/`</think>` or no
-reasoning; `XTML` and `XTML_THINK` require each other; and `RECIPIENT_HEADERS`
-pairs with `ATEM`. Wrapping newlines, tag separators, assistant boundaries, and
-reasoning terminal markers (matching the declared tool opener) are explicit
-data. Single-token reasoning delimiters act only when emitted as that token (the
-first close token ends reasoning, later close tokens drop as protocol markup,
-plain-text spellings stay text, and structured answers stay opaque).
+`close` delimiters; `DELIMITED_ARGS_JSON` requires nonempty `open` and
+`args_marker`, empty `close`, optional `call_id_marker`, pairwise-distinct tool
+and reasoning markers, and either `THINK_TAGS` (activated only when both `open`
+and `close` resolve as single-token controls) or no reasoning; `DSML` pairs only
+with fixed `<think>`/`</think>` or no reasoning; `XTML` and `XTML_THINK` require
+each other; and `RECIPIENT_HEADERS` pairs with `ATEM`. Wrapping newlines, tag
+separators, assistant boundaries, and reasoning terminal markers (matching the
+declared tool opener) are explicit data. Single-token reasoning delimiters act
+only when emitted as that token (the first close token ends reasoning, later
+close tokens drop as protocol markup, plain-text spellings stay text, and
+structured answers stay opaque).
 
 Initial reasoning derives from an open assistant envelope excluding completed
 messages (after an embedded tool response, only text past the last message end
@@ -372,6 +395,16 @@ require `image_tokens.span` whenever graphs bind `ImageLeftContext` or
 `ImageRightContext`, bound the maximum image envelope (`max_image_tokens + 2`)
 against `prefill_chunk_size` and `span.max_tokens`, and verify/cache any
 processor-declared envelope token strings against the loaded tokenizer IDs.
+For `RowBroken` vision cores, `MAX_SIDE_PATCH_MERGE` preparation resizes images
+within `max_image_size` on merge-block boundaries and packs CHW patches in
+spatial merge-block order (`patch_features` defaults to `588`), while
+`RowBroken` expands each image into `merged_h` rows of `merged_w` feature tokens
+terminated by row-break and end tokens; load-time validation requires a
+`MAX_SIDE_PATCH_MERGE` processor, checks `patch_features`,
+`patches_per_feature`, maximum expanded envelope (`max_feature_tokens +
+max_rows`) against `prefill_chunk_size` and declared `span.max_tokens`, and
+binds/verifies the feature, row-break, and end token IDs against
+`frontend.image_tokens`.
 
 Recipient-header reasoning uses `<|start|>assistant to=RECIPIENT<|message|>`
 frames (`self` = reasoning; `commentary`/`user` = visible content; tool

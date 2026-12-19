@@ -51,7 +51,9 @@ pub(super) fn size(value: u64) -> Result<usize> {
     usize::try_from(value).map_err(|_| invalid("resource size exceeds host address space"))
 }
 
-pub(super) fn validate_core_parameter_declarations(contract: &wire::ModelContract) -> Result<()> {
+pub(super) fn parse_core_parameter_declarations(
+    contract: &wire::ModelContract,
+) -> Result<Vec<crate::model::contract::CoreParameter>> {
     let mut parsed = Vec::with_capacity(contract.core_parameters.len());
     for parameter in &contract.core_parameters {
         let default_value = required(parameter.default_value, "core parameter default_value")?;
@@ -69,7 +71,12 @@ pub(super) fn validate_core_parameter_declarations(contract: &wire::ModelContrac
         });
     }
     crate::model::contract::validate_core_parameter_declarations(&parsed)
-        .map_err(|error| invalid(error.to_string()))
+        .map_err(|error| invalid(error.to_string()))?;
+    Ok(parsed)
+}
+
+pub(super) fn validate_core_parameter_declarations(contract: &wire::ModelContract) -> Result<()> {
+    parse_core_parameter_declarations(contract).map(|_| ())
 }
 
 pub(super) fn serving_contract(
@@ -227,6 +234,16 @@ pub(super) fn frontend_settings_for(
                 Profile::AreaBudget(config) => serde_json::json!({"area_budget": {
                     "patch_size": config.patch_size, "pooling_kernel_size": config.pooling_kernel_size,
                     "max_soft_tokens": config.max_soft_tokens,
+                }}),
+                Profile::MaxSidePatchMerge(config) => serde_json::json!({"max_side_patch_merge": {
+                    "patch_size": config.patch_size,
+                    "spatial_merge_size": config.spatial_merge_size,
+                    "max_image_size": config.max_image_size,
+                    "image_mean": config.image_mean,
+                    "image_std": config.image_std,
+                    "image_token": config.image_token,
+                    "image_break_token": config.image_break_token,
+                    "image_end_token": config.image_end_token,
                 }}),
                 Profile::DeepseekRowMajor(config) => serde_json::json!({"deepseek_row_major": {
                     "min_pixels": config.min_pixels, "max_tokens": config.max_tokens,
@@ -1674,6 +1691,37 @@ mod tests {
         .unwrap();
         assert_eq!(tagged.open, "<ctrl3>");
         assert_eq!(tagged.close, "<ctrl4>");
+        assert!(tagged.args_marker.is_empty());
+        assert!(tagged.call_id_marker.is_empty());
+
+        // Existing JSON contracts without args_marker/call_id_marker still deserialize into wire::ToolParser.
+        let legacy_json: wire::ToolParser = serde_json::from_value(serde_json::json!({
+            "kind": 1,
+            "wrapping_newlines": 0,
+            "tag_separator": ""
+        }))
+        .unwrap();
+        assert_eq!(legacy_json.kind, 1);
+        assert!(legacy_json.open.is_empty() && legacy_json.args_marker.is_empty() && legacy_json.call_id_marker.is_empty());
+
+        // DelimitedArgsJson JSON round-trips through wire::ToolParser and protobuf wire encoding.
+        let delimited_json: wire::ToolParser = serde_json::from_value(serde_json::json!({
+            "kind": 10,
+            "wrapping_newlines": 0,
+            "tag_separator": "",
+            "open": "[TOOL_CALLS]",
+            "args_marker": "[ARGS]",
+            "call_id_marker": "[CALL_ID]"
+        }))
+        .unwrap();
+        let encoded = delimited_json.encode_to_vec();
+        let decoded = wire::ToolParser::decode(encoded.as_slice()).unwrap();
+        assert_eq!(ToolParserKind::try_from(decoded.kind).unwrap(), ToolParserKind::DelimitedArgsJson);
+        assert_eq!(decoded.open, "[TOOL_CALLS]");
+        assert!(decoded.close.is_empty());
+        assert_eq!(decoded.args_marker, "[ARGS]");
+        assert_eq!(decoded.call_id_marker, "[CALL_ID]");
+
         assert!(ToolParserKind::try_from(wire::ToolParser::decode(&[][..]).unwrap().kind).is_err());
         let syntax: FrontendContract = serde_json::from_value(
             serde_json::to_value(wire::FrontendContract {
@@ -2814,11 +2862,21 @@ mod payload_tests {
         assert_eq!(wire::ValueSource::ImageWidth as i32, 46);
         assert_eq!(wire::ValueSource::ImageHeight as i32, 47);
         assert_eq!(wire::ValueSource::VideoFrames as i32, 48);
+        assert_eq!(wire::ValueSource::LanguageIndex as i32, 49);
+        assert_eq!(wire::ValueSource::AudioTensor as i32, 50);
+        assert_eq!(wire::ValueSource::AudioFeatureSlot as i32, 51);
+        assert_eq!(wire::ValueSource::AudioLength as i32, 52);
+        assert_eq!(wire::GraphOperation::AudioEncode as i32, 18);
         assert_eq!(crate::model::contract::ValueSource::DiffusionStepIndex as i32, 44);
         assert_eq!(crate::model::contract::ValueSource::DiffusionStepCount as i32, 45);
         assert_eq!(crate::model::contract::ValueSource::ImageWidth as i32, 46);
         assert_eq!(crate::model::contract::ValueSource::ImageHeight as i32, 47);
         assert_eq!(crate::model::contract::ValueSource::VideoFrames as i32, 48);
+        assert_eq!(crate::model::contract::ValueSource::LanguageIndex as i32, 49);
+        assert_eq!(crate::model::contract::ValueSource::AudioTensor as i32, 50);
+        assert_eq!(crate::model::contract::ValueSource::AudioFeatureSlot as i32, 51);
+        assert_eq!(crate::model::contract::ValueSource::AudioLength as i32, 52);
+        assert_eq!(crate::model::contract::GraphOperation::AudioEncode as i32, 18);
         assert_eq!(wire::OutputKind::VideoNv12U8 as i32, 9);
         assert_eq!(crate::model::contract::OutputKind::VideoNv12U8 as i32, 9);
         let contract: crate::model::contract::GraphContract =

@@ -57,6 +57,9 @@ pub struct Prompt {
     /// Retain the last eligible interior message boundary as the conversation anchor
     /// under nonzero `checkpoint_extra_work_fraction`.
     pub preserve_message_anchor: bool,
+    /// Defer splitting an observed ephemeral-tail anchor on cached continuations when the
+    /// split overhead exceeds the newly added prefix's marginal prefill duration.
+    pub defer_uneconomical_anchor: bool,
 }
 
 #[derive(Clone)]
@@ -70,8 +73,12 @@ pub struct ReasoningCut {
     pub output: Option<crate::output::OutputConfig>,
 }
 
-fn fanout_prompt_hash(prompt: &Prompt) -> u64 {
+const SPEECH_CACHE_SALT_PREFIX: &str = "flare-speech-v1:";
+const RAW_CACHE_SALT_ESCAPE_PREFIX: &str = "flare-raw-v1:";
+
+fn fanout_prompt_hash(incoming: &Incoming) -> u64 {
     use std::hash::{Hash, Hasher};
+    let prompt = &incoming.prompt;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     prompt.tokens.hash(&mut hasher);
     prompt.conditioning.len().hash(&mut hasher);
@@ -89,7 +96,7 @@ fn fanout_prompt_hash(prompt: &Prompt) -> u64 {
         };
         bits.hash(&mut hasher);
     }
-    prompt.cache_salt().hash(&mut hasher);
+    incoming.effective_cache_salt().hash(&mut hasher);
     hasher.finish()
 }
 
@@ -97,15 +104,109 @@ impl Prompt {
     pub(crate) fn cache_salt(&self) -> Option<&str> {
         self.cache_salt.as_deref().filter(|s| !s.is_empty())
     }
-    fn output_event_capacity(&self, minimum: usize, observed: bool) -> Result<usize> {
+
+    /// Precomputes an owned, namespace-separated cache salt when speech
+    /// conditioning fields are set or when a raw caller `cache_salt` collides
+    /// with a reserved namespace prefix. Returns `None` for ordinary non-speech
+    /// prompts so `Incoming::effective_cache_salt` borrows `self.cache_salt`
+    /// without allocating.
+    pub(crate) fn derive_cache_salt(&self) -> Option<String> {
+        if self.data.language_index.is_none() && self.data.audio_reference.is_none() {
+            return self
+                .cache_salt()
+                .filter(|salt| {
+                    salt.starts_with(SPEECH_CACHE_SALT_PREFIX)
+                        || salt.starts_with(RAW_CACHE_SALT_ESCAPE_PREFIX)
+                })
+                .map(|salt| format!("{RAW_CACHE_SALT_ESCAPE_PREFIX}{salt}"));
+        }
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(b"flare.speech.prefix.v1\0");
+        match self.cache_salt() {
+            Some(salt) => {
+                hasher.update([1u8]);
+                hasher.update((salt.len() as u64).to_le_bytes());
+                hasher.update(salt.as_bytes());
+            }
+            None => hasher.update([0u8]),
+        }
+        match self.data.language_index {
+            Some(lang) => {
+                hasher.update([1u8]);
+                hasher.update(lang.to_le_bytes());
+            }
+            None => hasher.update([0u8]),
+        }
+        match &self.data.audio_reference {
+            Some(audio) => {
+                hasher.update([1u8]);
+                hasher.update(audio.sample_rate.to_le_bytes());
+                hasher.update([audio.channels]);
+                hasher.update((audio.samples_per_channel as u64).to_le_bytes());
+                hasher.update((audio.planar.len() as u64).to_le_bytes());
+                let mut chunk = [0u8; 4096];
+                for samples in audio.planar.chunks(chunk.len() / 4) {
+                    let mut offset = 0usize;
+                    for &sample in samples {
+                        let bits = if sample == 0.0 {
+                            0.0f32.to_bits()
+                        } else if sample.is_nan() {
+                            f32::NAN.to_bits()
+                        } else {
+                            sample.to_bits()
+                        };
+                        chunk[offset..offset + 4].copy_from_slice(&bits.to_le_bytes());
+                        offset += 4;
+                    }
+                    hasher.update(&chunk[..offset]);
+                }
+            }
+            None => hasher.update([0u8]),
+        }
+        let digest = hasher.finalize();
+        let mut out = String::with_capacity(SPEECH_CACHE_SALT_PREFIX.len() + 64);
+        out.push_str(SPEECH_CACHE_SALT_PREFIX);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        Some(out)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn effective_cache_salt(&self) -> Option<std::borrow::Cow<'_, str>> {
+        match self.derive_cache_salt() {
+            Some(derived) => Some(std::borrow::Cow::Owned(derived)),
+            None => self.cache_salt().map(std::borrow::Cow::Borrowed),
+        }
+    }
+
+    fn output_event_capacity(
+        &self,
+        minimum: usize,
+        observed: bool,
+        audio_output: bool,
+    ) -> Result<usize> {
         // Each generated token produces at most one presentation event and one
         // optional observation. A reasoning cut's forced tokens are part of `after`.
         // Prompt-score chunks cover disjoint, nonempty ranges of the original prompt.
+        // Autoregressive audio cores can additionally emit one `AudioChunk` per
+        // audio-producing step (including terminal prefill / resume and every
+        // generated token step).
         let tokens = u64::from(self.max_new_tokens)
             + u64::from(self.reasoning_cut.as_ref().map_or(0, |cut| cut.after));
-        let events = usize::try_from(tokens)
-            .ok()
+        let token_count = usize::try_from(tokens).ok();
+        let audio_events = if audio_output {
+            token_count
+                .and_then(|t| t.checked_add(self.tokens.len()))
+                .and_then(|t| t.checked_add(1))
+        } else {
+            Some(0)
+        };
+        let events = token_count
             .and_then(|tokens| tokens.checked_mul(if observed { 2 } else { 1 }))
+            .and_then(|events| audio_events.and_then(|audio| events.checked_add(audio)))
             .and_then(|events| {
                 events.checked_add(if self.prompt_logprobs { self.tokens.len() } else { 0 })
             })
@@ -134,6 +235,11 @@ pub enum GenerationEvent {
     Token(u32),
     LogprobToken(crate::execution::TokenLogprobs),
     Protocol(Vec<crate::output::Piece>),
+    AudioChunk {
+        sample_rate: u32,
+        channels: u8,
+        planar: Vec<f32>,
+    },
     PromptLogprobs { start: usize, tokens: Vec<u32>, values: Vec<Option<crate::execution::PromptLogprobs>> },
     ObservedToken {
         token: u32,
@@ -158,9 +264,18 @@ const OUTCOME_COMPLETED: u8 = 3;
 const OUTCOME_CANCELLED: u8 = 4;
 const OUTCOME_FAILED: u8 = 5;
 
+struct StagedCompletion {
+    arrival_ns: u64,
+    record: super::metrics::RequestRecord,
+    completed: super::metrics::CompletedRequest,
+}
+
 struct DeliveryState {
     outcome: AtomicU8,
     completion: OnceLock<(RequestTimings, FinishReason)>,
+    /// Completion histogram payload staged until the single CAS transition that
+    /// increments `metrics.completed`, and dropped on failure or cancellation.
+    staged: Mutex<Option<StagedCompletion>>,
 }
 
 /// Atomic outcome state shared between the model worker (`Incoming`) and the
@@ -182,13 +297,17 @@ impl RequestOutcome {
             state: Arc::new(DeliveryState {
                 outcome: AtomicU8::new(OUTCOME_PENDING),
                 completion: OnceLock::new(),
+                staged: Mutex::new(None),
             }),
             metrics,
             defer_completion,
         }
     }
 
-    fn transition(&self, next: impl Fn(u8) -> Option<(u8, Option<FinishReason>)>) {
+    fn transition(
+        &self,
+        next: impl Fn(u8) -> Option<(u8, Option<FinishReason>)>,
+    ) -> Option<u8> {
         let mut current = self.state.outcome.load(Ordering::Acquire);
         while let Some((target, reason)) = next(current) {
             match self.state.outcome.compare_exchange_weak(
@@ -201,58 +320,130 @@ impl RequestOutcome {
                     if let Some(reason) = reason {
                         self.metrics.finish_request(reason);
                     }
-                    return;
+                    return Some(target);
                 }
                 Err(actual) => current = actual,
             }
         }
+        None
     }
 
+    fn flush_staged(&self) {
+        if !self.defer_completion {
+            return;
+        }
+        if let Some(staged) = self
+            .state
+            .staged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            self.metrics
+                .request_completed(staged.arrival_ns, &staged.record, staged.completed);
+        }
+    }
+
+    fn drop_staged(&self) {
+        if !self.defer_completion {
+            return;
+        }
+        self.state
+            .staged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+
+    #[cfg(test)]
     fn record_generated(&self, reason: FinishReason) {
-        self.transition(|current| match current {
+        self.record_generated_with(reason, None);
+    }
+
+    fn record_generated_with(&self, reason: FinishReason, mut completion: Option<StagedCompletion>) {
+        if self.defer_completion {
+            *self
+                .state
+                .staged
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = completion.take();
+        }
+        match self.transition(|current| match current {
             OUTCOME_PENDING if self.defer_completion => Some((OUTCOME_GENERATED, None)),
             OUTCOME_READER_DROPPED if self.defer_completion => {
                 Some((OUTCOME_CANCELLED, Some(FinishReason::Abort)))
             }
             OUTCOME_PENDING | OUTCOME_READER_DROPPED => Some((OUTCOME_COMPLETED, Some(reason))),
             _ => None,
-        });
+        }) {
+            Some(OUTCOME_COMPLETED) => {
+                if let Some(staged) = completion {
+                    self.metrics.request_completed(
+                        staged.arrival_ns,
+                        &staged.record,
+                        staged.completed,
+                    );
+                }
+            }
+            Some(OUTCOME_GENERATED) => {}
+            _ => {
+                if self.defer_completion {
+                    self.drop_staged();
+                }
+            }
+        }
     }
 
     fn record_completed(&self, reason: FinishReason) {
-        self.transition(|current| match current {
+        if self.transition(|current| match current {
             OUTCOME_PENDING | OUTCOME_GENERATED => Some((OUTCOME_COMPLETED, Some(reason))),
             _ => None,
-        });
+        }) == Some(OUTCOME_COMPLETED)
+        {
+            self.flush_staged();
+        }
     }
 
     fn record_cancelled(&self) {
-        self.transition(|current| match current {
-            OUTCOME_PENDING | OUTCOME_READER_DROPPED => {
-                Some((OUTCOME_CANCELLED, Some(FinishReason::Abort)))
-            }
-            _ => None,
-        });
+        if self
+            .transition(|current| match current {
+                OUTCOME_PENDING | OUTCOME_READER_DROPPED => {
+                    Some((OUTCOME_CANCELLED, Some(FinishReason::Abort)))
+                }
+                _ => None,
+            })
+            .is_some()
+        {
+            self.drop_staged();
+        }
     }
 
     fn record_failed(&self) {
-        self.transition(|current| match current {
-            OUTCOME_PENDING | OUTCOME_GENERATED | OUTCOME_READER_DROPPED => {
-                Some((OUTCOME_FAILED, Some(FinishReason::Error)))
-            }
-            _ => None,
-        });
+        if self
+            .transition(|current| match current {
+                OUTCOME_PENDING | OUTCOME_GENERATED | OUTCOME_READER_DROPPED => {
+                    Some((OUTCOME_FAILED, Some(FinishReason::Error)))
+                }
+                _ => None,
+            })
+            .is_some()
+        {
+            self.drop_staged();
+        }
     }
 
     fn on_reader_drop(&self) {
-        self.transition(|current| match current {
+        if self.transition(|current| match current {
             OUTCOME_PENDING => Some((OUTCOME_READER_DROPPED, None)),
             // Deferred consumers confirm validated delivery explicitly;
             // dropping in `OUTCOME_GENERATED` means the response was
             // aborted or disconnected before validation.
             OUTCOME_GENERATED => Some((OUTCOME_CANCELLED, Some(FinishReason::Abort))),
             _ => None,
-        });
+        }) == Some(OUTCOME_CANCELLED)
+        {
+            self.drop_staged();
+        }
     }
 }
 
@@ -448,6 +639,9 @@ struct Incoming {
     arrival_ns: u64,
     publications: std::cell::Cell<u64>,
     prompt: Prompt,
+    /// Precomputed speech or namespace-escaped prefix-cache salt derived off the
+    /// worker thread in `enqueue_many`. `None` falls back to `prompt.cache_salt()`.
+    derived_cache_salt: Option<String>,
     events: async_mpsc::Sender<GenerationEvent>,
     admission: Mutex<Option<oneshot::Sender<Result<()>>>>,
     first_token: std::cell::Cell<Option<oneshot::Sender<Result<u64>>>>,
@@ -458,6 +652,8 @@ struct Incoming {
     observation: Option<bool>,
     // The worker owns these counters across requeues. Publish only the final snapshot.
     timings: std::cell::Cell<RequestTimings>,
+    /// Values for the completion histograms; preserved when a preempted request is parked.
+    record: super::metrics::RequestRecord,
     /// Consult the host prefix store at admission; cleared after a failed restore.
     host_lookup: bool,
     /// Admitted once already, so the admission counter is not advanced again.
@@ -492,7 +688,7 @@ struct Incoming {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AdmissionBlock {
     /// Waiting on scheduler GPU capacity; wakes when resource counts or completed fence advance.
-    Capacity((crate::cache::Fence, usize, usize, usize)),
+    Capacity((crate::cache::Fence, usize, usize, usize, usize)),
     /// Waiting on a host-store inbound restore slot; wakes only on `StoreEvent::Fetched`,
     /// restore-wait deadline expiry, or pool-lookup completion.
     StoreInbound,
@@ -502,7 +698,7 @@ enum AdmissionBlock {
 }
 
 impl AdmissionBlock {
-    fn is_blocked(self, resources: (crate::cache::Fence, usize, usize, usize)) -> bool {
+    fn is_blocked(self, resources: (crate::cache::Fence, usize, usize, usize, usize)) -> bool {
         match self {
             Self::Capacity(saved) => saved == resources,
             Self::StoreInbound | Self::GroupLeader(_) => true,
@@ -671,6 +867,12 @@ impl Incoming {
         self.timings.set(timings);
     }
 
+    fn effective_cache_salt(&self) -> Option<&str> {
+        self.derived_cache_salt
+            .as_deref()
+            .or_else(|| self.prompt.cache_salt())
+    }
+
     fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
@@ -771,7 +973,27 @@ impl Incoming {
     fn record_cancelled(&self) {
         self.outcome.record_cancelled();
     }
+    #[cfg(test)]
     fn emit_finished(&self, event: GenerationEvent) {
+        self.emit_finished_inner(event, None);
+    }
+    fn emit_finished_with(
+        &mut self,
+        event: GenerationEvent,
+        completed: super::metrics::CompletedRequest,
+    ) {
+        let staged = StagedCompletion {
+            arrival_ns: self.arrival_ns,
+            record: std::mem::take(&mut self.record),
+            completed,
+        };
+        self.emit_finished_inner(event, Some(staged));
+    }
+    fn emit_finished_inner(
+        &self,
+        event: GenerationEvent,
+        staged: Option<StagedCompletion>,
+    ) {
         if self
             .failure
             .lock()
@@ -794,14 +1016,14 @@ impl Incoming {
                     .state
                     .completion
                     .set((self.timings.get(), reason));
-                self.outcome.record_generated(reason);
+                self.outcome.record_generated_with(reason, staged);
                 permit.send(event);
             }
             Err(async_mpsc::error::TrySendError::Closed(())) => {
                 self.cancelled.store(true, Ordering::Release);
                 // Settles `READER_DROPPED -> CANCELLED` when `defer_completion` is true
                 // and preserves `READER_DROPPED -> COMPLETED` for direct `generate`/`generate_many` callers.
-                self.outcome.record_generated(reason);
+                self.outcome.record_generated_with(reason, staged);
             }
             Err(async_mpsc::error::TrySendError::Full(())) => {
                 self.event_budget_exceeded();
@@ -1001,7 +1223,7 @@ fn trim_incomplete_utf8_tail(
 
 /// Output state retained across readmission, including non-preemptive continuations.
 struct Parked<'a> {
-    swapped: Option<super::metrics::SwappedRequest<'a>>,
+    parked: Option<super::metrics::GaugeGuard<'a>>,
     last_token: Option<u32>,
     stops: super::stops::TokenStops,
     text_stops: Option<super::stops::TextStops<'a>>,
@@ -1032,6 +1254,7 @@ impl Active<'_> {
         self.incoming.observe_token(close, reused_prompt_tokens);
         self.last_token = Some(close);
         self.carried.generated_tokens += 1;
+        self.incoming.record.forced_tokens += 1;
         self.emit_output(close, eos, None)
     }
 
@@ -1724,6 +1947,13 @@ impl ModelRuntime {
                     if let Some(device_pages) = worker_config.device_pages {
                         scheduler.set_device_pages(device_pages);
                     }
+                    let audio_slots = worker_config
+                        .contract
+                        .audio_input
+                        .effective_feature_slots(worker_config.limits.max_active);
+                    if audio_slots > 0 {
+                        scheduler.set_audio_input_slots(audio_slots);
+                    }
                     if let Some(catalog) = &worker_diffusion_catalog {
                         scheduler.with_diffusion((**catalog).clone(), diffusion_policy)
                     } else {
@@ -1930,18 +2160,13 @@ impl ModelRuntime {
                 worker.close_store(&mut shutdown);
                 if shutdown.drained {
                     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
-                    if error.is_none() && shutdown.error.is_none() {
-                        if let Some(cache) = worker.take_cost_cache() {
-                            match cache.save(&worker.scheduler) {
-                                Ok(n) if n > 0 && log_to_stderr => {
-                                    eprintln!("Scheduler graph costs saved: {n}")
-                                }
-                                Err(error) if log_to_stderr => {
-                                    eprintln!("warning: scheduler graph cost cache: {error}")
-                                }
-                                _ => {}
-                            }
-                        }
+                    if error.is_none()
+                        && shutdown.error.is_none()
+                        && let Some(cache) = worker.take_cost_cache()
+                        && let Err(error) = cache.save(&worker.scheduler)
+                        && log_to_stderr
+                    {
+                        eprintln!("warning: scheduler graph cost cache: {error}");
                     }
                     let _ = worker.scheduler.release_after_shutdown(&shutdown);
                     worker.update_metrics();
@@ -2278,6 +2503,8 @@ impl ModelRuntime {
                 .clone()
                 .try_acquire_many_owned(count)
                 .map_err(|_| {
+                    self.metrics
+                        .admission_rejected(super::metrics::AdmissionLimit::GenerationCapacity);
                     Error::admission(
                         AdmissionError::Capacity,
                         "native generation capacity is full",
@@ -2286,6 +2513,12 @@ impl ModelRuntime {
         );
         let mut incoming_group = Vec::with_capacity(prompts.len());
         let mut generations = Vec::with_capacity(prompts.len());
+        let has_audio_output = self
+            .config
+            .contract
+            .graphs
+            .iter()
+            .any(crate::model::contract::GraphContract::has_standalone_ar_audio_output);
         for prompt in prompts {
             prompt
                 .sampling
@@ -2302,14 +2535,18 @@ impl ModelRuntime {
             crate::model::admission::validate_prompt(&self.config, &prompt)
                 .map_err(|error| error.admission_context(AdmissionError::Invalid))?;
             // Tokio allocates queue blocks as events arrive, not at this capacity.
-            let event_capacity =
-                prompt.output_event_capacity(self.event_capacity, observation.is_some())?;
+            let event_capacity = prompt.output_event_capacity(
+                self.event_capacity,
+                observation.is_some(),
+                has_audio_output,
+            )?;
             let (events, receiver) = async_mpsc::channel(event_capacity);
             let (admission, admitted) = oneshot::channel();
             let (first_token, first_token_ready) = oneshot::channel();
             let cancelled = Arc::new(AtomicBool::new(false));
             let failure = Arc::new(Mutex::new(None));
             let outcome = RequestOutcome::new(self.metrics.clone(), defer_completion);
+            let derived_cache_salt = prompt.derive_cache_salt();
             let incoming = Incoming {
                 _capacity: Some(capacity.clone()),
                 arrival_ns: super::observation::monotonic_ns(),
@@ -2317,6 +2554,7 @@ impl ModelRuntime {
                 prompt_score_end: if prompt.prompt_logprobs { prompt.tokens.len() } else { 0 },
                 prompt_scored: 0,
                 prompt,
+                derived_cache_salt,
                 events,
                 admission: Mutex::new(Some(admission)),
                 first_token: std::cell::Cell::new(Some(first_token)),
@@ -2326,6 +2564,7 @@ impl ModelRuntime {
                 metrics: self.metrics.clone(),
                 observation,
                 timings: Default::default(),
+                record: Default::default(),
                 host_lookup: true,
                 readmitted: false,
                 blocked: None,
@@ -2358,6 +2597,8 @@ impl ModelRuntime {
             .try_send(WorkerMessage::Text(incoming_group))
             .map_err(|error| match error {
                 mpsc::TrySendError::Full(_) => {
+                    self.metrics
+                        .admission_rejected(super::metrics::AdmissionLimit::RequestQueue);
                     Error::admission(AdmissionError::Capacity, "native request queue is full")
                 }
                 mpsc::TrySendError::Disconnected(_) => Error::admission(
@@ -2558,6 +2799,7 @@ struct Worker<'a> {
     active: Vec<Option<Active<'a>>>,
     admissions: Vec<Option<crate::model::Admission>>,
     inputs: Option<crate::model::Inputs>,
+    audio_outputs: Vec<crate::model::AudioOutputVariant>,
     queue_capacity: usize,
     store: Option<Box<dyn flare_selene::HostStore>>,
     store_pooled: bool,
@@ -2740,6 +2982,7 @@ impl<'a> Worker<'a> {
             active: (0..config.limits.max_active).map(|_| None).collect(),
             admissions: (0..config.limits.max_active).map(|_| None).collect(),
             inputs: None,
+            audio_outputs: Vec::new(),
             prefill_rate: flare_selene::INITIAL_PREFILL_RATE,
             row_restore_latency: RowRestoreLatency::default(),
             image_preparation: None,
@@ -2832,6 +3075,11 @@ impl<'a> Worker<'a> {
     fn run<E: RuntimeExecutor>(&mut self, executor: &mut E) -> Result<()> {
         // Input construction stays inside the worker's unwind and drain boundary.
         self.inputs = Some(crate::model::Inputs::new(self.config, executor.manifest())?);
+        self.audio_outputs = crate::model::CoreCapabilities::from_contract(
+            &self.config.contract,
+            executor.manifest(),
+        )?
+        .audio_outputs;
         self.grammar_delivery = executor
             .manifest()
             .grammar_delivery
@@ -3574,7 +3822,7 @@ impl<'a> Worker<'a> {
             if requests[i].is_cancelled() || requests[i].prompt.tokens.len() < 2 {
                 continue;
             }
-            let hash = fanout_prompt_hash(&requests[i].prompt);
+            let hash = fanout_prompt_hash(&requests[i]);
             let bucket = leaders.entry(hash).or_default();
             if !requests[i].prompt.prompt_logprobs
                 && let Some(entry) = bucket.iter_mut().find(|(leader_idx, _)| {
@@ -3582,7 +3830,14 @@ impl<'a> Worker<'a> {
                     leader.prompt.tokens == requests[i].prompt.tokens
                         && leader.prompt.conditioning == requests[i].prompt.conditioning
                         && leader.prompt.core_parameters == requests[i].prompt.core_parameters
-                        && leader.prompt.cache_salt() == requests[i].prompt.cache_salt()
+                        && leader.effective_cache_salt() == requests[i].effective_cache_salt()
+                        && leader.prompt.data.language_index
+                            == requests[i].prompt.data.language_index
+                        && leader.prompt.data.audio_reference.as_ref().map(|a| {
+                            (a.sample_rate, a.channels, a.samples_per_channel, a.planar.len())
+                        }) == requests[i].prompt.data.audio_reference.as_ref().map(|a| {
+                            (a.sample_rate, a.channels, a.samples_per_channel, a.planar.len())
+                        })
                 })
             {
                 let group = *entry.1.get_or_insert_with(|| {
@@ -3923,6 +4178,7 @@ impl<'a> Worker<'a> {
                 self.scheduler.free_page_count(),
                 self.scheduler.free_snapshot_count(),
                 self.scheduler.free_slot_count(),
+                self.scheduler.free_audio_slot_count(),
             );
             let now = std::time::Instant::now();
             let eligible = |incoming: &Incoming| {
@@ -3957,6 +4213,16 @@ impl<'a> Worker<'a> {
             }
             if incoming.prompt.logprobs && self.config.max_top_logprobs == 0 {
                 incoming.reject_admission("logprobs are not available in this model core".into());
+                continue;
+            }
+            if incoming.prompt.data.audio_reference.is_some()
+                && !self.scheduler.has_available_audio_slot()
+            {
+                incoming.blocked = Some(AdmissionBlock::Capacity(resources));
+                match parked {
+                    Some(parked) => self.parked.insert(position, (incoming, parked)),
+                    None => self.pending.insert(position, incoming),
+                }
                 continue;
             }
             let plan_refreshed = if let Some(store) =
@@ -4015,6 +4281,10 @@ impl<'a> Worker<'a> {
             > = migrate_cb.as_mut().map(|cb| {
                 cb as &mut dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()>
             });
+            let effective_cache_salt = incoming
+                .derived_cache_salt
+                .as_deref()
+                .or_else(|| incoming.prompt.cache_salt());
             let admission = if let Some(store) =
                 self.store.as_mut().filter(|_| incoming.host_lookup && !spec.prompt_logprobs)
             {
@@ -4026,7 +4296,7 @@ impl<'a> Worker<'a> {
                         prefill_spans: &incoming.prompt.data.spans,
                         conditioned_images: &incoming.prompt.conditioned_inputs,
                         core_parameters: &incoming.prompt.core_parameters,
-                        cache_salt: incoming.prompt.cache_salt(),
+                        cache_salt: effective_cache_salt,
                         pool_lookup: incoming.pool_lookup.as_ref(),
                         queued_plan: incoming.pool_plan.as_ref(),
                         plan_refreshed,
@@ -4043,7 +4313,7 @@ impl<'a> Worker<'a> {
                     &mut self.scheduler,
                     spec,
                     &incoming.prompt.core_parameters,
-                    incoming.prompt.cache_salt(),
+                    effective_cache_salt,
                     checkpoint_accounting,
                     migrate,
                 )
@@ -4089,6 +4359,9 @@ impl<'a> Worker<'a> {
             if incoming.fanout_leader.is_some() {
                 self.scheduler.require_prompt_endpoint_checkpoint(handle)?;
             }
+            if incoming.prompt.defer_uneconomical_anchor {
+                self.scheduler.set_defer_uneconomical_anchor(handle)?;
+            }
             self.scheduler.set_arrival(
                 handle,
                 incoming.arrival_ns,
@@ -4102,6 +4375,21 @@ impl<'a> Worker<'a> {
                 self.scheduler.cancel(handle)?;
                 incoming.fail(error);
                 continue;
+            }
+            if incoming.prompt.data.audio_reference.is_some() {
+                if let Err(error) = self.scheduler.assign_audio_input(handle) {
+                    self.scheduler.cancel(handle)?;
+                    if matches!(error, Error::Admission(AdmissionError::Capacity(_))) {
+                        incoming.blocked = Some(AdmissionBlock::Capacity(resources));
+                        match parked {
+                            Some(parked) => self.parked.insert(position, (incoming, parked)),
+                            None => self.pending.insert(position, incoming),
+                        }
+                    } else {
+                        incoming.fail(error);
+                    }
+                    continue;
+                }
             }
             let consumed = self.scheduler.request(handle)?.consumed_tokens as usize;
             for image in incoming
@@ -4191,7 +4479,7 @@ impl<'a> Worker<'a> {
                         }
                     };
                     Parked {
-                        swapped: None,
+                        parked: None,
                         stops,
                         text_stops,
                         last_token: None,
@@ -4232,6 +4520,8 @@ impl<'a> Worker<'a> {
             }
             if !incoming.readmitted {
                 self.metrics.admitted.fetch_add(1, Ordering::Relaxed);
+                incoming.record.max_tokens = incoming.prompt.max_new_tokens
+                    .saturating_add(incoming.prompt.reasoning_cut.as_ref().map_or(0, |cut| cut.after));
             }
             if !pending_pool_answer {
                 incoming.clear_pool_lookup();
@@ -4387,6 +4677,87 @@ impl<'a> Worker<'a> {
                 )?;
             }
         }
+        // Validate completion word 7 and AUDIO_PCM_F32 readback presence/bounds
+        // before committing scheduler state so a malformed completion never
+        // leaves the scheduler half-committed.
+        let audio_variant = self
+            .audio_outputs
+            .iter()
+            .find(|v| v.graph_index == completion.graph_index)
+            .cloned();
+        let mut pending_audio_chunks: Vec<(usize, RequestHandle, usize, usize)> = Vec::new();
+        if let Some(ref variant) = audio_variant {
+            let mut active_audio_mask = 0u64;
+            let channels = variant.channels as usize;
+            let max_samples = variant.max_samples_per_step;
+            let lane_elems = channels
+                .checked_mul(max_samples)
+                .ok_or("audio output geometry overflow")?;
+            let readback = completion
+                .outputs
+                .iter()
+                .find(|r| r.buffer_name == variant.buffer);
+            for (row, lane) in measured_step.lanes.iter().enumerate() {
+                let slot = lane.request.slot as usize;
+                let record = &completion.records[slot];
+                if !matches!(record.status, 1 | 2) {
+                    continue;
+                }
+                debug_assert!(slot < crate::execution::REQUEST_LANES);
+                active_audio_mask |= 1u64 << slot;
+                let count = record.validate_audio_output_samples(max_samples)?;
+                if count == 0 {
+                    continue;
+                }
+                let rb = readback.ok_or_else(|| {
+                    Error::execution(
+                        ExecutionError::Completion,
+                        format!(
+                            "missing AUDIO_PCM_F32 readback buffer {:?}",
+                            variant.buffer
+                        ),
+                    )
+                })?;
+                let lane_base = row
+                    .checked_mul(lane_elems)
+                    .ok_or("audio output lane offset overflow")?;
+                let count_bytes = count
+                    .checked_mul(4)
+                    .ok_or("audio output byte count overflow")?;
+                for ch in 0..channels {
+                    let ch_base = ch
+                        .checked_mul(max_samples)
+                        .and_then(|offset| lane_base.checked_add(offset))
+                        .and_then(|elems| elems.checked_mul(4))
+                        .ok_or("audio output channel offset overflow")?;
+                    let ch_end = ch_base
+                        .checked_add(count_bytes)
+                        .ok_or("audio output channel end overflow")?;
+                    if ch_end > rb.bytes.len() {
+                        return Err(Error::execution(
+                            ExecutionError::Completion,
+                            "AUDIO_PCM_F32 readback shorter than declared geometry",
+                        ));
+                    }
+                }
+                pending_audio_chunks.push((slot, lane.request, row, count));
+            }
+            debug_assert!(completion.records.len() <= crate::execution::REQUEST_LANES);
+            for (slot, record) in completion.records.iter().enumerate() {
+                let is_active_audio = (active_audio_mask & (1u64 << slot)) != 0;
+                if !is_active_audio && record.reserved != 0 {
+                    return Err(Error::execution(
+                        ExecutionError::Completion,
+                        "inactive or error completion record reserved field must be zero",
+                    ));
+                }
+            }
+        } else if completion.records.iter().any(|record| record.reserved != 0) {
+            return Err(Error::execution(
+                ExecutionError::Completion,
+                "non-audio completion record reserved field must be zero",
+            ));
+        }
         let mut prefill = 0;
         let mut accepted = 0;
         let mut draft_rounds = 0;
@@ -4446,9 +4817,47 @@ impl<'a> Worker<'a> {
                 completion.speculative_survival.as_ref().map(|rows| rows.as_slice()),
             )?
         };
+        if let Some(audio_variant) = audio_variant
+            && !pending_audio_chunks.is_empty()
+        {
+            let rb = completion
+                .outputs
+                .iter()
+                .find(|r| r.buffer_name == audio_variant.buffer)
+                .expect("validated AUDIO_PCM_F32 readback buffer");
+            let channels = audio_variant.channels as usize;
+            let max_samples = audio_variant.max_samples_per_step;
+            let lane_elems = channels * max_samples;
+            for (slot, request, row, count) in pending_audio_chunks {
+                let lane_base = row * lane_elems;
+                let mut planar = Vec::with_capacity(channels * count);
+                for ch in 0..channels {
+                    let ch_base = (lane_base + ch * max_samples) * 4;
+                    let ch_end = ch_base + count * 4;
+                    for chunk in rb.bytes[ch_base..ch_end].chunks_exact(4) {
+                        planar.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                    }
+                }
+                if let Some(active) = self
+                    .active
+                    .get_mut(slot)
+                    .and_then(Option::as_mut)
+                    .filter(|a| a.request == request)
+                {
+                    active.incoming.emit(GenerationEvent::AudioChunk {
+                        sample_rate: audio_variant.sample_rate,
+                        channels: audio_variant.channels,
+                        planar,
+                    });
+                }
+            }
+        }
         self.metrics
             .progress(prefill, generated.len(), accepted, draft_rounds,
                 verification_drafts, verification_rounds);
+        if kind.samples() {
+            self.metrics.model_step(prefill + generated.len() as u64);
+        }
         self.metrics.replay_completed(completed_at_ns, completion.timing, prefill);
         if prefill > 0 && self.store.is_some() {
             self.observe_prefill_rate(&measured_step, prefill, completion.timing);
@@ -4563,17 +4972,27 @@ impl<'a> Worker<'a> {
             } else {
                 (default_reason, default_termination)
             };
-            request.incoming.emit_finished(GenerationEvent::Finished {
-                prompt_tokens: request.carried.prompt_tokens.unwrap_or(prompt_tokens),
-                generated_tokens: request.carried.generated_tokens + emitted,
-                reused_prompt_tokens: request.carried.reused_prompt_tokens.unwrap_or(reused),
-                reason,
-                termination,
-                stop_sequence: request
-                    .text_stops
-                    .as_ref()
-                    .and_then(|s| s.matched().map(str::to_owned)),
-            });
+            let prompt_tokens = request.carried.prompt_tokens.unwrap_or(prompt_tokens);
+            let generated_tokens = request.carried.generated_tokens + emitted;
+            let reused_prompt_tokens = request.carried.reused_prompt_tokens.unwrap_or(reused);
+            request.incoming.emit_finished_with(
+                GenerationEvent::Finished {
+                    prompt_tokens,
+                    generated_tokens,
+                    reused_prompt_tokens,
+                    reason,
+                    termination,
+                    stop_sequence: request
+                        .text_stops
+                        .as_ref()
+                        .and_then(|s| s.matched().map(str::to_owned)),
+                },
+                super::metrics::CompletedRequest {
+                    prompt_tokens,
+                    reused_prompt_tokens,
+                    generated_tokens,
+                },
+            );
         };
         let mut stopped = Vec::new();
         let mut checkpoint_parks: Vec<(usize, RequestHandle, OneShotPark)> = Vec::new();
@@ -4652,6 +5071,9 @@ impl<'a> Worker<'a> {
                                 if let Some(guard) = &mut request.incoming.prompt.tml_guard {
                                     guard.advance_injected(injected);
                                 }
+                                if position == 0 {
+                                    request.incoming.record.tokens_committed(completed_at_ns);
+                                }
                                 request.incoming.observe_token(
                                     injected,
                                     request.carried.reused_prompt_tokens.unwrap_or(reused),
@@ -4685,25 +5107,34 @@ impl<'a> Worker<'a> {
                                         .published_output(token.request, completion.fence)?;
                                 }
                                 if stop {
-                                    request.incoming.emit_finished(GenerationEvent::Finished {
-                                        prompt_tokens: request
-                                            .carried
-                                            .prompt_tokens
-                                            .unwrap_or(prompt_tokens),
-                                        generated_tokens: request.carried.generated_tokens
-                                            + emitted
-                                            + 1,
-                                        reused_prompt_tokens: request
-                                            .carried
-                                            .reused_prompt_tokens
-                                            .unwrap_or(reused),
-                                        reason: "stop",
-                                        termination: crate::output::Termination::UserStop,
-                                        stop_sequence: request
-                                            .text_stops
-                                            .as_ref()
-                                            .and_then(|s| s.matched().map(str::to_owned)),
-                                    });
+                                    let prompt_tokens = request
+                                        .carried
+                                        .prompt_tokens
+                                        .unwrap_or(prompt_tokens);
+                                    let generated_tokens =
+                                        request.carried.generated_tokens + emitted + 1;
+                                    let reused_prompt_tokens = request
+                                        .carried
+                                        .reused_prompt_tokens
+                                        .unwrap_or(reused);
+                                    request.incoming.emit_finished_with(
+                                        GenerationEvent::Finished {
+                                            prompt_tokens,
+                                            generated_tokens,
+                                            reused_prompt_tokens,
+                                            reason: "stop",
+                                            termination: crate::output::Termination::UserStop,
+                                            stop_sequence: request
+                                                .text_stops
+                                                .as_ref()
+                                                .and_then(|s| s.matched().map(str::to_owned)),
+                                        },
+                                        super::metrics::CompletedRequest {
+                                            prompt_tokens,
+                                            reused_prompt_tokens,
+                                            generated_tokens,
+                                        },
+                                    );
                                     stopped.push(token.request);
                                 } else {
                                     if budget_after > 0 {
@@ -4786,6 +5217,11 @@ impl<'a> Worker<'a> {
                             continue;
                         }
                     }
+                }
+                // A step that commits several tokens for one request, such as a
+                // speculative round, adds one inter-token interval.
+                if position == 0 {
+                    request.incoming.record.tokens_committed(completed_at_ns);
                 }
                 request.incoming.observe_token_with(token.token, || {
                     Ok(match request.carried.reused_prompt_tokens {
@@ -4907,26 +5343,32 @@ impl<'a> Worker<'a> {
                 if stop {
                     let live = self.scheduler.request(token.request)?;
                     let skipped = burst_counts[slot].saturating_sub(positions[slot] as u32);
-                    request
-                        .incoming
-                        .emit_finished(GenerationEvent::Finished {
-                            prompt_tokens: request
-                                .carried
-                                .prompt_tokens
-                                .unwrap_or(live.prompt_tokens),
-                            generated_tokens: request.carried.generated_tokens
-                                + live.generated_tokens.saturating_sub(skipped),
-                            reused_prompt_tokens: request
-                                .carried
-                                .reused_prompt_tokens
-                                .unwrap_or(live.reused_prompt_tokens()),
+                    let prompt_tokens =
+                        request.carried.prompt_tokens.unwrap_or(live.prompt_tokens);
+                    let generated_tokens = request.carried.generated_tokens
+                        + live.generated_tokens.saturating_sub(skipped);
+                    let reused_prompt_tokens = request
+                        .carried
+                        .reused_prompt_tokens
+                        .unwrap_or(live.reused_prompt_tokens());
+                    request.incoming.emit_finished_with(
+                        GenerationEvent::Finished {
+                            prompt_tokens,
+                            generated_tokens,
+                            reused_prompt_tokens,
                             reason: "stop",
                             termination: crate::output::Termination::UserStop,
                             stop_sequence: request
                                 .text_stops
                                 .as_ref()
                                 .and_then(|s| s.matched().map(str::to_owned)),
-                        });
+                        },
+                        super::metrics::CompletedRequest {
+                            prompt_tokens,
+                            reused_prompt_tokens,
+                            generated_tokens,
+                        },
+                    );
                     stopped.push(token.request);
                 }
             }
@@ -5207,6 +5649,16 @@ impl<'a> Worker<'a> {
                         } else {
                             false
                         } || budget_stop;
+                        let prompt_tokens =
+                            request.carried.prompt_tokens.unwrap_or(prompt_tokens);
+                        let generated_tokens = request.carried.generated_tokens + generated;
+                        let reused_prompt_tokens =
+                            request.carried.reused_prompt_tokens.unwrap_or(reused);
+                        let eos = !request.incoming.prompt.ignore_eos
+                            && request
+                                .last_token
+                                .is_some_and(|token| self.config.eos_token_ids.contains(&token));
+                        let reason = if user_stop || eos { "stop" } else { "length" };
                         for token in request.stops.finish() {
                             request
                                 .incoming
@@ -5215,23 +5667,11 @@ impl<'a> Worker<'a> {
                                     None => GenerationEvent::Token(token),
                                 });
                         }
-                        let eos = !request.incoming.prompt.ignore_eos
-                            && request
-                                .last_token
-                                .is_some_and(|token| self.config.eos_token_ids.contains(&token));
-                        let reason = if user_stop || eos { "stop" } else { "length" };
-                        request
-                            .incoming
-                            .emit_finished(GenerationEvent::Finished {
-                                prompt_tokens: request
-                                    .carried
-                                    .prompt_tokens
-                                    .unwrap_or(prompt_tokens),
-                                generated_tokens: request.carried.generated_tokens + generated,
-                                reused_prompt_tokens: request
-                                    .carried
-                                    .reused_prompt_tokens
-                                    .unwrap_or(reused),
+                        request.incoming.emit_finished_with(
+                            GenerationEvent::Finished {
+                                prompt_tokens,
+                                generated_tokens,
+                                reused_prompt_tokens,
                                 reason,
                                 stop_sequence: request
                                     .text_stops
@@ -5244,7 +5684,13 @@ impl<'a> Worker<'a> {
                                 } else {
                                     crate::output::Termination::OutputLimit
                                 },
-                            });
+                            },
+                            super::metrics::CompletedRequest {
+                                prompt_tokens,
+                                reused_prompt_tokens,
+                                generated_tokens,
+                            },
+                        );
                         if user_stop {
                             let handle = request.request;
                             self.scheduler.cancel(handle)?;
@@ -5282,13 +5728,9 @@ impl<'a> Worker<'a> {
         {
             return Ok(false);
         }
-        let remaining = self.active[slot]
-            .as_ref()
-            .unwrap()
-            .incoming
-            .prompt
-            .max_new_tokens
-            - live.generated_tokens;
+        let active = self.active[slot].as_mut().unwrap();
+        let remaining = active.incoming.prompt.max_new_tokens - live.generated_tokens;
+        active.incoming.record.preemptions += 1;
         self.park(slot, &[], remaining)?;
         Ok(true)
     }
@@ -5369,6 +5811,11 @@ impl<'a> Worker<'a> {
         incoming.prompt.max_new_tokens = remaining;
         incoming.one_shot_mask = one_shot_mask;
         incoming.readmitted = true;
+        // A request parked before committing any token has not started output
+        // yet, so its wait through the park and readmission is queue time.
+        if incoming.record.times.first_token_ns.is_none() {
+            incoming.record.times.first_scheduled_ns = None;
+        }
         incoming.blocked = None;
         incoming.fanout_leader = None;
         incoming.clear_pool_lookup();
@@ -5377,8 +5824,9 @@ impl<'a> Worker<'a> {
         let seed = active.carried.seed.unwrap_or(incoming.prompt.sampling.seed);
         let generated_tokens = active.carried.generated_tokens + generated;
         incoming.prompt.sampling.seed = continuation_seed(seed, generated_tokens);
+        // A KV-page preemption marks the parked request in the swapped subset.
         let parked = Parked {
-            swapped: preempted.then(|| self.metrics.swap_request()),
+            parked: Some(self.metrics.park_request(preempted)),
             checkpoint_accounting,
             last_token: active.last_token,
             stops: active.stops,
@@ -5515,6 +5963,24 @@ impl<'a> Worker<'a> {
             self.preparing_image = None;
             self.scheduler
                 .conditioned_inputs_ready(request.request, false)?;
+        } else if step.kind == GraphKind::AudioEncode {
+            let slot = step.lanes[0].request.slot as usize;
+            let request = self.active[slot]
+                .as_ref()
+                .ok_or("missing active audio_encode request")?;
+            let audio_slot = self
+                .scheduler
+                .request(request.request)?
+                .audio_slot
+                .ok_or("audio_encode request lacks an audio feature slot")?;
+            let audio = request
+                .incoming
+                .prompt
+                .data
+                .audio_reference
+                .as_ref()
+                .ok_or("audio_encode request lacks reference audio")?;
+            inputs.pack_audio_encode(self.config, request.request, audio_slot, audio)?;
         } else {
             crate::model::pack_inputs(
                 inputs,
@@ -5523,6 +5989,23 @@ impl<'a> Worker<'a> {
                 step,
                 &self.admissions,
             )?;
+        }
+        // Stamp after packing so the instant marks a step whose inputs were accepted,
+        // including requests driven through reserve_and_pack directly. A failed pack
+        // leaves first_scheduled_ns unset.
+        let scheduled_ns = super::observation::monotonic_ns();
+        for lane in &step.lanes {
+            if let Some(active) = self.active[lane.request.slot as usize]
+                .as_mut()
+                .filter(|a| a.request == lane.request)
+            {
+                active
+                    .incoming
+                    .record
+                    .times
+                    .first_scheduled_ns
+                    .get_or_insert(scheduled_ns);
+            }
         }
         Ok(())
     }
@@ -5647,7 +6130,9 @@ impl<'a> Worker<'a> {
             return Err("executor refused a reserved scheduler submission".into());
         }
         observe_submission(self.metrics, &self.scheduler, step, executor.outstanding())?;
-        if step.kind.is_text_forward() || step.kind == GraphKind::Vision {
+        if step.kind.is_text_forward()
+            || matches!(step.kind, GraphKind::Vision | GraphKind::AudioEncode)
+        {
             for lane in &step.lanes {
                 if let Some(active) = self.active(lane.request) {
                     active.incoming.record_submission(submitted_ns);
@@ -6305,10 +6790,16 @@ impl<'a> Worker<'a> {
         }
         incoming.clear_pre_token_submission();
         incoming.readmitted = true;
+        // A request requeued before committing any token has not started output
+        // yet, so its wait through the park and readmission is queue time. Once
+        // a token has been committed, preserve the original first_scheduled_ns.
+        if incoming.record.times.first_token_ns.is_none() {
+            incoming.record.times.first_scheduled_ns = None;
+        }
         self.parked.push_front((
             incoming,
             Parked {
-                swapped: None,
+                parked: Some(self.metrics.park_request(false)),
                 checkpoint_accounting: active.checkpoint_accounting,
                 last_token: active.last_token,
                 stops: active.stops,
@@ -6350,7 +6841,7 @@ impl<'a> Worker<'a> {
             request.incoming.fail(error.clone());
         }
         for (request, parked) in &mut self.parked {
-            parked.swapped = None;
+            parked.parked = None;
             request.fail(error.clone());
         }
         for request in &self.pending {
@@ -6396,6 +6887,7 @@ fn next_admission(
         scheduler.free_page_count(),
         scheduler.free_snapshot_count(),
         scheduler.free_slot_count(),
+        scheduler.free_audio_slot_count(),
     );
     parked
         .iter()
@@ -6522,10 +7014,11 @@ fn begin_pool_lookup(
             return false;
         }
     } else {
+        let cache_salt = incoming.effective_cache_salt();
         let Ok(plan) = scheduler.plan_admission_with_core_parameters_and_salt(
             &incoming.spec(),
             &incoming.prompt.core_parameters,
-            incoming.prompt.cache_salt(),
+            cache_salt,
         ) else {
             return false;
         };
@@ -7336,7 +7829,9 @@ mod tests {
                 grammar: None,
                 tml_guard: None,
                 preserve_message_anchor: false,
+                defer_uneconomical_anchor: false,
             },
+            derived_cache_salt: None,
             events,
             admission: Mutex::new(Some(admission)),
             first_token: std::cell::Cell::new(Some(first_token)),
@@ -7346,6 +7841,7 @@ mod tests {
             metrics,
             observation: None,
             timings: Default::default(),
+            record: Default::default(),
             host_lookup: true,
             readmitted: false,
             prompt_score_end: 0,
@@ -7381,19 +7877,20 @@ mod tests {
         let (mut incoming, _generation) = stream(2);
         let prompt = &mut incoming.prompt;
         prompt.max_new_tokens = 1_000_000;
-        assert_eq!(prompt.output_event_capacity(128, false).unwrap(), 1_000_003);
-        assert_eq!(prompt.output_event_capacity(128, true).unwrap(), 2_000_003);
+        assert_eq!(prompt.output_event_capacity(128, false, false).unwrap(), 1_000_003);
+        assert_eq!(prompt.output_event_capacity(128, true, false).unwrap(), 2_000_003);
+        assert_eq!(prompt.output_event_capacity(128, false, true).unwrap(), 2_000_005);
         prompt.reasoning_cut = Some(ReasoningCut {
             close: vec![8],
             after: 20,
             output: None,
         });
         prompt.prompt_logprobs = true;
-        assert_eq!(prompt.output_event_capacity(128, true).unwrap(), 2_000_044);
+        assert_eq!(prompt.output_event_capacity(128, true, false).unwrap(), 2_000_044);
         prompt.max_new_tokens = 0;
         prompt.reasoning_cut = None;
-        assert_eq!(prompt.output_event_capacity(128, false).unwrap(), 128);
-        assert!(prompt.output_event_capacity(usize::MAX, true).is_err());
+        assert_eq!(prompt.output_event_capacity(128, false, false).unwrap(), 128);
+        assert!(prompt.output_event_capacity(usize::MAX, true, false).is_err());
     }
 
     #[test]
@@ -7954,6 +8451,67 @@ mod tests {
             Err(async_mpsc::error::TryRecvError::Empty)
         ));
         assert!(!incoming.cancelled.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn deferred_completion_histograms_follow_request_outcome_transitions() {
+        let finished_event = || GenerationEvent::Finished {
+            prompt_tokens: 12,
+            generated_tokens: 4,
+            reused_prompt_tokens: 0,
+            reason: "length",
+            stop_sequence: None,
+            termination: crate::output::Termination::OutputLimit,
+        };
+        let completed_req = || super::super::metrics::CompletedRequest {
+            prompt_tokens: 12,
+            reused_prompt_tokens: 0,
+            generated_tokens: 4,
+        };
+        let make_deferred = |budget: usize| {
+            let (mut incoming, mut generation) = stream(budget);
+            let outcome = RequestOutcome::new(incoming.metrics.clone(), true);
+            incoming.outcome = outcome.clone();
+            generation.outcome = outcome;
+            incoming.record.max_tokens = 4;
+            (incoming, generation)
+        };
+
+        // 1. Output validation failure after emit_finished_with must not record histograms.
+        let (mut incoming, generation) = make_deferred(4);
+        incoming.emit_finished_with(finished_event(), completed_req());
+        generation.fail_output();
+        let text = incoming.metrics.render();
+        assert!(text.contains("\nflare_requests_failed_total 1\n"));
+        assert!(text.contains("\nflare_requests_completed_total 0\n"));
+        assert!(text.contains("\nflare_request_prompt_tokens_count 0\n"));
+
+        // 2. Dropping generation after emit_finished_with cancels without recording histograms.
+        let (mut incoming, generation) = make_deferred(4);
+        incoming.emit_finished_with(finished_event(), completed_req());
+        drop(generation);
+        let text = incoming.metrics.render();
+        assert!(text.contains("\nflare_requests_cancelled_total 1\n"));
+        assert!(text.contains("\nflare_requests_completed_total 0\n"));
+        assert!(text.contains("\nflare_request_prompt_tokens_count 0\n"));
+
+        // 3. Terminal event-budget overflow fails without recording histograms.
+        let (mut incoming, _generation) = make_deferred(1);
+        incoming.emit_token(1);
+        incoming.emit_finished_with(finished_event(), completed_req());
+        let text = incoming.metrics.render();
+        assert!(text.contains("\nflare_requests_failed_total 1\n"));
+        assert!(text.contains("\nflare_requests_completed_total 0\n"));
+        assert!(text.contains("\nflare_request_prompt_tokens_count 0\n"));
+
+        // 4. Confirmed complete_output() flushes both completed counter and histograms once.
+        let (mut incoming, generation) = make_deferred(4);
+        incoming.emit_finished_with(finished_event(), completed_req());
+        assert!(incoming.metrics.render().contains("\nflare_request_prompt_tokens_count 0\n"));
+        generation.complete_output();
+        let text = incoming.metrics.render();
+        assert!(text.contains("\nflare_requests_completed_total 1\n"));
+        assert!(text.contains("\nflare_request_prompt_tokens_count 1\n"));
     }
 
     #[test]
@@ -8523,7 +9081,7 @@ mod tests {
             graphs: Vec::new(),
             async_transfer_channels: 0,
             queued_upload_module: None,
-            peer_copy_graphs: Vec::new(), video_outputs: Vec::new(),
+            peer_copy_graphs: Vec::new(), video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
             tuning_graphs: Vec::new(),
             persistent_workers: Vec::new(),
         };

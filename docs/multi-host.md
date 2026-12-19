@@ -24,7 +24,7 @@ its completion records and, for a graph that declares an `OutputReadback` with
 per binding, preceded by an 8-byte count word) so rank zero can verify cross-rank output
 agreement without shipping raw payloads over the control socket; the records and digest
 trailer of one frame must fit the 64 MiB packet. Ranks must match the rank-control protocol
-version (`11`); packet-framing changes do not require core re-export. When idle (no
+version (`12`); packet-framing changes do not require core re-export. When idle (no
 outstanding frames on any rank), rank zero coordinates GPU VMM sleep and wake over
 `SLEEP` (`14`), `SLEPT` (`15`), `WAKE` (`16`), and `WOKEN` (`17`), synchronizing local and
 peer CUDA streams before any rank unmaps physical VMM backing and re-creating mappings and
@@ -177,6 +177,17 @@ export identity against rank zero, and `--verify-weights` applies normally. Miss
 fail startup without transferring; Hugging Face repositories and `--hosts` are rejected with
 `--prestaged`. Adding `--stage-only` on rank zero checks prestaged files and exits all ranks
 before GPU loading.
+
+For concurrent local verification, start the prestaged ranks together. A peer can verify
+its local files before joining rank zero when it has an explicit deployment ID, one
+tensor-parallel size, both explicit publisher approval arguments, and `--verify-weights`.
+Local verification counts against the 30-minute rendezvous deadline. A peer that
+starts late can miss rank zero's deadline while verifying its files. All other peers
+wait for the plan, including peers with a trusted publisher that omit the approval flags.
+
+A peer that verifies early saves the approval to its trust store only after matching
+the plan and signed core identity. A failed join or rejected plan leaves no new
+approval. The peer still needs rank zero's permission to serve.
 
 ## Core sources
 

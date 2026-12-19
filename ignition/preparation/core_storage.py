@@ -101,6 +101,7 @@ class CoreStorage:
         self._cublas_workspace_pool = None
         self._retained_pool = None
         self._retained_storage_depth = 0
+        self._trial_graph_pools = set()
         window = (self.DEVICE_BASE, self.RESERVATION_BYTES)
         self.DEVICE_BASE += rank * self.RESERVATION_BYTES
         self.cuda = _Cuda()
@@ -441,6 +442,20 @@ class CoreStorage:
         self._preparation_pools.add(pool.pool.id)
         return pool
 
+    def trial_graph_pool(self):
+        """Own a core-backed graph pool for trial captures that are never exported.
+
+        The caller keeps the only reference; once its graphs are reset and the reference is dropped,
+        ``torch.cuda.empty_cache`` returns its segments. It is registered as a preparation pool and
+        tracked in ``_trial_graph_pools`` so live trial captures block premature cuBLAS workspace clears.
+        """
+        import torch
+
+        pool = torch.cuda.MemPool(self._allocator.allocator())
+        self._preparation_pools.add(pool.id)
+        self._trial_graph_pools.add(tuple(pool.id))
+        return pool
+
     def warmup_pool(self):
         """Own a persistent pool for cuBLAS warmup workspaces inside core mappings."""
         import torch
@@ -611,7 +626,13 @@ class CoreStorage:
         if self._host_cursor + region.extent > self.HOST_BASE + self.HOST_RESERVATION_BYTES:
             region.close()
             raise MemoryError("native core host-address range exhausted")
-        self._host_cursor += region.extent
+        if self._host_vmm:
+            self._host_cursor += region.extent
+        else:
+            # Separate distinct host registrations with one unmapped virtual guard page so
+            # export zero-range coalescing (storage_ranges/merge_ranges) cannot issue a
+            # single cuMemsetD8_v2 across two cuMemHostRegister_v2 allocations.
+            self._host_cursor += region.extent + mmap.PAGESIZE
         self.host_regions.append(region)
         return region
 

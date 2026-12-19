@@ -24,7 +24,7 @@ pub use deployment_select::{
     SelectedDeployment, select_cluster_deployment,
 };
 mod device_memory;
-pub use device_memory::DeviceCapability;
+pub use device_memory::{DeviceCapability, NvmlDeviceIdentity, nvml_indices_match_cuda_order};
 pub mod driver;
 mod engram;
 #[cfg(test)]
@@ -35,8 +35,8 @@ pub use format::{
     CU_STREAM_MEM_OP_FLUSH_REMOTE_WRITES, CU_STREAM_MEM_OP_WAIT_VALUE_32,
     CU_STREAM_MEM_OP_WAIT_VALUE_64, CU_STREAM_MEM_OP_WRITE_VALUE_32,
     CU_STREAM_MEM_OP_WRITE_VALUE_64, CU_STREAM_WAIT_VALUE_FLUSH, ValidatedBatchMemOp,
-    kernel_cluster_size_from_bytes, validate_batch_mem_op_alignment, validate_batch_mem_op_entry,
-    validate_batch_mem_op_header,
+    is_valid_edge_annotation, kernel_cluster_size_from_bytes, validate_batch_mem_op_alignment,
+    validate_batch_mem_op_entry, validate_batch_mem_op_header,
 };
 pub mod host;
 mod limits;
@@ -55,7 +55,7 @@ mod payload;
 mod peer_access;
 mod persistent_worker;
 pub use persistent_worker::WorkerState;
-pub mod plan;
+pub mod policy;
 pub mod preparation;
 mod protection;
 mod protobuf;
@@ -511,6 +511,39 @@ unsafe fn device_sm_count(driver: &Driver, device: i32) -> Result<u32> {
         .ok()
         .filter(|&sms| sms > 0)
         .ok_or_else(|| invalid("device reported non-positive SM count"))
+}
+
+fn validate_retained_dependencies(
+    graph_name: &str,
+    mut declared: Vec<(usize, usize, [u8; 8])>,
+    sources: &[Handle],
+    destinations: &[Handle],
+    data: &[[u8; 8]],
+) -> Result<()> {
+    if sources.len() != declared.len()
+        || destinations.len() != declared.len()
+        || data.len() != declared.len()
+    {
+        return Err(invalid(format!(
+            "graph {graph_name}: driver retains {} dependencies, core declares {}",
+            sources.len(),
+            declared.len()
+        )));
+    }
+    let mut observed: Vec<(usize, usize, [u8; 8])> = sources
+        .iter()
+        .zip(destinations.iter())
+        .zip(data.iter())
+        .map(|((&s, &d), &a)| (s as usize, d as usize, a))
+        .collect();
+    declared.sort_unstable();
+    observed.sort_unstable();
+    if declared != observed {
+        return Err(invalid(format!(
+            "graph {graph_name}: driver retained dependency annotations do not match declared edges"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_graph_sm_bounds(
@@ -1153,6 +1186,7 @@ impl NativeResources {
                 )));
             }
             for allocation in &core.allocations {
+                phase.check_cancelled()?;
                 if matches!(allocation.memory, Memory::MappedHost)
                     || self
                         .allocations
@@ -1253,9 +1287,10 @@ impl NativeResources {
 
     unsafe fn allocate_mapped_host_vmm(&mut self, core: &Core, phase: &Phase) -> Result<()> {
         if self.host_mappings.is_empty() {
-            unsafe { self.allocate_host(core)? };
+            unsafe { self.allocate_host(core, phase)? };
         }
         for allocation in &core.allocations {
+            phase.check_cancelled()?;
             if allocation.sizing.is_some()
                 || !matches!(allocation.memory, Memory::MappedHost)
                 || self
@@ -1662,6 +1697,7 @@ impl NativeResources {
             let mut loaded_images: Vec<(&format::Module, Vec<u8>)> =
                 Vec::with_capacity(core.modules.len());
             for module in &core.modules {
+                phase.check_cancelled()?;
                 if skip_module == Some(module.name.as_str()) {
                     phase.advance(1);
                     continue;
@@ -1832,6 +1868,7 @@ impl NativeResources {
             );
             let mut modules: HashMap<String, Handle> = self.modules.iter().cloned().collect();
             for (module, image) in loaded_images {
+                phase.check_cancelled()?;
                 if modules.contains_key(&module.name) {
                     phase.advance(1);
                     continue;
@@ -1881,6 +1918,7 @@ impl NativeResources {
                 phase.advance(1);
             }
             for function in &core.functions {
+                phase.check_cancelled()?;
                 if self.functions.contains_key(&function.id) {
                     phase.advance(1);
                     continue;
@@ -1976,7 +2014,8 @@ impl NativeResources {
                 .and_then(|execution| execution.persistent_workers.first())
                 .map(|worker| worker.graph.as_str());
             let uploaded: HashSet<_> = self.names.iter().cloned().collect();
-            for graph in &core.graphs {
+            for (graph_index, graph) in core.graphs.iter().enumerate() {
+                phase.check_cancelled()?;
                 if uploaded.contains(&graph.name) {
                     phase.advance(graph.node_count as u64 + 1);
                     continue;
@@ -2062,7 +2101,8 @@ impl NativeResources {
                 let mut required_cluster_cache: HashMap<usize, Option<([u32; 3], u32)>> =
                     HashMap::new();
                 let mut records = files.records(core, &graph.resource)?;
-                for _ in 0..graph.node_count {
+                for node_index in 0..graph.node_count {
+                    phase.check_cancelled()?;
                     let node = protobuf::node(records.read()?)?;
                     core.validate_node(&node)?;
                     if let Node::Kernel { function, .. } = &node {
@@ -2148,16 +2188,18 @@ impl NativeResources {
                                 .unwrap_or("unknown");
                             let count_compute_partition = partition_cluster
                                 .filter(|p| !p.structured_split && p.compute_coscheduled.is_some());
+                            let replay_attributes = kernel_attributes_for_replay(attributes);
+                            let diag_node = KernelNodeDiagnosticContext {
+                                rank: self.rank,
+                                graph_index,
+                                graph_name: &graph.name,
+                                node_index,
+                            };
                             if let Some(count_partition) = count_compute_partition {
                                 let mut bound_attributes = Vec::with_capacity(attributes.len());
-                                for attribute in attributes {
+                                for attribute in replay_attributes {
                                     let bytes = self.bind(&attribute.value)?;
-                                    let mut value = [0u64; 8];
-                                    std::ptr::copy_nonoverlapping(
-                                        bytes.as_ptr(),
-                                        value.as_mut_ptr().cast(),
-                                        64,
-                                    );
+                                    let value = kernel_attribute_words_from_bytes(&bytes)?;
                                     let cluster = match attribute.id {
                                         CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION => {
                                             // Per-node check also covers legacy cores whose
@@ -2173,6 +2215,7 @@ impl NativeResources {
                                         id: attribute.id,
                                         value,
                                         cluster,
+                                        meta: RecordedAttributeMeta::from_recorded(attribute),
                                     });
                                 }
                                 let compile_time_cluster = resolve_cached_required_cluster_dims(
@@ -2225,13 +2268,15 @@ impl NativeResources {
                                             Ok(false)
                                         }
                                     },
-                                    |status| {
-                                        check_partition_cluster_status(
-                                            &driver,
-                                            "cuGraphKernelNodeSetAttribute",
-                                            &graph.name,
+                                    |attr, status| {
+                                        check_kernel_node_attribute_status_with(
+                                            diag_node,
+                                            attr.id,
                                             status,
                                             partition_cluster,
+                                            || attr.meta,
+                                            || driver.api_version(),
+                                            |op, code| driver.check(op, code),
                                         )
                                     },
                                     |final_grid, cluster_attr, extra_attrs, query_potential| {
@@ -2256,77 +2301,53 @@ impl NativeResources {
                                 // Unpartitioned loads, worker graphs, and structured-split
                                 // partitions preserve recorded attribute order and existing
                                 // cooperative clamping without count-split probes.
-                                for attribute in attributes {
-                                    let bytes = self.bind(&attribute.value)?;
-                                    let mut value = [0u64; 8];
-                                    std::ptr::copy_nonoverlapping(
-                                        bytes.as_ptr(),
-                                        value.as_mut_ptr().cast(),
-                                        64,
-                                    );
-                                    if attribute.id == CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION {
-                                        let cluster_size = kernel_cluster_size_from_bytes(&bytes)?;
-                                        if let Some(partition) = partition_cluster {
-                                            debug_assert!(
-                                                partition.compute_coscheduled.is_none()
-                                                    || partition.structured_split,
-                                                "count-based compute partitions must use apply_count_split_kernel_node_attributes"
-                                            );
-                                            validate_static_cluster_bounds(
-                                                &graph.name,
-                                                "kernel cluster size",
-                                                " exceeds",
-                                                cluster_size,
-                                                partition,
-                                            )?;
-                                        } else if cluster_size > avail_sms {
-                                            return Err(invalid(format!(
-                                                "graph {} kernel cluster size {cluster_size} exceeds {scope} SM count {avail_sms}{effective_hint}",
-                                                graph.name
-                                            )));
-                                        }
-                                    }
-                                    let mut status = (driver.graph_attribute)(
-                                        result,
-                                        attribute.id,
-                                        value.as_ptr().cast(),
-                                    );
-                                    if attribute.id == CU_LAUNCH_ATTRIBUTE_COOPERATIVE
-                                        && value[0] as u32 != 0
-                                        && (status == 720
-                                            || (status == 0 && partition_sms.is_some()))
-                                    {
-                                        if self.resolve_cooperative_launch(
-                                            &mut params,
+                                apply_ordered_kernel_node_attributes(
+                                    OrderedKernelAttributeContext {
+                                        graph_name: &graph.name,
+                                        partition_sms,
+                                        partition_cluster,
+                                        avail_sms,
+                                        scope,
+                                        effective_hint,
+                                    },
+                                    replay_attributes,
+                                    &mut params,
+                                    |blob| self.bind(blob),
+                                    |id, value| {
+                                        (driver.graph_attribute)(result, id, value.as_ptr().cast())
+                                    },
+                                    |kernel_params, launch_too_large| {
+                                        self.resolve_cooperative_launch(
+                                            kernel_params,
                                             avail_sms,
                                             *cooperative_grid_policy,
-                                            status == 720,
+                                            launch_too_large,
                                             &graph.name,
                                             symbol,
                                             effective_hint,
                                             None,
                                             None,
                                             None,
-                                        )? {
-                                            driver.check(
-                                                "cuGraphKernelNodeSetParams_v2",
-                                                (driver.graph_kernel_params)(result, &params),
-                                            )?;
-                                            status = (driver.graph_attribute)(
-                                                result,
-                                                attribute.id,
-                                                value.as_ptr().cast(),
-                                            );
-                                        }
-                                    }
-                                    check_partition_cluster_status(
-                                        &driver,
-                                        "cuGraphKernelNodeSetAttribute",
-                                        &graph.name,
-                                        status,
-                                        partition_cluster,
-                                    )?;
-                                }
+                                        )
+                                    },
+                                    |kernel_params| {
+                                        driver.check(
+                                            "cuGraphKernelNodeSetParams_v2",
+                                            (driver.graph_kernel_params)(result, kernel_params),
+                                        )
+                                    },
+                                    |attribute, status| {
+                                        check_kernel_node_attribute_status_with(
+                                            diag_node,
+                                            attribute.id,
+                                            status,
+                                            partition_cluster,
+                                            || RecordedAttributeMeta::from_recorded(attribute),
+                                            || driver.api_version(),
+                                            |op, code| driver.check(op, code),
+                                        )
+                                    },
+                                )?;
                             }
                         }
                         Node::Memset {
@@ -2621,6 +2642,10 @@ impl NativeResources {
                     data.clear();
                     Ok(())
                 };
+                // Do not size this from the unvalidated declared edge count: a
+                // corrupt count would turn a structured "truncated graph
+                // record" error into a capacity-overflow panic or an OOM abort.
+                let mut declared = Vec::new();
                 for begin in (0..graph.edge_count).step_by(4096) {
                     let mut sources = Vec::new();
                     let mut destinations = Vec::new();
@@ -2628,6 +2653,11 @@ impl NativeResources {
                     for _ in begin..(begin + 4096).min(graph.edge_count) {
                         let edge = protobuf::edge(records.read()?)?;
                         dependencies.add(&edge)?;
+                        declared.push((
+                            nodes[edge.source] as usize,
+                            nodes[edge.destination] as usize,
+                            edge.data,
+                        ));
                         if data.last().is_some_and(|previous| previous != &edge.data) {
                             // A mixed batch can apply its first annotation to every
                             // edge. Flush at each change so programmatic ports and
@@ -2655,7 +2685,58 @@ impl NativeResources {
                         )));
                     }
                 }
+                // PDL is an edge annotation, not a node attribute, so a dropped
+                // or overwritten annotation removes the programmatic overlap
+                // without failing any later call. Read the built graph back and
+                // require the full dependency multiset and 8-byte annotations to match.
+                let mut retained = 0usize;
+                driver.check(
+                    "cuGraphGetEdges_v2",
+                    (driver.graph_get_edges)(
+                        handle,
+                        null_mut(),
+                        null_mut(),
+                        null_mut(),
+                        &mut retained,
+                    ),
+                )?;
+                if retained != graph.edge_count {
+                    return Err(invalid(format!(
+                        "graph {}: driver retains {retained} dependencies, core declares {}",
+                        graph.name, graph.edge_count
+                    )));
+                }
+                let mut sources = vec![null_mut(); retained];
+                let mut destinations = sources.clone();
+                let mut data = vec![[0u8; 8]; retained];
+                if retained > 0 {
+                    driver.check(
+                        "cuGraphGetEdges_v2",
+                        (driver.graph_get_edges)(
+                            handle,
+                            sources.as_mut_ptr(),
+                            destinations.as_mut_ptr(),
+                            data.as_mut_ptr(),
+                            &mut retained,
+                        ),
+                    )?;
+                }
+                if retained > sources.len() {
+                    return Err(invalid(format!(
+                        "graph {}: driver retained {retained} dependencies but only {} were read back",
+                        graph.name,
+                        sources.len()
+                    )));
+                }
+                validate_retained_dependencies(
+                    &graph.name,
+                    declared,
+                    &sources[..retained],
+                    &destinations[..retained],
+                    &data[..retained],
+                )?;
                 let mut executable = null_mut();
+                phase.check_cancelled()?;
                 let instantiate_status =
                     (driver.graph_instantiate)(&mut executable, handle, graph.flags);
                 check_partition_cluster_status(
@@ -3655,15 +3736,121 @@ fn cluster_size_from_attribute(attribute: &format::Attribute) -> Result<u32> {
     kernel_cluster_size_from_bytes(&attribute.value.data)
 }
 
+fn kernel_attribute_words_from_bytes(bytes: &[u8]) -> Result<[u64; 8]> {
+    let raw: [u8; 64] = bytes
+        .try_into()
+        .map_err(|_| invalid("kernel-node attribute payload must be 64 bytes"))?;
+    Ok(std::array::from_fn(|i| {
+        u64::from_ne_bytes(raw[i * 8..(i + 1) * 8].try_into().unwrap())
+    }))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RecordedAttributeMeta {
+    byte_count: usize,
+    all_zero: bool,
+    relocation_count: usize,
+}
+
+impl RecordedAttributeMeta {
+    fn from_recorded(attribute: &format::Attribute) -> Self {
+        Self {
+            byte_count: attribute.value.data.len(),
+            all_zero: attribute.value.data.iter().all(|&byte| byte == 0),
+            relocation_count: attribute.value.relocations.len(),
+        }
+    }
+}
+
 struct BoundKernelAttribute {
     id: i32,
     value: [u64; 8],
     cluster: Option<([u32; 3], u32)>,
+    meta: RecordedAttributeMeta,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KernelAttributeDiagnostic<'a> {
+    rank: usize,
+    graph_index: usize,
+    graph_name: &'a str,
+    node_index: usize,
+    attribute_id: i32,
+    meta: RecordedAttributeMeta,
+    driver_api_version: Option<i32>,
+}
+
+fn format_kernel_node_attribute_operation(diag: KernelAttributeDiagnostic<'_>) -> String {
+    let driver_api_version = diag
+        .driver_api_version
+        .map_or_else(|| "unavailable".to_owned(), |version| version.to_string());
+    format!(
+        "cuGraphKernelNodeSetAttribute (rank={}, graph_index={}, graph={}, node_index={}, attr_id={}, bytes={}, all_zero={}, relocations={}, driver_api_version={driver_api_version})",
+        diag.rank,
+        diag.graph_index,
+        diag.graph_name,
+        diag.node_index,
+        diag.attribute_id,
+        diag.meta.byte_count,
+        diag.meta.all_zero,
+        diag.meta.relocation_count,
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KernelNodeDiagnosticContext<'a> {
+    rank: usize,
+    graph_index: usize,
+    graph_name: &'a str,
+    node_index: usize,
+}
+
+fn check_kernel_node_attribute_status_with(
+    node: KernelNodeDiagnosticContext<'_>,
+    attribute_id: i32,
+    status: i32,
+    partition: Option<PartitionClusterContext>,
+    meta: impl FnOnce() -> RecordedAttributeMeta,
+    driver_api_version: impl FnOnce() -> Option<i32>,
+    fallback_check: impl FnOnce(&str, i32) -> Result<()>,
+) -> Result<()> {
+    if status == 0 {
+        return Ok(());
+    }
+    let operation = format_kernel_node_attribute_operation(KernelAttributeDiagnostic {
+        rank: node.rank,
+        graph_index: node.graph_index,
+        graph_name: node.graph_name,
+        node_index: node.node_index,
+        attribute_id,
+        meta: meta(),
+        driver_api_version: driver_api_version(),
+    });
+    check_partition_cluster_status_with(
+        &operation,
+        node.graph_name,
+        status,
+        partition,
+        fallback_check,
+    )
 }
 
 const CU_LAUNCH_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE: i32 = 5;
 const CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION: i32 = 11;
 const CU_LAUNCH_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT: i32 = 14;
+
+// A fresh node already has no preferred cluster dimensions. Some drivers record
+// that default as 64 zero bytes, while others reject setting attribute 11.
+// A relocation can replace zero bytes when the loader binds the attribute.
+fn kernel_attributes_for_replay(
+    attributes: &[format::Attribute],
+) -> impl Iterator<Item = &format::Attribute> {
+    attributes.iter().filter(|a| {
+        a.id != CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION
+            || !a.value.relocations.is_empty()
+            || a.value.data != [0; 64]
+    })
+}
 
 /// Subset of accepted kernel-node launch attributes (`format.rs`) that can influence occupancy
 /// queries (`cuOccupancyMaxPotentialClusterSize` and `cuOccupancyMaxActiveClusters`).
@@ -3685,6 +3872,16 @@ struct KernelNodeAttributeContext<'a> {
     partition_sms: Option<u32>,
     partition: PartitionClusterContext,
     compile_time_cluster: Option<([u32; 3], u32)>,
+}
+
+#[derive(Clone, Copy)]
+struct OrderedKernelAttributeContext<'a> {
+    graph_name: &'a str,
+    partition_sms: Option<u32>,
+    partition_cluster: Option<PartitionClusterContext>,
+    avail_sms: u32,
+    scope: &'a str,
+    effective_hint: &'a str,
 }
 
 fn resolve_required_cluster_dims_with(
@@ -3831,6 +4028,56 @@ struct ClusterAttrSpec {
     value: [u64; 8],
 }
 
+#[allow(clippy::too_many_arguments)]
+fn apply_ordered_kernel_node_attributes<'a>(
+    ctx: OrderedKernelAttributeContext<'_>,
+    replay_attributes: impl IntoIterator<Item = &'a format::Attribute>,
+    params: &mut KernelParams,
+    mut bind: impl FnMut(&Blob) -> Result<Vec<u8>>,
+    mut set_attribute: impl FnMut(i32, &[u64; 8]) -> i32,
+    mut resolve_cooperative: impl FnMut(&mut KernelParams, bool) -> Result<bool>,
+    mut apply_params: impl FnMut(&KernelParams) -> Result<()>,
+    mut check_status: impl FnMut(&format::Attribute, i32) -> Result<()>,
+) -> Result<()> {
+    for attribute in replay_attributes {
+        let bytes = bind(&attribute.value)?;
+        let value = kernel_attribute_words_from_bytes(&bytes)?;
+        if attribute.id == CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION {
+            let cluster_size = kernel_cluster_size_from_bytes(&bytes)?;
+            if let Some(partition) = ctx.partition_cluster {
+                debug_assert!(
+                    partition.compute_coscheduled.is_none() || partition.structured_split,
+                    "count-based compute partitions must use apply_count_split_kernel_node_attributes"
+                );
+                validate_static_cluster_bounds(
+                    ctx.graph_name,
+                    "kernel cluster size",
+                    " exceeds",
+                    cluster_size,
+                    partition,
+                )?;
+            } else if cluster_size > ctx.avail_sms {
+                return Err(invalid(format!(
+                    "graph {} kernel cluster size {cluster_size} exceeds {} SM count {}{}",
+                    ctx.graph_name, ctx.scope, ctx.avail_sms, ctx.effective_hint
+                )));
+            }
+        }
+        let mut status = set_attribute(attribute.id, &value);
+        if attribute.id == CU_LAUNCH_ATTRIBUTE_COOPERATIVE
+            && value[0] as u32 != 0
+            && (status == 720 || (status == 0 && ctx.partition_sms.is_some()))
+        {
+            if resolve_cooperative(params, status == 720)? {
+                apply_params(params)?;
+                status = set_attribute(attribute.id, &value);
+            }
+        }
+        check_status(attribute, status)?;
+    }
+    Ok(())
+}
+
 fn apply_count_split_kernel_node_attributes(
     ctx: KernelNodeAttributeContext<'_>,
     attributes: &[BoundKernelAttribute],
@@ -3843,7 +4090,7 @@ fn apply_count_split_kernel_node_attributes(
         Option<[u32; 3]>,
         Option<u64>,
     ) -> Result<bool>,
-    mut check_status: impl FnMut(i32) -> Result<()>,
+    mut check_status: impl FnMut(&BoundKernelAttribute, i32) -> Result<()>,
     mut probe_cluster: impl FnMut(
         [u32; 3],
         Option<ClusterAttrSpec>,
@@ -3996,7 +4243,7 @@ fn apply_count_split_kernel_node_attributes(
                 status = set_attribute(attr.id, &attr.value);
             }
         }
-        check_status(status)?;
+        check_status(attr, status)?;
     }
 
     let mut confirmed_max_cluster = 0u32;
@@ -4082,10 +4329,10 @@ fn apply_count_split_kernel_node_attributes(
             )?;
         }
         let status = set_attribute(attr.id, &attr.value);
-        check_status(status)?;
+        check_status(attr, status)?;
     }
 
-    // 4. Validate divisibility against the final grid and always install recorded
+    // 4. Validate divisibility against the final grid and install explicit
     // CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION (11) after regular cluster dimensions so
     // CUDA validates `__launch_bounds__` (`maxBlocksPerCluster`). Per CUDA 13.0 `cuda.h`,
     // attribute 11 is a best-effort substitute preference (the device falls back to regular
@@ -4106,7 +4353,7 @@ fn apply_count_split_kernel_node_attributes(
             )?;
         }
         let status = set_attribute(attr.id, &attr.value);
-        check_status(status)?;
+        check_status(attr, status)?;
     }
 
     Ok(confirmed_max_cluster)
@@ -4739,6 +4986,7 @@ mod stack_limit_context_tests {
         let codec_ctx = 0x4000usize as Handle;
         let limits = [[stack_limit::STACK_LIMIT_ID, 256]];
         let need_240 = stack_limit::StackNeed::Bounded {
+            uses_vprintf: false,
             bytes: 240,
             symbol: "raised_kernel".to_owned(),
         };
@@ -4946,6 +5194,7 @@ mod stack_limit_context_tests {
         };
 
         let need_240 = stack_limit::StackNeed::Bounded {
+            uses_vprintf: false,
             bytes: 240,
             symbol: "raised_kernel".to_owned(),
         };
@@ -5138,6 +5387,7 @@ mod stack_limit_context_tests {
 #[cfg(test)]
 mod peer_usage_tests {
     use super::*;
+    use crate::CudaError;
     use format::{Allocation, Attribute, Function, Module};
 
     fn storage(address: u64, nbytes: usize, memory: Memory) -> Storage {
@@ -5604,6 +5854,40 @@ mod peer_usage_tests {
         fn validate(&self, _core: &Core) -> Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn replay_omits_only_the_literal_default_preferred_cluster_dimension() {
+        let attribute = |id| format::Attribute {
+            id,
+            value: Blob {
+                data: vec![0; 64],
+                relocations: vec![],
+            },
+        };
+        let attributes = [1, 2, 4, 5, 8, 9, 10, 11, 14].map(attribute);
+        assert_eq!(
+            kernel_attributes_for_replay(&attributes)
+                .map(|a| a.id)
+                .collect::<Vec<_>>(),
+            [1, 2, 4, 5, 8, 9, 10, 14]
+        );
+
+        let mut preferred = [attribute(CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION)];
+        for byte in 0..64 {
+            preferred[0].value.data[byte] = 1;
+            assert_eq!(kernel_attributes_for_replay(&preferred).count(), 1);
+            preferred[0].value.data[byte] = 0;
+        }
+        preferred[0].value.relocations.push(Relocation {
+            offset: 0,
+            target: Reference {
+                allocation: "buf".into(),
+                offset: 0,
+            },
+            kind: RelocationKind::Pointer,
+        });
+        assert_eq!(kernel_attributes_for_replay(&preferred).count(), 1);
     }
 
     #[test]
@@ -6356,6 +6640,7 @@ mod peer_usage_tests {
             id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
             value: cluster_val,
             cluster: Some(([4, 1, 1], 4)),
+            meta: RecordedAttributeMeta::default(),
         };
         let mut coop_val = [0u64; 8];
         coop_val[0] = 1;
@@ -6363,6 +6648,7 @@ mod peer_usage_tests {
             id: 2,
             value: coop_val,
             cluster: None,
+            meta: RecordedAttributeMeta::default(),
         };
         let count_partition = PartitionClusterContext {
             avail_sms: 40,
@@ -6383,11 +6669,13 @@ mod peer_usage_tests {
                     id: cluster_attr.id,
                     value: cluster_attr.value,
                     cluster: cluster_attr.cluster,
+                    meta: RecordedAttributeMeta::default(),
                 },
                 BoundKernelAttribute {
                     id: coop_attr.id,
                     value: coop_attr.value,
                     cluster: coop_attr.cluster,
+                    meta: RecordedAttributeMeta::default(),
                 },
             ],
             [
@@ -6395,11 +6683,13 @@ mod peer_usage_tests {
                     id: coop_attr.id,
                     value: coop_attr.value,
                     cluster: coop_attr.cluster,
+                    meta: RecordedAttributeMeta::default(),
                 },
                 BoundKernelAttribute {
                     id: cluster_attr.id,
                     value: cluster_attr.value,
                     cluster: cluster_attr.cluster,
+                    meta: RecordedAttributeMeta::default(),
                 },
             ],
         ] {
@@ -6424,7 +6714,7 @@ mod peer_usage_tests {
                     p.grid = clamp_cooperative_grid_for_cluster(p.grid, cap, reg, pref)?;
                     Ok(true)
                 },
-                |_status| Ok(()),
+                |_attr, _status| Ok(()),
                 |grid, _attr, _extra, _qp| {
                     probed_grid = Some(grid);
                     ClusterSupportProbe {
@@ -6460,7 +6750,7 @@ mod peer_usage_tests {
             &mut bad_params,
             |_id, _val| 0,
             |_p, _too_large, _reg, _pref, _active_cap| Ok(false),
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| unreachable!("must fail divisibility before probing"),
         )
         .unwrap_err()
@@ -6490,11 +6780,13 @@ mod peer_usage_tests {
                     id: coop_attr.id,
                     value: coop_attr.value,
                     cluster: None,
+                    meta: RecordedAttributeMeta::default(),
                 },
                 BoundKernelAttribute {
                     id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
                     value: cluster_val,
                     cluster: Some(([4, 1, 1], 4)),
+                    meta: RecordedAttributeMeta::default(),
                 },
             ],
             &mut coop_bad_params,
@@ -6504,7 +6796,7 @@ mod peer_usage_tests {
                 p.grid = clamp_cooperative_grid_for_cluster(p.grid, cap, reg, pref)?;
                 Ok(true)
             },
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| {
                 unreachable!("malformed grid must fail divisibility before probing")
             },
@@ -6536,11 +6828,13 @@ mod peer_usage_tests {
                     id: coop_attr.id,
                     value: coop_attr.value,
                     cluster: None,
+                    meta: RecordedAttributeMeta::default(),
                 },
                 BoundKernelAttribute {
                     id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
                     value: cluster_val,
                     cluster: Some(([4, 1, 1], 4)),
+                    meta: RecordedAttributeMeta::default(),
                 },
             ],
             &mut coop_low_active_params,
@@ -6550,7 +6844,7 @@ mod peer_usage_tests {
                 p.grid = clamp_cooperative_grid_for_cluster(p.grid, cap, reg, pref)?;
                 Ok(true)
             },
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |grid, _attr, _extra, _qp| ClusterSupportProbe {
                 max_potential_cluster: ClusterQueryResult::Ok(4),
                 max_active_clusters: ClusterQueryResult::Ok(if grid == [48, 1, 1] {
@@ -6593,16 +6887,19 @@ mod peer_usage_tests {
                     id: CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION,
                     value: pref_val,
                     cluster: Some(([8, 1, 1], 8)),
+                    meta: RecordedAttributeMeta::default(),
                 },
                 BoundKernelAttribute {
                     id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
                     value: cluster_val,
                     cluster: Some(([4, 1, 1], 4)),
+                    meta: RecordedAttributeMeta::default(),
                 },
                 BoundKernelAttribute {
                     id: coop_attr.id,
                     value: coop_attr.value,
                     cluster: None,
+                    meta: RecordedAttributeMeta::default(),
                 },
             ],
             &mut pref_params,
@@ -6615,7 +6912,7 @@ mod peer_usage_tests {
                 p.grid = clamp_cooperative_grid_for_cluster(p.grid, cap, reg, pref)?;
                 Ok(true)
             },
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |grid, attr, _extra, qp| {
                 if qp {
                     assert_eq!(grid, [40, 1, 1]);
@@ -6667,16 +6964,19 @@ mod peer_usage_tests {
                         id: CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION,
                         value: pref_val,
                         cluster: Some(([8, 1, 1], 8)),
+                        meta: RecordedAttributeMeta::default(),
                     },
                     BoundKernelAttribute {
                         id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
                         value: cluster_val,
                         cluster: Some(([4, 1, 1], 4)),
+                        meta: RecordedAttributeMeta::default(),
                     },
                     BoundKernelAttribute {
                         id: coop_attr.id,
                         value: coop_attr.value,
                         cluster: None,
+                        meta: RecordedAttributeMeta::default(),
                     },
                 ],
                 &mut pref_tight_params,
@@ -6686,7 +6986,7 @@ mod peer_usage_tests {
                     p.grid = clamp_cooperative_grid_for_cluster(p.grid, cap, reg, pref)?;
                     Ok(true)
                 },
-                |_status| Ok(()),
+                |_attr, _status| Ok(()),
                 |_grid, _attr, _extra, qp| {
                     assert!(
                         !qp,
@@ -6720,11 +7020,13 @@ mod peer_usage_tests {
                     id: coop_attr.id,
                     value: coop_attr.value,
                     cluster: None,
+                    meta: RecordedAttributeMeta::default(),
                 },
                 BoundKernelAttribute {
                     id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
                     value: cluster_val,
                     cluster: Some(([4, 1, 1], 4)),
+                    meta: RecordedAttributeMeta::default(),
                 },
             ],
             &mut bad_recorded_grid_params,
@@ -6734,7 +7036,7 @@ mod peer_usage_tests {
                 p.grid = clamp_cooperative_grid_for_cluster(p.grid, cap, reg, pref)?;
                 Ok(true)
             },
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| {
                 unreachable!("invalid recorded grid must reject before clamping or probing")
             },
@@ -6764,6 +7066,7 @@ mod peer_usage_tests {
                 id: CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION,
                 value: pref_val,
                 cluster: Some(([8, 1, 1], 8)),
+                meta: RecordedAttributeMeta::default(),
             }],
             &mut pref_only_params,
             |_id, _val| 0,
@@ -6771,7 +7074,7 @@ mod peer_usage_tests {
                 assert!(reg.is_none() && pref.is_none() && active_cap.is_none());
                 Ok(true)
             },
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| {
                 unreachable!("ineffective preferred attribute must not probe")
             },
@@ -6806,16 +7109,19 @@ mod peer_usage_tests {
                     id: CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION,
                     value: bad_pref_val,
                     cluster: bad_pref_decoded,
+                    meta: RecordedAttributeMeta::default(),
                 },
                 BoundKernelAttribute {
                     id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
                     value: cluster_val,
                     cluster: Some(([4, 1, 1], 4)),
+                    meta: RecordedAttributeMeta::default(),
                 },
                 BoundKernelAttribute {
                     id: coop_attr.id,
                     value: coop_attr.value,
                     cluster: None,
+                    meta: RecordedAttributeMeta::default(),
                 },
             ],
             &mut bad_pref_params,
@@ -6825,7 +7131,7 @@ mod peer_usage_tests {
                 p.grid = clamp_cooperative_grid_for_cluster(p.grid, cap, reg, pref)?;
                 Ok(true)
             },
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| {
                 unreachable!("invalid preferred dim must reject before probing")
             },
@@ -6892,16 +7198,19 @@ mod peer_usage_tests {
                     id: CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION,
                     value: pref_val,
                     cluster: pref8_decoded,
+                    meta: RecordedAttributeMeta::default(),
                 },
                 BoundKernelAttribute {
                     id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
                     value: cluster_val,
                     cluster: Some(([4, 1, 1], 4)),
+                    meta: RecordedAttributeMeta::default(),
                 },
                 BoundKernelAttribute {
                     id: coop_attr.id,
                     value: coop_attr.value,
                     cluster: None,
+                    meta: RecordedAttributeMeta::default(),
                 },
             ],
             &mut bad_grid_pref_params,
@@ -6911,7 +7220,7 @@ mod peer_usage_tests {
                 p.grid = clamp_cooperative_grid_for_cluster(p.grid, cap, reg, pref)?;
                 Ok(true)
             },
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| {
                 unreachable!("non-dividing recorded preferred grid must fail before probing")
             },
@@ -6944,11 +7253,13 @@ mod peer_usage_tests {
                 id: coop_attr.id,
                 value: coop_attr.value,
                 cluster: None,
+                meta: RecordedAttributeMeta::default(),
             },
             BoundKernelAttribute {
                 id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
                 value: reg2_val,
                 cluster: Some(([2, 1, 1], 2)),
+                meta: RecordedAttributeMeta::default(),
             },
         ];
         let err_19 = apply_count_split_kernel_node_attributes(
@@ -6957,7 +7268,7 @@ mod peer_usage_tests {
             &mut coop_align_params,
             |_id, _val| 0,
             |_p, _too_large, _reg, _pref, _active_cap| Ok(false),
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| ClusterSupportProbe {
                 max_potential_cluster: ClusterQueryResult::Ok(2),
                 max_active_clusters: ClusterQueryResult::Ok(19),
@@ -6975,7 +7286,7 @@ mod peer_usage_tests {
             &mut coop_align_params,
             |_id, _val| 0,
             |_p, _too_large, _reg, _pref, _active_cap| Ok(false),
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| ClusterSupportProbe {
                 max_potential_cluster: ClusterQueryResult::MissingSymbol,
                 max_active_clusters: ClusterQueryResult::MissingSymbol,
@@ -6997,7 +7308,7 @@ mod peer_usage_tests {
             &mut coop_align_params,
             |_id, _val| 0,
             |_p, _too_large, _reg, _pref, _active_cap| Ok(false),
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| ClusterSupportProbe {
                 max_potential_cluster: ClusterQueryResult::Ok(2),
                 max_active_clusters: ClusterQueryResult::Ok(20),
@@ -7023,7 +7334,7 @@ mod peer_usage_tests {
             &mut one_cluster_params,
             |_id, _val| 0,
             |_p, _too_large, _reg, _pref, _active_cap| Ok(false),
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| ClusterSupportProbe {
                 max_potential_cluster: ClusterQueryResult::Ok(2),
                 max_active_clusters: ClusterQueryResult::Ok(0),
@@ -7041,7 +7352,7 @@ mod peer_usage_tests {
             &mut one_cluster_params,
             |_id, _val| 0,
             |_p, _too_large, _reg, _pref, _active_cap| Ok(false),
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| ClusterSupportProbe {
                 max_potential_cluster: ClusterQueryResult::Ok(2),
                 max_active_clusters: ClusterQueryResult::Ok(1),
@@ -7056,11 +7367,12 @@ mod peer_usage_tests {
                 id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
                 value: reg2_val,
                 cluster: Some(([2, 1, 1], 2)),
+                meta: RecordedAttributeMeta::default(),
             }],
             &mut coop_align_params,
             |_id, _val| 0,
             |_p, _too_large, _reg, _pref, _active_cap| Ok(false),
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| {
                 unreachable!("non-cooperative cluster <= alignment needs no probe")
             },
@@ -7110,6 +7422,7 @@ mod peer_usage_tests {
             id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
             value: cluster_val,
             cluster: Some(([4, 1, 1], 4)),
+            meta: RecordedAttributeMeta::default(),
         }];
         let ct_a = resolve_cached_required_cluster_dims(&mut cache, 0x1001, &func_a_attrs, || {
             unreachable!("explicit attribute 4 skips function attribute query")
@@ -7139,7 +7452,7 @@ mod peer_usage_tests {
             &mut params_a,
             |_id, _val| 0,
             |_p, _too_large, _reg, _pref, _active_cap| Ok(false),
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, attr, _extra, _qp| {
                 assert!(attr.is_some());
                 ClusterSupportProbe {
@@ -7193,7 +7506,7 @@ mod peer_usage_tests {
             &mut params_b,
             |_id, _val| 0,
             |_p, _too_large, _reg, _pref, _active_cap| Ok(false),
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, attr, _extra, _qp| {
                 node_b_probed = true;
                 assert_eq!(attr, None);
@@ -7298,22 +7611,25 @@ mod peer_usage_tests {
                     id: CU_LAUNCH_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
                     value: carveout_val,
                     cluster: None,
+                    meta: RecordedAttributeMeta::default(),
                 },
                 BoundKernelAttribute {
                     id: 8, // CU_LAUNCH_ATTRIBUTE_PRIORITY (not occupancy-relevant)
                     value: priority_val,
                     cluster: None,
+                    meta: RecordedAttributeMeta::default(),
                 },
                 BoundKernelAttribute {
                     id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
                     value: cluster_val,
                     cluster: Some(([4, 1, 1], 4)),
+                    meta: RecordedAttributeMeta::default(),
                 },
             ],
             &mut params,
             |_id, _val| 0,
             |_p, _too_large, _reg, _pref, _active_cap| Ok(false),
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |grid, cluster_attr, extra_attrs, query_potential| unsafe {
                 query_cluster_support_with(
                     Some(record_potential),
@@ -7371,17 +7687,19 @@ mod peer_usage_tests {
                     id: CU_LAUNCH_ATTRIBUTE_COOPERATIVE,
                     value: coop_val,
                     cluster: None,
+                    meta: RecordedAttributeMeta::default(),
                 },
                 BoundKernelAttribute {
                     id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
                     value: reg2_val,
                     cluster: Some(([2, 1, 1], 2)),
+                    meta: RecordedAttributeMeta::default(),
                 },
             ],
             &mut params,
             |_id, _val| 0,
             |_p, _too_large, _reg, _pref, _active_cap| Ok(false),
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |grid, cluster_attr, extra_attrs, query_potential| unsafe {
                 assert!(!query_potential);
                 query_cluster_support_with(
@@ -7450,11 +7768,13 @@ mod peer_usage_tests {
                 id: CU_LAUNCH_ATTRIBUTE_COOPERATIVE,
                 value: coop_val,
                 cluster: None,
+                meta: RecordedAttributeMeta::default(),
             },
             BoundKernelAttribute {
                 id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
                 value: reg4_val,
                 cluster: Some(([4, 1, 1], 4)),
+                meta: RecordedAttributeMeta::default(),
             },
         ];
 
@@ -7472,7 +7792,7 @@ mod peer_usage_tests {
                 p.grid = clamp_cooperative_grid_for_cluster(p.grid, cap, reg, pref)?;
                 Ok(true)
             },
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| ClusterSupportProbe {
                 max_potential_cluster: ClusterQueryResult::Ok(4),
                 max_active_clusters: ClusterQueryResult::Ok(16),
@@ -7496,7 +7816,7 @@ mod peer_usage_tests {
                 p.grid = clamp_cooperative_grid_for_cluster(p.grid, cap, reg, pref)?;
                 Ok(true)
             },
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| ClusterSupportProbe {
                 max_potential_cluster: ClusterQueryResult::Ok(4),
                 max_active_clusters: ClusterQueryResult::Ok(8),
@@ -7513,16 +7833,19 @@ mod peer_usage_tests {
                 id: CU_LAUNCH_ATTRIBUTE_COOPERATIVE,
                 value: coop_val,
                 cluster: None,
+                meta: RecordedAttributeMeta::default(),
             },
             BoundKernelAttribute {
                 id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
                 value: reg4_val,
                 cluster: Some(([4, 1, 1], 4)),
+                meta: RecordedAttributeMeta::default(),
             },
             BoundKernelAttribute {
                 id: CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION,
                 value: pref8_val,
                 cluster: Some(([8, 1, 1], 8)),
+                meta: RecordedAttributeMeta::default(),
             },
         ];
         let mut params_c = mk_params([64, 1, 1]);
@@ -7537,7 +7860,7 @@ mod peer_usage_tests {
                 p.grid = clamp_cooperative_grid_for_cluster(p.grid, cap, reg, pref)?;
                 Ok(true)
             },
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| ClusterSupportProbe {
                 max_potential_cluster: ClusterQueryResult::Ok(4),
                 max_active_clusters: ClusterQueryResult::Ok(15),
@@ -7560,7 +7883,7 @@ mod peer_usage_tests {
                 p.grid = clamp_cooperative_grid_for_cluster(p.grid, cap, reg, pref)?;
                 Ok(true)
             },
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| ClusterSupportProbe {
                 max_potential_cluster: ClusterQueryResult::Ok(4),
                 max_active_clusters: ClusterQueryResult::Ok(1),
@@ -7587,7 +7910,7 @@ mod peer_usage_tests {
                 p.grid = clamp_cooperative_grid_for_cluster(p.grid, cap, reg, pref)?;
                 Ok(true)
             },
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, _attr, _extra, _qp| ClusterSupportProbe {
                 max_potential_cluster: ClusterQueryResult::Ok(4),
                 max_active_clusters: ClusterQueryResult::Ok(1),
@@ -7615,6 +7938,7 @@ mod peer_usage_tests {
                 id: CU_LAUNCH_ATTRIBUTE_COOPERATIVE,
                 value: coop_val,
                 cluster: None,
+                meta: RecordedAttributeMeta::default(),
             }],
             &mut params_f,
             |_id, _val| 0,
@@ -7624,7 +7948,7 @@ mod peer_usage_tests {
                 p.grid = clamp_cooperative_grid_for_cluster(p.grid, cap, reg, pref)?;
                 Ok(true)
             },
-            |_status| Ok(()),
+            |_attr, _status| Ok(()),
             |_grid, attr, _extra, _qp| {
                 assert_eq!(attr, None);
                 ClusterSupportProbe {
@@ -7699,6 +8023,398 @@ mod peer_usage_tests {
         assert!(
             err_720.contains("CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE"),
             "unexpected 720 error: {err_720}"
+        );
+    }
+
+    #[test]
+    fn replay_ordered_attribute_failure_reports_diagnostic_without_raw_bytes() {
+        let mut payload = vec![0u8; 64];
+        payload[0..6].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x5A, 0xC3]);
+        let attribute = Attribute {
+            id: CU_LAUNCH_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+            value: Blob {
+                data: payload,
+                relocations: vec![Relocation {
+                    offset: 0,
+                    target: Reference {
+                        allocation: "buf".into(),
+                        offset: 0,
+                    },
+                    kind: RelocationKind::Pointer,
+                }],
+            },
+        };
+        let ctx = OrderedKernelAttributeContext {
+            graph_name: "decode_bs4",
+            partition_sms: None,
+            partition_cluster: None,
+            avail_sms: 132,
+            scope: "device",
+            effective_hint: "",
+        };
+        let mut params = KernelParams {
+            function: null_mut(),
+            grid: [1, 1, 1],
+            block: [128, 1, 1],
+            shared: 0,
+            arguments: null_mut(),
+            extra: null_mut(),
+            kernel: null_mut(),
+            context: null_mut(),
+        };
+        let mut set_attribute_calls = 0usize;
+        let diag_node = KernelNodeDiagnosticContext {
+            rank: 2,
+            graph_index: 5,
+            graph_name: ctx.graph_name,
+            node_index: 17,
+        };
+        let err = apply_ordered_kernel_node_attributes(
+            ctx,
+            std::iter::once(&attribute),
+            &mut params,
+            |blob| Ok(blob.data.clone()),
+            |_id, _value| {
+                set_attribute_calls += 1;
+                1
+            },
+            |_kernel_params, _launch_too_large| {
+                unreachable!("non-cooperative attribute must not resolve cooperative launch")
+            },
+            |_kernel_params| {
+                unreachable!("non-cooperative attribute must not update kernel params")
+            },
+            |attribute, status| {
+                check_kernel_node_attribute_status_with(
+                    diag_node,
+                    attribute.id,
+                    status,
+                    ctx.partition_cluster,
+                    || RecordedAttributeMeta::from_recorded(attribute),
+                    || Some(13040),
+                    |operation, code| {
+                        Err(ExecutionError::Driver(CudaError {
+                            operation: operation.to_owned(),
+                            code,
+                            name: "CUDA_ERROR_INVALID_VALUE".into(),
+                            description: "invalid argument".into(),
+                        })
+                        .into())
+                    },
+                )
+            },
+        )
+        .unwrap_err();
+        assert_eq!(set_attribute_calls, 1);
+        assert!(matches!(
+            err,
+            Error::Execution(ExecutionError::Driver(ref e))
+                if e.code == 1 && e.name == "CUDA_ERROR_INVALID_VALUE"
+        ));
+        let text = err.to_string();
+        for fragment in [
+            "cuGraphKernelNodeSetAttribute",
+            "rank=2",
+            "graph_index=5",
+            "graph=decode_bs4",
+            "node_index=17",
+            "attr_id=14",
+            "bytes=64",
+            "all_zero=false",
+            "relocations=1",
+            "driver_api_version=13040",
+            "CUDA_ERROR_INVALID_VALUE",
+        ] {
+            assert!(
+                text.contains(fragment),
+                "missing {fragment:?} in formatted replay error: {text}"
+            );
+        }
+        for forbidden in ["deadbeef", "dead", "beef", "5ac3", "222", "173"] {
+            assert!(
+                !text.contains(forbidden),
+                "formatted replay error must not expose raw attribute bytes: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn replay_ordered_attribute_failure_reports_all_zero_and_unavailable_driver_version() {
+        let attribute = Attribute {
+            id: CU_LAUNCH_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE,
+            value: Blob {
+                data: vec![0; 64],
+                relocations: vec![],
+            },
+        };
+        let ctx = OrderedKernelAttributeContext {
+            graph_name: "decode_bs4",
+            partition_sms: None,
+            partition_cluster: None,
+            avail_sms: 132,
+            scope: "device",
+            effective_hint: "",
+        };
+        let mut params = KernelParams {
+            function: null_mut(),
+            grid: [1, 1, 1],
+            block: [128, 1, 1],
+            shared: 0,
+            arguments: null_mut(),
+            extra: null_mut(),
+            kernel: null_mut(),
+            context: null_mut(),
+        };
+        let diag_node = KernelNodeDiagnosticContext {
+            rank: 3,
+            graph_index: 7,
+            graph_name: ctx.graph_name,
+            node_index: 9,
+        };
+        let err = apply_ordered_kernel_node_attributes(
+            ctx,
+            std::iter::once(&attribute),
+            &mut params,
+            |blob| Ok(blob.data.clone()),
+            |_id, _value| 1,
+            |_kernel_params, _launch_too_large| {
+                unreachable!("non-cooperative attribute must not resolve cooperative launch")
+            },
+            |_kernel_params| {
+                unreachable!("non-cooperative attribute must not update kernel params")
+            },
+            |attribute, status| {
+                check_kernel_node_attribute_status_with(
+                    diag_node,
+                    attribute.id,
+                    status,
+                    ctx.partition_cluster,
+                    || RecordedAttributeMeta::from_recorded(attribute),
+                    || None,
+                    |operation, code| {
+                        Err(ExecutionError::Driver(CudaError {
+                            operation: operation.to_owned(),
+                            code,
+                            name: "CUDA_ERROR_INVALID_VALUE".into(),
+                            description: "invalid argument".into(),
+                        })
+                        .into())
+                    },
+                )
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Execution(ExecutionError::Driver(ref e))
+                if e.code == 1 && e.name == "CUDA_ERROR_INVALID_VALUE"
+        ));
+        let text = err.to_string();
+        for fragment in [
+            "attr_id=5",
+            "bytes=64",
+            "all_zero=true",
+            "relocations=0",
+            "driver_api_version=unavailable",
+            "CUDA_ERROR_INVALID_VALUE",
+        ] {
+            assert!(
+                text.contains(fragment),
+                "missing {fragment:?} in formatted replay error: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn replay_count_split_attribute_failure_reports_failing_attribute_metadata() {
+        let count_partition = PartitionClusterContext {
+            avail_sms: 40,
+            compute_coscheduled: Some(2),
+            structured_split: false,
+            codec_hint: persistent_worker::CPU_CODEC_HINT,
+        };
+        let ctx = KernelNodeAttributeContext {
+            graph_name: "decode_bs4",
+            partition_sms: Some(40),
+            partition: count_partition,
+            compile_time_cluster: None,
+        };
+        let mut failing_value = [0u64; 8];
+        failing_value[0] = 75;
+        let attributes = [
+            BoundKernelAttribute {
+                id: 8,
+                value: [0u64; 8],
+                cluster: None,
+                meta: RecordedAttributeMeta {
+                    byte_count: 64,
+                    all_zero: true,
+                    relocation_count: 0,
+                },
+            },
+            BoundKernelAttribute {
+                id: CU_LAUNCH_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                value: failing_value,
+                cluster: None,
+                meta: RecordedAttributeMeta {
+                    byte_count: 64,
+                    all_zero: false,
+                    relocation_count: 0,
+                },
+            },
+        ];
+        let mut params = KernelParams {
+            function: null_mut(),
+            grid: [40, 1, 1],
+            block: [128, 1, 1],
+            shared: 0,
+            arguments: null_mut(),
+            extra: null_mut(),
+            kernel: null_mut(),
+            context: null_mut(),
+        };
+        let mut applied = Vec::new();
+        let mut driver_version_queries = 0usize;
+        let diag_node = KernelNodeDiagnosticContext {
+            rank: 2,
+            graph_index: 5,
+            graph_name: ctx.graph_name,
+            node_index: 17,
+        };
+        let err = apply_count_split_kernel_node_attributes(
+            ctx,
+            &attributes,
+            &mut params,
+            |id, _value| {
+                applied.push(id);
+                if id == CU_LAUNCH_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT {
+                    1
+                } else {
+                    0
+                }
+            },
+            |_params, _launch_too_large, _regular_dims, _preferred_dims, _active_cluster_cta_cap| {
+                unreachable!("non-cooperative attribute must not clamp kernel params")
+            },
+            |attr, status| {
+                check_kernel_node_attribute_status_with(
+                    diag_node,
+                    attr.id,
+                    status,
+                    Some(ctx.partition),
+                    || attr.meta,
+                    || {
+                        driver_version_queries += 1;
+                        Some(13040)
+                    },
+                    |operation, code| {
+                        Err(ExecutionError::Driver(CudaError {
+                            operation: operation.to_owned(),
+                            code,
+                            name: "CUDA_ERROR_INVALID_VALUE".into(),
+                            description: "invalid argument".into(),
+                        })
+                        .into())
+                    },
+                )
+            },
+            |_grid, _attr, _extra, _query_potential| {
+                unreachable!("non-cooperative attributes must not probe clusters")
+            },
+        )
+        .unwrap_err();
+        assert_eq!(applied, [8, CU_LAUNCH_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT]);
+        assert!(matches!(
+            err,
+            Error::Execution(ExecutionError::Driver(ref e))
+                if e.code == 1 && e.name == "CUDA_ERROR_INVALID_VALUE"
+        ));
+        let text = err.to_string();
+        for fragment in [
+            "cuGraphKernelNodeSetAttribute",
+            "rank=2",
+            "graph_index=5",
+            "graph=decode_bs4",
+            "node_index=17",
+            "attr_id=14",
+            "bytes=64",
+            "all_zero=false",
+            "relocations=0",
+            "driver_api_version=13040",
+            "CUDA_ERROR_INVALID_VALUE",
+        ] {
+            assert!(
+                text.contains(fragment),
+                "missing {fragment:?} in formatted replay error: {text}"
+            );
+        }
+        assert!(
+            !text.contains("attr_id=8"),
+            "replay diagnostic must identify the failing attribute, not the earlier one: {text}"
+        );
+        assert_eq!(
+            driver_version_queries, 1,
+            "status == 0 on the earlier attribute must skip querying the driver API version"
+        );
+    }
+
+    #[test]
+    fn replay_ordered_attribute_rejects_non_64_byte_payload() {
+        let attribute = Attribute {
+            id: CU_LAUNCH_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+            value: Blob {
+                data: vec![0u8; 12],
+                relocations: vec![],
+            },
+        };
+        let ctx = OrderedKernelAttributeContext {
+            graph_name: "decode_bs4",
+            partition_sms: None,
+            partition_cluster: None,
+            avail_sms: 132,
+            scope: "device",
+            effective_hint: "",
+        };
+        let mut params = KernelParams {
+            function: null_mut(),
+            grid: [1, 1, 1],
+            block: [128, 1, 1],
+            shared: 0,
+            arguments: null_mut(),
+            extra: null_mut(),
+            kernel: null_mut(),
+            context: null_mut(),
+        };
+        let mut set_attribute_calls = 0usize;
+        let err = apply_ordered_kernel_node_attributes(
+            ctx,
+            std::iter::once(&attribute),
+            &mut params,
+            |blob| Ok(blob.data.clone()),
+            |_id, _value| {
+                set_attribute_calls += 1;
+                0
+            },
+            |_kernel_params, _launch_too_large| {
+                unreachable!("non-cooperative attribute must not resolve cooperative launch")
+            },
+            |_kernel_params| {
+                unreachable!("non-cooperative attribute must not update kernel params")
+            },
+            |_attribute, _status| {
+                unreachable!("invalid payload must fail before status handling")
+            },
+        )
+        .unwrap_err();
+        assert_eq!(set_attribute_calls, 0);
+        assert!(matches!(
+            err,
+            Error::Execution(ExecutionError::Manifest(ref e))
+                if e.to_string().contains("kernel-node attribute payload must be 64 bytes")
+        ));
+        assert!(
+            err.to_string()
+                .contains("kernel-node attribute payload must be 64 bytes")
         );
     }
 
@@ -8672,5 +9388,93 @@ mod persisting_l2_limit_tests {
                 libc::munmap(addr as Handle, bytes);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod retained_dependency_tests {
+    use super::*;
+
+    #[test]
+    fn validate_retained_dependencies_accepts_reordered_matches() {
+        let a = 0x100usize as Handle;
+        let b = 0x200usize as Handle;
+        let c = 0x300usize as Handle;
+        let pdl = [1, 0, 1, 0, 0, 0, 0, 0];
+        let port2 = [2, 0, 0, 0, 0, 0, 0, 0];
+        let declared = vec![(a as usize, b as usize, pdl), (b as usize, c as usize, port2)];
+        assert!(
+            validate_retained_dependencies("g", declared, &[b, a], &[c, b], &[port2, pdl]).is_ok()
+        );
+    }
+
+    #[test]
+    fn validate_retained_dependencies_rejects_dropped_type() {
+        let a = 0x100usize as Handle;
+        let b = 0x200usize as Handle;
+        let pdl = [1, 0, 1, 0, 0, 0, 0, 0];
+        let dropped = [1, 0, 0, 0, 0, 0, 0, 0];
+        let declared = vec![(a as usize, b as usize, pdl)];
+        assert!(validate_retained_dependencies("g", declared, &[a], &[b], &[dropped]).is_err());
+    }
+
+    #[test]
+    fn validate_retained_dependencies_rejects_dropped_port2() {
+        let a = 0x100usize as Handle;
+        let b = 0x200usize as Handle;
+        let port2 = [2, 0, 0, 0, 0, 0, 0, 0];
+        let plain = [0; 8];
+        let declared = vec![(a as usize, b as usize, port2)];
+        assert!(validate_retained_dependencies("g", declared, &[a], &[b], &[plain]).is_err());
+    }
+
+    #[test]
+    fn validate_retained_dependencies_rejects_swapped_annotations() {
+        let a = 0x100usize as Handle;
+        let b = 0x200usize as Handle;
+        let c = 0x300usize as Handle;
+        let pdl = [1, 0, 1, 0, 0, 0, 0, 0];
+        let plain = [0; 8];
+        let declared = vec![(a as usize, b as usize, pdl), (b as usize, c as usize, plain)];
+        assert!(
+            validate_retained_dependencies("g", declared, &[a, b], &[b, c], &[plain, pdl]).is_err()
+        );
+    }
+
+    #[test]
+    fn validate_retained_dependencies_rejects_count_mismatch() {
+        let a = 0x100usize as Handle;
+        let b = 0x200usize as Handle;
+        let declared = vec![(a as usize, b as usize, [0; 8])];
+        assert!(validate_retained_dependencies("g", declared, &[], &[], &[]).is_err());
+    }
+
+    #[test]
+    fn validate_retained_dependencies_rejects_independent_length_mismatches() {
+        let a = 0x100usize as Handle;
+        let b = 0x200usize as Handle;
+        let declared = vec![(a as usize, b as usize, [0; 8])];
+        // An extra source entry: the paired annotations still form the declared
+        // multiset, so only the explicit length guard can reject it.
+        assert!(
+            validate_retained_dependencies("g", declared.clone(), &[a, b], &[b], &[[0; 8]])
+                .is_err()
+        );
+        // An extra destination entry leaves the same declared multiset.
+        assert!(
+            validate_retained_dependencies("g", declared.clone(), &[a], &[b, a], &[[0; 8]])
+                .is_err()
+        );
+        // An extra annotation entry likewise changes only the slice length.
+        assert!(
+            validate_retained_dependencies("g", declared.clone(), &[a], &[b], &[[0; 8], [0; 8]])
+                .is_err()
+        );
+        // A short source slice with fully populated peers is rejected too.
+        let declared = vec![(a as usize, b as usize, [0; 8]), (b as usize, a as usize, [0; 8])];
+        assert!(
+            validate_retained_dependencies("g", declared, &[a], &[b, a], &[[0; 8], [0; 8]])
+                .is_err()
+        );
     }
 }

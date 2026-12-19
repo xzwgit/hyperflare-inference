@@ -501,9 +501,11 @@ driver! {
     graph_batch_mem_op: "cuGraphAddBatchMemOpNode"(*mut Handle, Handle, *const Handle, usize, *const BatchMemOpNodeParams);
     graph_attribute: "cuGraphKernelNodeSetAttribute"(Handle, c_int, *const c_void);
     graph_edges: "cuGraphAddDependencies_v2"(Handle, *const Handle, *const Handle, *const [u8; 8], usize);
+    graph_get_edges: "cuGraphGetEdges_v2"(Handle, *mut Handle, *mut Handle, *mut [u8; 8], *mut usize);
     graph_instantiate: "cuGraphInstantiateWithFlags"(*mut Handle, Handle, u64);
     executable_destroy: "cuGraphExecDestroy"(Handle);
     tensor_map_replace: "cuTensorMapReplaceAddress"(*mut TensorMap, *mut c_void);
+    driver_version: "cuDriverGetVersion"(*mut c_int);
     error_name: "cuGetErrorName"(c_int, *mut *const c_char);
     error_string: "cuGetErrorString"(c_int, *mut *const c_char);
 }
@@ -555,6 +557,15 @@ impl Driver {
             description: text(self.error_string),
         })
         .into())
+    }
+
+    /// Returns the CUDA driver API version reported by the loaded driver library
+    /// (`cuDriverGetVersion`), or `None` if the query fails.
+    pub fn api_version(&self) -> Option<i32> {
+        let mut version = 0;
+        // SAFETY: `cuDriverGetVersion` writes a single `c_int` to `version`.
+        let status = unsafe { (self.driver_version)(&mut version) };
+        (status == 0).then_some(version)
     }
 }
 
