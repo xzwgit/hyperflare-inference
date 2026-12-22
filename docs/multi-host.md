@@ -24,15 +24,17 @@ its completion records and, for a graph that declares an `OutputReadback` with
 per binding, preceded by an 8-byte count word) so rank zero can verify cross-rank output
 agreement without shipping raw payloads over the control socket; the records and digest
 trailer of one frame must fit the 64 MiB packet. Ranks must match the rank-control protocol
-version (`12`); packet-framing changes do not require core re-export. When idle (no
-outstanding frames on any rank), rank zero coordinates GPU VMM sleep and wake over
-`SLEEP` (`14`), `SLEPT` (`15`), `WAKE` (`16`), and `WOKEN` (`17`), synchronizing local and
-peer CUDA streams before any rank unmaps physical VMM backing and re-creating mappings and
-peer permissions across all ranks before resuming graph execution. When idle, rank zero also
-coordinates online two-tier KV page migration over `MIGRATE_KV` (`18`) and `MIGRATED_KV`
-(`19`), and between-frame RoCE sequence rollover for 32-bit sequence cores (proxy ABIs 9, 10,
-11, and 14) over `PAUSE_ROCE` (`20`), `PAUSED_ROCE` (`21`), `RESET_ROCE` (`22`), and
-`RESUMED_ROCE` (`23`).
+version (`13`); packet-framing changes do not require core re-export. When idle (no
+outstanding frames or KV migrations on any rank), rank zero coordinates GPU VMM sleep and
+wake over `SLEEP` (`14`), `SLEPT` (`15`), `WAKE` (`16`), and `WOKEN` (`17`), synchronizing
+local and peer CUDA streams before any rank unmaps physical VMM backing and re-creating
+mappings and peer permissions across all ranks before resuming graph execution. Rank zero
+also coordinates non-blocking two-tier KV page migration over `MIGRATE_KV` (`18`) and
+`MIGRATED_KV` (`19`) while graph frames execute—each rank copies on its dedicated
+lowest-priority `KvMigrationWorker` stream—and between-frame RoCE sequence rollover for
+32-bit sequence cores (proxy ABIs 9, 10, 11, and 14) over `PAUSE_ROCE` (`20`),
+`PAUSED_ROCE` (`21`), `RESET_ROCE` (`22`), and `RESUMED_ROCE` (`23`) once outstanding
+frames and KV migrations drain.
 
 ## Requirements
 
@@ -61,6 +63,15 @@ hosts, pool and record links use plaintext on rank zero's ephemeral TCP port ove
 cluster fabric, and any rank registration failure aborts startup. See
 [ranks on separate hosts](prefix-cache-offload.md#214-ranks-on-separate-hosts) and
 [sharing through a pool](prefix-cache-offload.md#215-sharing-through-a-pool).
+
+For RAM-backed resident embedding tables, `--embedding-table-share-directory`
+is forwarded verbatim by `flare run --hosts` and `flare orbit run`, and
+preserved in saved groups. The host key `[paths] embedding_table_share` is
+never forwarded and never frozen into saved groups: `flare run` reads it from
+each host's own `config.toml`, so every rank resolves its own host's advisory
+path. Provision the same short absolute path
+on each rank host as a separate node-local directory owned by the serving
+UID with mode `0700`. Replica sharing is local to each host.
 
 ### Network connections and fabric routing
 

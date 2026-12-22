@@ -557,6 +557,10 @@ pub struct HistoryRegion {
     pub storage: StateView,
     pub tokens_per_record: usize,
     pub window_tokens: usize,
+    /// True when this paged history region holds identical bytes across every local TP rank
+    /// so host-backed CUDA VMM pages can share one physical host allocation across ranks.
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub replicated: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -767,7 +771,7 @@ pub struct FrontendContract {
     pub speech: Option<SpeechFrontendContract>,
 }
 
-/// Speech frontend metadata declaring supported languages and style instructions.
+/// Speech conditioning and default output limits for the spoken input.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(
     any(feature = "frontend", feature = "runtime-core"),
@@ -784,6 +788,10 @@ pub struct SpeechFrontendContract {
     pub default_language: String,
     #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
     pub supports_instructions: bool,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub default_max_tokens_per_input_token: u32,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub default_max_tokens_offset: u32,
 }
 
 impl SpeechFrontendContract {
@@ -1790,7 +1798,7 @@ mod tests {
             dtype: Dtype::Int32, shape: vec![2], strides: vec![4],
         };
         let mut manifest = ExecutionManifest {
-            engram: None, grammar_delivery: None, collectives: None, async_transfers: None, cache: None, offload: None,
+            engram: None, grammar_delivery: None, collectives: None, async_transfers: None, cache: None, shared_host_kv: None, copy_gate: None, offload: None,
             abi_version: crate::execution::ABI_VERSION, context: 0, device: 0,
             completion_token_capacity: 8,
             max_active: 1, input_frame_bytes: 8,
@@ -1922,13 +1930,21 @@ mod tests {
         }
         manifest.tuning_graphs.push(TuningGraphDescriptor {
             name: "startup_tune".into(), handle: 99999, outputs: vec!["tuning_winner".into()],
-            status_buffer: "tuning_status".into(),
+            status_buffer: "tuning_status".into(), completed: false,
         });
         let binding = TunedBinding { buffer: "tuning_winner".into(), tuning_graph: "startup_tune".into() };
         manifest.graphs[0].tuned_bindings.push(binding.clone());
         let name = manifest.graphs[0].name.clone();
         contract.graphs.iter_mut().find(|graph| graph.graph == name).unwrap().tuned_bindings.push(binding);
         contract.validate(&manifest).unwrap();
+        let mut completed_manifest = manifest.clone();
+        completed_manifest.tuning_graphs[0].completed = true;
+        completed_manifest.tuning_graphs[0].handle = 0;
+        contract.validate(&completed_manifest).unwrap();
+        assert!(completed_manifest.referenced_tuning_graphs().is_empty());
+        let mut wrong_completed = completed_manifest.clone();
+        wrong_completed.tuning_graphs[0].handle = 99999;
+        assert!(wrong_completed.validate().is_err());
         let mut wrong = contract.clone();
         wrong.graphs.iter_mut().find(|graph| graph.graph == name).unwrap().tuned_bindings.clear();
         assert!(wrong.validate(&manifest).unwrap_err().to_string().contains("semantic tuned bindings"));
@@ -1951,10 +1967,11 @@ mod tests {
         let mut manifest = crate::model::testing::manifest(&config);
         let storage = contract.graphs[0].state[0].view.clone();
         contract.cache.regions.push(HistoryRegion {
-            kind: HistoryKind::RecurrentState, storage: storage.clone(), tokens_per_record: 1, window_tokens: 0,
+            kind: HistoryKind::RecurrentState, storage: storage.clone(), tokens_per_record: 1, window_tokens: 0, replicated: false,
         });
         manifest.tuning_graphs.push(crate::execution::TuningGraphDescriptor {
             name: "tune".into(), handle: 99999, outputs: vec![storage.buffer], status_buffer: "frame_index".into(),
+            completed: false,
         });
         assert!(contract.validate(&manifest).unwrap_err().to_string().contains("overlaps request"));
     }
@@ -2297,7 +2314,7 @@ mod tests {
         denoise_bindings.push(InputBinding { buffer_name: "cfg_scale".into(), host_offset: 1060, nbytes: 4 });
 
         let manifest = ExecutionManifest {
-            engram: None, grammar_delivery: None, collectives: None, async_transfers: None, cache: None, offload: None,
+            engram: None, grammar_delivery: None, collectives: None, async_transfers: None, cache: None, shared_host_kv: None, copy_gate: None, offload: None,
             abi_version: crate::execution::ABI_VERSION,
             completion_token_capacity: 8,
             context: 1, device: 0, max_active: 1, input_frame_bytes: 2048,

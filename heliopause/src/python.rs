@@ -269,11 +269,19 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
     let mut tuning_graphs = Vec::new();
     for graph in value.get_item("tuning_graphs")?.try_iter()? {
         let graph = graph?;
+        let completed = graph
+            .get_item("completed")
+            .ok()
+            .filter(|v| !v.is_none())
+            .map(|v| v.extract::<bool>())
+            .transpose()?
+            .unwrap_or(false);
         tuning_graphs.push(TuningGraphDescriptor {
             name: field!(graph, "name", String),
             handle: field!(graph, "handle", usize),
             outputs: field!(graph, "outputs", Vec<String>),
             status_buffer: field!(graph, "status_buffer", String),
+            completed,
         });
     }
     let mut persistent_workers = Vec::new();
@@ -419,6 +427,8 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
         engram: crate::embedding_tables::binding(value)?,
         grammar_delivery,
         cache: None,
+        shared_host_kv: None,
+        copy_gate: None,
         offload: None,
         abi_version: field!(value, "abi_version", u32),
         completion_token_capacity,

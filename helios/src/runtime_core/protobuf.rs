@@ -814,6 +814,95 @@ mod tests {
     }
 
     #[test]
+    fn speech_limits_survive_core_loading_and_default_to_zero_when_absent() {
+        use crate::model::contract::SpeechFrontendContract;
+
+        let legacy = serde_json::json!({
+            "languages": ["en"], "default_language": "en", "supports_instructions": true
+        });
+        let wire: wire::SpeechFrontend = serde_json::from_value(legacy.clone()).unwrap();
+        let prepared: SpeechFrontendContract = serde_json::from_value(legacy).unwrap();
+        assert_eq!(wire.default_max_tokens_per_input_token, 0);
+        assert_eq!(wire.default_max_tokens_offset, 0);
+        assert_eq!(prepared.default_max_tokens_per_input_token, 0);
+        assert_eq!(prepared.default_max_tokens_offset, 0);
+
+        let legacy_bytes = b"\x0a\x02en\x12\x02en\x18\x01";
+        assert_eq!(wire::SpeechFrontend::decode(&legacy_bytes[..]).unwrap(), wire);
+        for (rate, offset) in [(0, 0), (10, 128), (0, u32::MAX), (u32::MAX, 0)] {
+            let contract = wire::ServingContract {
+                model_contract: Some(wire::ModelContract {
+                    version: 3,
+                    frontend: Some(wire::FrontendContract {
+                        speech: Some(wire::SpeechFrontend {
+                            default_max_tokens_per_input_token: rate,
+                            default_max_tokens_offset: offset,
+                            ..wire.clone()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let decoded = wire::ServingContract::decode(contract.encode_to_vec().as_slice()).unwrap();
+            let config = serving_contract(decoded, 1).unwrap();
+            let speech: SpeechFrontendContract = serde_json::from_value(
+                config["model_contract"]["frontend"]["speech"].clone(),
+            ).unwrap();
+            speech.validate().unwrap();
+            assert_eq!(speech, SpeechFrontendContract {
+                default_max_tokens_per_input_token: rate,
+                default_max_tokens_offset: offset,
+                ..prepared.clone()
+            });
+        }
+    }
+
+    #[test]
+    fn history_region_replicated_reaches_prepared_contract_and_defaults_false() {
+        let region = |replicated| wire::HistoryRegion {
+            kind: wire::HistoryKind::PagedLatent as i32,
+            storage: Some(wire::StateView {
+                buffer: "latent".into(), offset: 0, stride: 64, nbytes: 64,
+            }),
+            tokens_per_record: 1,
+            window_tokens: 0,
+            replicated,
+        };
+        for replicated in [false, true] {
+            let contract = wire::ServingContract {
+                model_contract: Some(wire::ModelContract {
+                    version: 3,
+                    cache: Some(wire::CacheContract {
+                        page_tokens: 16,
+                        regions: vec![region(replicated)],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let decoded =
+                wire::ServingContract::decode(contract.encode_to_vec().as_slice()).unwrap();
+            let config = serving_contract(decoded, 8).unwrap();
+            let prepared: crate::model::contract::HistoryRegion =
+                serde_json::from_value(config["model_contract"]["cache"]["regions"][0].clone())
+                    .unwrap();
+            assert_eq!(prepared.replicated, replicated);
+        }
+
+        // Cores written before the field existed carry no `replicated` key.
+        let mut legacy = serde_json::to_value(region(true)).unwrap();
+        legacy.as_object_mut().unwrap().remove("replicated");
+        let wire_region: wire::HistoryRegion = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(!wire_region.replicated);
+        let prepared: crate::model::contract::HistoryRegion =
+            serde_json::from_value(legacy).unwrap();
+        assert!(!prepared.replicated);
+    }
+
+    #[test]
     fn supported_contract_versions_preserve_their_declared_version() {
         for version in [1, 2, 3] {
             let contract = wire::ServingContract {
@@ -1789,6 +1878,10 @@ pub(super) fn payload_rank(
             .as_ref()
             .ok_or_else(|| invalid("initializer source has no slice"))?;
         let key = span_for(format!("initializer/{index}"), use_)?;
+        let is_weight_payload = matches!(
+            payload::PayloadRole::try_from(use_.role),
+            Ok(payload::PayloadRole::Weights | payload::PayloadRole::TunedWeights)
+        );
         by_allocation
             .entry(initializer.allocation.as_str())
             .or_default()
@@ -1799,6 +1892,7 @@ pub(super) fn payload_rank(
                     resource: key,
                     offset: 0,
                     nbytes: slice.nbytes,
+                    is_weight_payload,
                 },
             ));
     }
@@ -1963,12 +2057,17 @@ pub(super) fn payload_rank(
                 inner_destination_stride,
             });
         }
+        let is_weight_payload = matches!(
+            payload::PayloadRole::try_from(source_use.role),
+            Ok(payload::PayloadRole::Weights | payload::PayloadRole::TunedWeights)
+        );
         strided_initializers.push(StridedInitializer {
             resource,
             offset: 0,
             record_stride: size(strided.record_stride)?,
             record_count: size(strided.record_count)?,
             fields,
+            is_weight_payload,
         });
     }
 
@@ -2138,11 +2237,13 @@ mod payload_tests {
                     resource: "initializer/1".into(),
                     offset: 0,
                     nbytes: 4096,
+                    is_weight_payload: true,
                 },
                 Source {
                     resource: "initializer/0".into(),
                     offset: 0,
                     nbytes: 4096,
+                    is_weight_payload: true,
                 },
             ]
         );

@@ -191,8 +191,10 @@ and keepalive comments appear on waits >15 s. Batched completions reserve one
 admission slot per choice and validate all children before submission. Client
 disconnect cancels all unfinished children and drains native work before
 reclamation. Slow readers pause without dropping output up to allowed output
-length; finished unread responses hold admission slots but no model slots or
-live KV pages.
+length; finished unread responses hold admission slots (but no model slots or
+live KV pages) until drained or until a stalled socket write makes no progress
+for 60 s (`helios/src/server/listener.rs`), which closes the connection and
+releases its HTTP admission slot and connection permit.
 
 ## Health and metrics
 
@@ -409,20 +411,27 @@ paused or sleeping server (`helios/src/server.rs`,
   with `--sleep-on-idle` and `--sleep-on-idle-level` ([CLI design](cli-design.md)).
 - `POST /v1/wake_up`: recreates VMM physical handles across the retained fixed
   virtual addresses (preserving multi-VA physical aliasing in shared KV/state
-  pools and cross-GPU P2P access grants), restores weights (host RAM for level
-  `1`, direct-I/O core reload plus relocations and saved non-`DEVICE_POOL`
-  startup tuning outputs for level `2`), zeroes scratch/KV/state/`DEVICE_POOL`
-  allocations and async-transfer `device_completions`, resets paused
-  `Execution.async_transfers` command rings, cancellation epochs,
-  `active_inflight` gauges, and host completion tables while preserving startup
-  geometry and cumulative lifetime telemetry counters, restarts async-transfer
-  channels and replays referenced `Execution.tuning_graphs` (verifying terminal
-  status `0` under an aggregate 540 s per-rank deadline) before restarting
-  persistent workers, and resumes HTTP admission if sleep paused it (preserving
-  any explicit `Server::pause_admission()`). If CUDA memory allocation fails
-  with OOM during wake, newly mapped ranges roll back cleanly and backups stay
-  intact so `POST /v1/wake_up` can be retried once VRAM is free. Idempotent
-  when already awake.
+  pools and cross-GPU P2P access grants) and restores model state. On level `1`
+  wake, Helios remaps fixed allocations and shared KV/state pools and restores
+  weights and startup tuning outputs verbatim from host RAM backups without
+  re-running early tuning graphs. On level `2` wake, Helios remaps and zeroes
+  fixed allocations, reloads weights via direct I/O and reapplies relocations,
+  replays any early-completed startup tuning graphs (reloading exclusive
+  stateless cubins on demand and tearing them down immediately) **before**
+  remapping shared KV/state pools so the startup cache budget fits without VRAM
+  growth, then remaps and zeroes shared KV/state/`DEVICE_POOL` allocations,
+  restores any remaining non-replayed tuning outputs, zeroes async-transfer
+  `device_completions`, resets paused `Execution.async_transfers` command
+  rings, cancellation epochs, `active_inflight` gauges, and host completion
+  tables while preserving startup geometry and cumulative lifetime telemetry
+  counters, restarts async-transfer channels and replays retained
+  `Execution.tuning_graphs` (verifying terminal status `0` under an aggregate
+  540 s per-rank deadline) before restarting persistent workers, and resumes
+  HTTP admission if sleep paused it (preserving any explicit
+  `Server::pause_admission()`). If CUDA memory allocation fails with OOM during
+  wake, newly mapped ranges roll back cleanly and backups stay intact so
+  `POST /v1/wake_up` can be retried once VRAM is free. Idempotent when already
+  awake.
 - `POST /v1/cache/reset`: evicts all unpinned GPU prefix-cache checkpoints,
   notifies any attached host store, and returns
   `{"reset": true, "evicted_checkpoints", "evicted_pages", "evicted_snapshots", "remaining_checkpoints"}`.
@@ -558,10 +567,19 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   (returns parseable undeclared tool calls), `"none"`, `"required"` (Anthropic
   `{"type":"any"}`), and named function/custom/namespace tools. Named selection
   shows only that tool, hides answer text (keeping reasoning and usage), fails
-  on wrong-tool calls, and requires ≥1 completed call. Required mode adds a
-  system prompt instruction on Jinja/TMLv0 (none on DeepSeek V4/V4.1: thinking
-  renders like `"auto"`, non-thinking opens the DSML block) and validates ≥1
-  completed declared call (missing -> HTTP 500 or terminal SSE error).
+  on wrong-tool calls, and requires ≥1 completed call. `"required"` adds a
+  system instruction on Jinja/TMLv0, and both required and named choices
+  require a completed declared call (missing -> HTTP 500 or terminal SSE
+  error). DeepSeek V4/V4.1 renders named choices like `"auto"`; `"required"`
+  opens the DSML block only in non-thinking mode.
+  Qwen/ChatML, GLM, TMLv0 and `DELIMITED_ARGS_JSON` constrain required and
+  named calls during generation even for non-strict tools. Non-strict arguments
+  still stream without schema validation. With `DELIMITED_ARGS_JSON`, optional
+  reasoning and whitespace may precede a forced call, but prose and EOS cannot.
+  In `"auto"` mode, prose may introduce a call unless an answer format is set.
+  A forced choice alone does not add a grammar for assistant continuations,
+  custom token stops, `ignore_eos`, non-frame TMLv0 starts (`OutputStart::Content`
+  or `OutputStart::ToolBody`), or Lark answers on Qwen/ChatML and GLM.
   Responses maps text custom tools via `{"input": string}` (with Lark/regex
   grammars enforced during generation on DSML, Qwen/ChatML, and GLM, regex
   enforced during generation on TMLv0 and `DELIMITED_ARGS_JSON`, and
@@ -608,18 +626,34 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   like `0.20` for `maximum: 0.25`). Under active strict tools, TMLv0 and
   `DELIMITED_ARGS_JSON` recognize declared tool names only.
   Reserved delimiters in top-level raw string parameters are rejected in
-  `const`/`enum` and excluded by generation grammar:
+  `const`/`enum` and excluded by generation grammars, including
+  generation-compiled custom tool regex and Lark terminals (`%import` aliases
+  and `%ignore` spans included):
 
 | Tool syntax | Reserved delimiters in top-level raw string parameters |
 | --- | --- |
-| DeepSeek DSML | `｜DSML｜` control token (schema literals also exclude `｜DSML｜` text) |
+| DeepSeek DSML | `｜DSML｜` control token (schema literals and custom tool regex/Lark terminals also exclude literal `｜DSML｜` text) |
 | Qwen function tags | `</parameter>`, `<parameter=`, `</function>`, `</tool_call>` |
 | GLM argument tags | `</arg_value>`, `</tool_call>` |
 
+  Standalone admission pre-validation compiles raw custom tool grammars
+  directly (`compile_text`) for all syntaxes. On DSML, Qwen/ChatML, and GLM,
+  generation-compiled custom tool Lark grammars are additionally rewritten so
+  the right frontier of `start` consumes the closing parameter delimiter;
+  syntaxes that only post-validate custom tool grammars keep full `llguidance`
+  Lark compilation. Constructs outside that rewrite subset—`@subgrammar`
+  references, `<special_token>` references, rule attributes (`[stop=...]`,
+  `[suffix=...]`, `[max_tokens=...]`, `[capture]`),
+  `%json`/`%llguidance`/`%override`/`%regex`/`%lark`/`%if` directives,
+  non-identifier `%declare` arguments, parametric rules or templates, nesting
+  deeper than 64 levels, rewritten grammars exceeding the 256 KiB composed
+  grammar budget, or grammars exceeding overlap analysis limits—return HTTP
+  400 (`invalid_grammar`).
+
   Strict calls buffer until validated (no partial SSE; limit/stop omits
-  incomplete calls, EOS inside errors). Active strict tools, generation-compiled
-  custom tool grammars, and structured
-  output grammars attach a whole-generation grammar enforced across both
+  incomplete calls, EOS inside errors). Active strict tools, generation-constrained
+  tool choices, compiled custom tool grammars and structured output constraints
+  attach a whole-generation grammar enforced across both
   reasoning and answer spans: cores declaring `Execution.grammar_delivery`
   evaluate conditional bitmasks asynchronously mid-graph at full speculative
   widths with up to 2 steps in flight on participating graphs, while cores
@@ -755,6 +789,24 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   default applied when a request omits `NAME` (and reported by
   `flare.core_parameters[].default`); explicit per-request values still win and
   clamp to the declared `range`.
+- **Prefix-cache write control (`Cache-Control`).** Generation endpoints that
+  use the prefix-cache scheduler (`POST /v1/chat/completions`,
+  `POST /v1/completions`, `POST /v1/messages`, `POST /v1/responses`,
+  `GET /v1/responses` WebSocket upgrade, `POST /v1/audio/speech`,
+  `POST /v1/decisions`, and `POST /v1/systemone`; `POST /v1/messages/count_tokens`
+  does not generate and ignores `Cache-Control`) honor the standard
+  case-insensitive, argument-less RFC 9111 `Cache-Control: no-store` request
+  directive (multiple header values combine; non-ASCII `obs-text` bytes and
+  other directives including `no-cache` are ignored so reverse proxies or
+  extension parameters do not reject requests or disable prefix-cache reads):
+  - `no-store`: reads existing GPU VRAM prefixes, skips host/pool inbound
+    restores (avoiding VRAM eviction and new checkpoint creation), skips
+    interior and terminal GPU checkpoint publication, skips shared checkpoint
+    anchor/boundary promotion and host-offload offers/re-offers, skips
+    CPU chat-prefix cache insertion, and does not elect a fan-out leader. A
+    `no-store` request arriving in the same batch behind an identical
+    unrestricted request may still join as a fan-out follower while the leader
+    captures its prompt-end checkpoint for shared reading.
 - **Prefix-cache namespace isolation (`cache_salt`).** Optional top-level
   `cache_salt` accepts a UTF-8 string across Chat, Completions, Messages, and
   Responses requests (HTTP 400 on non-string; `null` and `""` normalize to
@@ -784,7 +836,13 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   `maxProperties`, `minLength`, `maxLength`, `pattern`, `format`, `minimum`,
   `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`); any other
   keyword (such as `deprecated`, `nullable`, or `uniqueItems`) is rejected with
-  HTTP 400. Active tools, thinking, and string stops (`stop`, `stop_sequences`)
+  HTTP 400. Response schemas and strict tools accept the `Decimal` string
+  patterns emitted by Pydantic 2.12 and 2.13. The `max_digits` variants have
+  an integer alternative that can match an empty prefix. Under JSON Schema
+  search semantics they exclude only empty strings and strings made entirely
+  of `+`, `-` and `.`. Validate digit limits in the application. Other regex
+  look-around remains unsupported.
+  Active tools, thinking, and string stops (`stop`, `stop_sequences`)
   stay available under output constraints; assistant continuation, custom token
   stops (`stop_token_ids`, `stop_token_sequences`), and `ignore_eos` cannot be
   combined with output constraints.
@@ -802,7 +860,13 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   re-prefilled continuation context and injects the single-token close
   delimiter (counted in usage, omitted from logprobs); on TMLv0 `ContentHeaders`
   with no active tools/grammar and remaining capacity, it also emits
-  `<|message_model|><|content_text|>` after `<|end_message|>`. On Messages,
+  `<|message_model|><|content_text|>` after `<|end_message|>`. The cap also
+  applies when output starts as content and the model opens reasoning itself;
+  it is skipped only when there is no reasoning format or the prompt already
+  closed reasoning in the open assistant turn. If the close delimiter is not a
+  single token, a `thinking_token_budget` (request or server default) rejects
+  the request instead of being ignored; Messages `thinking.budget_tokens` alone
+  does not reject. On Messages,
   `thinking.budget_tokens` enforces the same hard cap on supported formats
   (must match `thinking_token_budget` if both present; `<= 5,000` -> low,
   `<= 20,000` -> high, `> 20,000` -> max unless `output_config.effort` wins).

@@ -2143,6 +2143,114 @@ mod native_prompt_tests {
     }
 
     #[test]
+    fn thinking_budget_cuts_reasoning_the_model_opens_itself() {
+        // Templates such as Mistral 5 end the prompt outside reasoning and let the model emit
+        // the open delimiter as its first token. The budget must still arm the cut, or the
+        // model reasons past the cap (NVIDIA/hyperflare-inference#1257).
+        let (frontend, compiler, config) = native(PromptEncoder::Jinja);
+        let syntax = config.contract.frontend.reasoning.clone().unwrap();
+        let decoded = decode(
+            Protocol::Chat,
+            json!({"max_tokens":32,"thinking_token_budget":16,
+            "messages":[{"role":"user","content":"Hello"}]}),
+            false,
+        )
+        .unwrap();
+        let prepared = crate::server::request::prepare_inference(
+            &frontend,
+            None,
+            &compiler,
+            &config,
+            &decoded.request,
+            0,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            prepared.output.unwrap().content.start,
+            crate::output::tagged::OutputStart::Content
+        );
+        let rendered = prepared.rendered_prompt.trim_end();
+        assert!(!rendered.ends_with(syntax.close.as_str()));
+        let cut = prepared.prompt.reasoning_cut;
+        let cut = cut.expect("budget arms the reasoning cut");
+        assert_eq!(cut.after, 16);
+        assert_eq!(frontend.encode(&syntax.close, false).unwrap(), cut.close);
+    }
+
+    #[test]
+    fn thinking_budget_ignores_close_delimiters_that_request_text_spells() {
+        // A continued assistant message or a user message that ends with the literal close
+        // delimiter is request text, not a prompt that closed reasoning: the cut stays armed.
+        let (frontend, compiler, config) = native(PromptEncoder::Jinja);
+        let close = config.contract.frontend.reasoning.clone().unwrap().close;
+        for messages in [
+            json!([{"role":"user","content":format!("Hello {close}")}]),
+            json!([{"role":"user","content":"Hello"},
+                {"role":"assistant","content":format!("Draft {close}")}]),
+        ] {
+            let continued = messages.as_array().unwrap().len() == 2;
+            let mut body = json!({"max_tokens":32,"thinking_token_budget":16,"messages":messages});
+            if continued {
+                body["continue_final_message"] = json!(true);
+                body["add_generation_prompt"] = json!(false);
+            }
+            let decoded = decode(Protocol::Chat, body, false).unwrap();
+            let prepared = crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                false,
+            )
+            .unwrap();
+            let rendered = prepared.rendered_prompt.trim_end();
+            assert_eq!(rendered.ends_with(close.as_str()), continued, "{rendered}");
+            assert_eq!(
+                prepared.prompt.reasoning_cut.map(|cut| cut.after),
+                Some(16),
+                "{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn thinking_budget_rejects_a_multi_token_close_when_the_model_opens_reasoning() {
+        let (frontend, compiler, mut config) = native(PromptEncoder::Jinja);
+        config.contract.frontend.reasoning.as_mut().unwrap().close = "</think>extra".into();
+        let prepare = |protocol, body: Value| {
+            let decoded = decode(protocol, body, false).unwrap();
+            crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                false,
+            )
+        };
+        let error = prepare(
+            Protocol::Chat,
+            json!({"max_tokens":32,"thinking_token_budget":16,
+            "messages":[{"role":"user","content":"Hello"}]}),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("thinking_token_budget is not supported")
+        );
+        let advisory = prepare(Protocol::Messages, json!({"max_tokens":32,
+            "messages":[{"role":"user","content":"Hello"}],"thinking":{"type":"enabled","budget_tokens":16}}))
+        .unwrap();
+        assert!(advisory.prompt.reasoning_cut.is_none());
+    }
+
+    #[test]
     fn tools_without_parameters_keep_the_empty_object_schema_for_templates_and_deepseek() {
         let template = "{% for m in messages %}{{ m.content }}{% mark %}{% endfor %}{{ tools | tojson }}";
         for encoder in [PromptEncoder::Jinja, PromptEncoder::DeepseekV4, PromptEncoder::DeepseekV41] {
@@ -3172,6 +3280,19 @@ add_hunk: \"*** Add File: \" /(.+)/ LF (\"+\" /(.*)/ LF)+
         )
         .unwrap();
 
+        let required = decode(Protocol::Chat, weather_request(json!("required"), false), false)
+            .unwrap().request;
+        let prepared = crate::server::request::prepare_inference(
+            &tml_frontend, None, &tml_compiler, &tml_config, &required, 0, false,
+        ).unwrap();
+        assert!(prepared.prompt.tml_guard.is_none());
+        let mut grammar = prepared.prompt.grammar.unwrap();
+        assert!(!grammar.allows(tml_eos));
+        let call = r#"<|message_model|>calculate<|content_invoke_tool_json|>{"name":"calculate","args":{}}<|end_message|>"#;
+        for id in tml_frontend.encode(call, false).unwrap().into_iter().chain([tml_eos]) {
+            grammar.advance(id).unwrap();
+        }
+
         // 1. Anthropic Messages strict: true + output_config.format + disable_parallel_tool_use.
         let msg_body = json!({
             "max_tokens": 128,
@@ -3369,10 +3490,163 @@ add_hunk: \"*** Add File: \" /(.+)/ LF (\"+\" /(.*)/ LF)+
     }
 
     #[test]
-    fn token_segments_json_schema_and_delimited_args_pipeline_end_to_end() {
-        use crate::frontend::{Asset, Frontend, FrontendAssets, FrontendSettings, PromptEncoder, TemplateEncoding};
-        use sha2::{Digest, Sha256};
+    fn responses_custom_lark_tools_stop_and_emit_completed_custom_calls() {
+        use crate::{
+            output::{OutputPipeline, Termination},
+            server::protocol::{Encoder, PromptUsage},
+        };
+        const SIMPLE_EXEC_LARK: &str = r"start: /[\s\S]+/";
+        const CODEX_EXEC_LARK: &str = r#"start: pragma_source | plain_source
+pragma_source: PRAGMA_LINE NEWLINE SOURCE
+plain_source: SOURCE
+PRAGMA_LINE: /[ \t]*\/\/ @exec:[^\r\n]*/
+NEWLINE: /\r?\n/
+SOURCE: /[\s\S]+/
+"#;
+        const CODEX_BODY: &str = "// @exec:timeout=10\nconsole.log('</div>');\n";
+        let (ds_frontend, ds_compiler, ds_config) = native(PromptEncoder::DeepseekV41);
+        let dsml_id = ds_frontend.tokenizer().token_to_id("｜DSML｜").unwrap();
+        let think_end_id = ds_frontend.tokenizer().token_to_id("</think>").unwrap();
+        for (definition, body) in [
+            (SIMPLE_EXEC_LARK, "echo HELLO"),
+            (CODEX_EXEC_LARK, CODEX_BODY),
+        ] {
+            let decoded = decode(
+                Protocol::Responses,
+                json!({
+                    "input": "Run the command",
+                    "tools": [
+                        {
+                            "type": "function",
+                            "name": "exec_command",
+                            "strict": false,
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"cmd": {"type": "string"}}
+                            }
+                        },
+                        {
+                            "type": "custom",
+                            "name": "exec",
+                            "description": "Run a command.",
+                            "format": {
+                                "type": "grammar",
+                                "syntax": "lark",
+                                "definition": definition
+                            }
+                        }
+                    ],
+                    "tool_choice": "auto",
+                    "parallel_tool_calls": false
+                }),
+                false,
+            )
+            .unwrap();
+            let mut prepared = crate::server::request::prepare_inference(
+                &ds_frontend,
+                None,
+                &ds_compiler,
+                &ds_config,
+                &decoded.request,
+                0,
+                false,
+            )
+            .unwrap();
+            let mut grammar = prepared
+                .prompt
+                .grammar
+                .take()
+                .expect("custom exec Lark tool must compile a generation grammar");
+            let wire = format!(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"exec\"><｜DSML｜ parameter name=\"input\" string=\"true\">{body}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+            );
+            let mut ids = ds_frontend.encode("thought", false).unwrap();
+            ids.push(think_end_id);
+            for (index, part) in wire.split("｜DSML｜").enumerate() {
+                if index > 0 {
+                    ids.push(dsml_id);
+                }
+                if !part.is_empty() {
+                    ids.extend(ds_frontend.encode(part, false).unwrap());
+                }
+            }
+            let eos = *ds_config.eos_token_ids.first().unwrap();
+            for &id in &ids {
+                assert!(
+                    grammar.try_advance_unmasked(id).unwrap(),
+                    "grammar rejected valid custom tool token {id}"
+                );
+            }
+            grammar.sync_mask().unwrap();
+            assert!(
+                grammar.allows(eos),
+                "grammar kept EOS masked after closing </｜DSML｜ calls>"
+            );
+            assert!(
+                grammar.try_advance_unmasked(eos).unwrap() && grammar.is_stopped(),
+                "grammar did not stop on EOS after closing </｜DSML｜ calls>"
+            );
+            let mut decoder = crate::server::output::Decoder::<OutputPipeline>::new(
+                &ds_frontend,
+                &ds_config.eos_token_ids,
+                Some(prepared.output.clone().unwrap()),
+            );
+            let mut encoder = Encoder::new(
+                Protocol::Responses,
+                "resp_1231".into(),
+                "model".into(),
+                1,
+                1,
+                vec![PromptUsage {
+                    tokens: prepared.prompt.tokens.len(),
+                    image_tokens: 0,
+                }],
+                decoded.request.tools.clone(),
+                decoded.request.tool_choice.clone(),
+                decoded.request.parallel_tool_calls,
+                true,
+                decoded.metadata.clone(),
+            );
+            encoder.set_tool_grammars(std::collections::HashMap::from([(
+                "exec".to_owned(),
+                ds_compiler.compile_text("lark", definition).unwrap(),
+            )]));
+            let mut frames = encoder.start();
+            for &id in &ids {
+                let events = decoder.push(id).unwrap();
+                frames.extend(encoder.apply(0, events).unwrap());
+            }
+            let events = decoder.finish(Termination::Eos).unwrap();
+            frames.extend(encoder.apply(0, events).unwrap());
+            frames.extend(
+                encoder
+                    .finish(0, Termination::Eos, ids.len() as u32, 0, None)
+                    .unwrap(),
+            );
+            let event_names: Vec<&str> =
+                frames.iter().filter_map(|frame| frame.event.as_deref()).collect();
+            assert!(
+                event_names.contains(&"response.custom_tool_call_input.done"),
+                "missing custom tool input done event: {event_names:?}"
+            );
+            assert!(
+                event_names.contains(&"response.output_item.done"),
+                "missing output item done event: {event_names:?}"
+            );
+            assert!(
+                event_names.contains(&"response.completed"),
+                "missing response completed event: {event_names:?}"
+            );
+            let output = encoder.response()["output"].as_array().unwrap().clone();
+            let custom_call = output
+                .iter()
+                .find(|item| item["type"] == "custom_tool_call")
+                .expect("missing custom_tool_call output item");
+            assert_eq!(custom_call["input"], body);
+        }
+    }
 
+    fn delimited_args_renderer() -> (Frontend, GrammarCompiler, crate::model::ModelConfig) {
         const TEMPLATE: &str = r#"{%- set ns = namespace(segments=[], calls=[], next_message=0, emitted_settings=false, saw_non_system=false) -%}
 {%- macro emit(text, special=false, image_index=none) -%}
     {%- if text | string -%}
@@ -3632,7 +3906,11 @@ add_hunk: \"*** Add File: \" /(.+)/ LF (\"+\" /(.*)/ LF)+
 {%- endif -%}
 {{- ns.segments | tojson(ensure_ascii=false) -}}"#;
 
-        let root = std::env::temp_dir().join(format!("flare-token-segments-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "flare-token-segments-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let mut tokenizer = crate::grammar::tests::byte_tokenizer();
@@ -3742,7 +4020,366 @@ add_hunk: \"*** Add File: \" /(.+)/ LF (\"+\" /(.*)/ LF)+
             &delimiters,
         )
         .unwrap();
+        (frontend, compiler, config)
+    }
 
+    fn weather_request(choice: Value, strict: bool) -> Value {
+        json!({
+            "messages": [{"role": "user", "content": "Tell me about Tokyo."}],
+            "temperature": 0, "max_tokens": 2000, "tool_choice": choice,
+            "tools": [
+                {"type": "function", "function": {
+                    "name": "get_weather", "strict": strict,
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}},
+                                   "required": ["city"], "additionalProperties": false}
+                }},
+                {"type": "function", "function": {"name": "calculate"}},
+                {"type": "function", "function": {"name": "web_search"}}
+            ]
+        })
+    }
+
+    #[test]
+    fn delimited_args_tool_choice_constrains_the_generated_tokens() {
+        let (frontend, compiler, config) = delimited_args_renderer();
+        let eos = config.eos_token_ids[0];
+        let prepare = |body| {
+            let decoded = decode(Protocol::Chat, body, false).unwrap();
+            crate::server::request::prepare_inference(
+                &frontend, None, &compiler, &config, &decoded.request, 0, false,
+            ).unwrap()
+        };
+        let accepts = |grammar: &crate::grammar::RequestGrammar, text: &str| {
+            let mut grammar = grammar.clone();
+            frontend.encode(text, false).unwrap().into_iter().chain([eos])
+                .all(|id| grammar.advance(id).is_ok())
+        };
+        let named = json!({"type":"function","function":{"name":"get_weather"}});
+        let call = r#"[TOOL_CALLS]get_weather[ARGS]{"city":"Tokyo"}"#;
+        let with_id = r#"[TOOL_CALLS]get_weather[CALL_ID]call_42[ARGS]{"city":"Tokyo"}"#;
+        let thought = "[THINK]Plan[/THINK]\n";
+        for strict in [false, true] {
+            for choice in [&named, &json!("required")] {
+                let mut body = weather_request(choice.clone(), strict);
+                body["parallel_tool_calls"] = json!(true);
+                let prepared = prepare(body.clone());
+                assert_eq!(
+                    prepared.rendered_prompt.contains("must call at least one"),
+                    choice != &named
+                );
+                assert_eq!(prepared.rendered_prompt.contains("calculate"), choice != &named);
+                let output = prepared.output.unwrap();
+                assert_eq!(output.content.start, crate::output::tagged::OutputStart::Content);
+                assert_eq!(output.content.tools[0]["function"]["strict"] == true, strict);
+                let grammar = prepared.prompt.grammar.unwrap();
+                for prefix in ["", thought] {
+                    let mut g = grammar.clone();
+                    for id in frontend.encode(prefix, false).unwrap() {
+                        g.advance(id).unwrap();
+                    }
+                    assert!(!g.allows(eos));
+                    assert!(!g.allows(u32::from(b'T')));
+                    assert!(g.allows(frontend.tokenizer().token_to_id("[TOOL_CALLS]").unwrap()));
+                }
+                assert!(accepts(&grammar, call));
+                assert!(accepts(&grammar, &format!("{thought}{with_id}")));
+                assert!(!accepts(&grammar, "[TOOL_CALLS]get_weather[ARGS][]"));
+                assert!(!accepts(&grammar, "[TOOL_CALLS]unknown[ARGS]{}"));
+                assert_eq!(accepts(&grammar, "[TOOL_CALLS]calculate[ARGS]{}"), choice != &named);
+                assert_eq!(accepts(&grammar, "[TOOL_CALLS]get_weather[ARGS]{}"), !strict);
+
+                let pair = format!("{call}\n{with_id}");
+                assert!(accepts(&grammar, &pair));
+                let mut single = body.clone();
+                single["parallel_tool_calls"] = json!(false);
+                let single = prepare(single).prompt.grammar.unwrap();
+                assert!(accepts(&single, call));
+                assert!(!accepts(&single, &pair));
+
+                for (key, value) in [
+                    ("response_format", json!({"type":"json_object"})),
+                    ("grammar", json!(r#"start: "yes""#)),
+                ] {
+                    let mut formatted = body.clone();
+                    formatted[key] = value;
+                    let constrained = prepare(formatted).prompt.grammar.unwrap();
+                    assert!(accepts(&constrained, call));
+                    assert!(!accepts(&constrained, "{}"));
+                    assert!(!accepts(&constrained, "yes"));
+                }
+            }
+        }
+        let auto = prepare(weather_request(json!("auto"), false));
+        assert!(auto.prompt.grammar.is_none());
+        assert!(!auto.rendered_prompt.contains("must call at least one"));
+        let auto = prepare(weather_request(json!("auto"), true)).prompt.grammar.unwrap();
+        assert!(accepts(&auto, "Tokyo is a city."));
+        assert!(accepts(&auto, &format!("{thought}Checking. {call}")));
+        assert!(!accepts(&auto, "Checking. [TOOL_CALLS]get_weather[ARGS]{}"));
+        let mut body = weather_request(json!("auto"), true);
+        body["response_format"] = json!({"type":"json_object"});
+        let formatted = prepare(body).prompt.grammar.unwrap();
+        assert!(accepts(&formatted, "{}"));
+        assert!(accepts(&formatted, call));
+        assert!(!accepts(&formatted, &format!("{{}}{call}")));
+    }
+
+    #[test]
+    fn non_strict_named_call_streams_arguments_before_the_object_closes() {
+        use crate::output::{Input, OutputPipeline};
+        use crate::server::protocol::{Encoder, PromptUsage};
+
+        let (frontend, compiler, config) = delimited_args_renderer();
+        let named = json!({"type":"function","function":{"name":"get_weather"}});
+        let mut body = weather_request(named, false);
+        body["stream"] = json!(true);
+        let request = decode(Protocol::Chat, body, false).unwrap().request;
+        let prepared = crate::server::request::prepare_inference(
+            &frontend, None, &compiler, &config, &request, 0, false,
+        ).unwrap();
+        let mut grammar = prepared.prompt.grammar.unwrap();
+        let mut parser = OutputPipeline::new(prepared.output.unwrap());
+        let mut encoder = Encoder::new(
+            Protocol::Chat, "test".into(), config.model_id, 0, 1,
+            vec![PromptUsage { tokens: prepared.prompt.tokens.len(), image_tokens: 0 }],
+            request.tools, request.tool_choice, request.parallel_tool_calls, false, json!({}),
+        );
+        let mut arguments = String::new();
+        for id in frontend.encode(r#"[TOOL_CALLS]get_weather[ARGS]{"city":"Tok"#, false).unwrap() {
+            grammar.advance(id).unwrap();
+            let text = frontend.decode(&[id], false).unwrap();
+            for piece in [Input::Token(id), Input::Text(&text)] {
+                for frame in encoder.apply(0, parser.push(piece).unwrap()).unwrap() {
+                    let delta = &frame.data["choices"][0]["delta"];
+                    if let Some(chunk) = delta["tool_calls"][0]["function"]["arguments"].as_str() {
+                        arguments.push_str(chunk);
+                    }
+                }
+            }
+        }
+        assert_eq!(arguments, r#"{"city":"Tok"#);
+        assert!(!grammar.allows(config.eos_token_ids[0]));
+    }
+
+    #[test]
+    fn forced_non_strict_tools_preserve_stops_and_continuations() {
+        let (frontend, compiler, config) = delimited_args_renderer();
+        for choice in [json!("required"), json!({"type":"function","function":{"name":"get_weather"}})] {
+            for extra in [
+                json!({"stop_token_ids":[1]}),
+                json!({"stop_token_sequences":[[1,2]]}),
+                json!({"ignore_eos":true}),
+                json!({"continue_final_message":true, "messages":[
+                    {"role":"user","content":"Tokyo"}, {"role":"assistant","content":"Checking"}
+                ]}),
+                json!({"continue_final_message":"reasoning_content", "messages":[
+                    {"role":"user","content":"Tokyo"}, {"role":"assistant","reasoning_content":"Plan"}
+                ]}),
+            ] {
+                let mut body = weather_request(choice.clone(), false);
+                body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+                let request = decode(Protocol::Chat, body, false).unwrap().request;
+                let (_, _, options) = crate::server::request::template_inputs(&frontend, &request, 0).unwrap();
+                let is_required = choice == json!("required");
+                assert_eq!(
+                    options["tool_choice"],
+                    if is_required { "required" } else { "auto" }
+                );
+                let prepared = crate::server::request::prepare_inference(
+                    &frontend, None, &compiler, &config, &request, 0, false,
+                ).unwrap();
+                assert!(prepared.prompt.grammar.is_none(), "{choice}: {extra}");
+                assert_eq!(
+                    prepared.rendered_prompt.contains("must call at least one"),
+                    is_required
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn forced_free_tools_use_only_compatible_tag_grammars() {
+        use crate::model::contract::ToolParserKind;
+        let (frontend, compiler, mut config) = native(PromptEncoder::Jinja);
+        config.contract.frontend.reasoning = None;
+        let named = json!({"type":"function","function":{"name":"get_weather"}});
+        for (kind, call) in [
+            (ToolParserKind::QwenCoder, "<tool_call><function=get_weather></function></tool_call>"),
+            (ToolParserKind::GlmArgumentTags, "<tool_call>get_weather</tool_call>"),
+            (ToolParserKind::GemmaCall, ""),
+        ] {
+            config.contract.frontend.tools.as_mut().unwrap().kind = kind;
+            let prepare = |body| {
+                let request = decode(Protocol::Chat, body, false).unwrap().request;
+                crate::server::request::prepare_inference(
+                    &frontend, None, &compiler, &config, &request, 0, false,
+                ).unwrap().prompt.grammar
+            };
+            let mut body = weather_request(named.clone(), false);
+            let grammar = prepare(body.clone());
+            if kind == ToolParserKind::GemmaCall {
+                assert!(grammar.is_none());
+                continue;
+            }
+            let mut grammar = grammar.unwrap();
+            let eos = config.eos_token_ids[0];
+            assert!(!grammar.allows(eos));
+            for id in frontend.encode(call, false).unwrap().into_iter().chain([eos]) {
+                grammar.advance(id).unwrap();
+            }
+            body["grammar"] = json!(r#"start: "yes""#);
+            let mut answer = prepare(body).unwrap();
+            for id in frontend.encode("yes", false).unwrap().into_iter().chain([eos]) {
+                answer.advance(id).unwrap();
+            }
+        }
+        assert!(!crate::grammar::strict::compiles_forced_tool_choice(
+            ToolParserKind::TmlJson,
+            false,
+            Some(crate::output::tagged::OutputStart::Content),
+        ));
+        assert!(crate::grammar::strict::compiles_forced_tool_choice(
+            ToolParserKind::TmlJson,
+            false,
+            Some(crate::output::tagged::OutputStart::RecipientHeader),
+        ));
+    }
+
+    #[test]
+    fn large_free_delimited_catalog_and_answer_schema_compile_for_required_choice() {
+        let (frontend, compiler, config) = delimited_args_renderer();
+        let eos = config.eos_token_ids[0];
+        let tools: Vec<Value> = (0..32)
+            .map(|i| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": format!("tool_{i:02}"),
+                        "parameters": {"type": "object", "properties": {"x": {"type": "string"}}}
+                    }
+                })
+            })
+            .collect();
+        let mut answer_props = serde_json::Map::new();
+        let mut answer_req = Vec::new();
+        for i in 0..24 {
+            let k = format!("field_{i:02}");
+            answer_props.insert(k.clone(), json!({"type": "string"}));
+            answer_req.push(json!(k));
+        }
+        let body = json!({
+            "messages": [{"role": "user", "content": "Call any tool"}],
+            "tools": tools,
+            "tool_choice": "required",
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "big_answer",
+                    "strict": true,
+                    "schema": {
+                        "type": "object",
+                        "properties": answer_props,
+                        "required": answer_req,
+                        "additionalProperties": false
+                    }
+                }
+            }
+        });
+        let request = decode(Protocol::Chat, body, false).unwrap().request;
+        let prepared = crate::server::request::prepare_inference(
+            &frontend, None, &compiler, &config, &request, 0, false,
+        )
+        .unwrap();
+        let mut grammar = prepared.prompt.grammar.unwrap();
+        assert!(!grammar.allows(eos));
+        assert!(!grammar.allows(u32::from(b'{')));
+        for id in frontend
+            .encode(r#"[TOOL_CALLS]tool_31[ARGS]{"x":"ok"}"#, false)
+            .unwrap()
+            .into_iter()
+            .chain([eos])
+        {
+            grammar.advance(id).unwrap();
+        }
+    }
+
+    #[test]
+    fn forced_tool_choice_still_rejects_invalid_answer_schemas_and_lark_grammars() {
+        use crate::model::contract::ToolParserKind;
+
+        let named = json!({"type":"function","function":{"name":"get_weather"}});
+        let invalid_schemas = [
+            json!({"$ref": "#/$defs/missing"}),
+            json!({"type": "integer", "minimum": 5, "maximum": 1}),
+            json!({"type": "string", "minLength": -1}),
+        ];
+
+        let (frontend, compiler, config) = delimited_args_renderer();
+        for choice in [json!("required"), named.clone()] {
+            for bad_lark in ["start: missing_rule", "not valid lark @@@"] {
+                let mut body = weather_request(choice.clone(), false);
+                body["grammar"] = json!(bad_lark);
+                let request = decode(Protocol::Chat, body, false).unwrap().request;
+                let err = crate::server::request::prepare_inference(
+                    &frontend, None, &compiler, &config, &request, 0, false,
+                )
+                .err()
+                .expect("invalid lark should be rejected");
+                assert!(
+                    matches!(err, crate::Error::Admission(crate::AdmissionError::Grammar(_))),
+                    "delimited invalid lark {bad_lark:?} under {choice}: got {err:?}"
+                );
+            }
+            for schema in &invalid_schemas {
+                let mut body = weather_request(choice.clone(), false);
+                body["response_format"] = json!({
+                    "type": "json_schema",
+                    "json_schema": {"name": "bad", "strict": true, "schema": schema}
+                });
+                let request = decode(Protocol::Chat, body, false).unwrap().request;
+                let err = crate::server::request::prepare_inference(
+                    &frontend, None, &compiler, &config, &request, 0, false,
+                )
+                .err()
+                .expect("invalid schema should be rejected");
+                assert!(
+                    matches!(err, crate::Error::Admission(crate::AdmissionError::Grammar(_))),
+                    "delimited invalid schema {schema} under {choice}: got {err:?}"
+                );
+            }
+        }
+
+        let (frontend, compiler, mut config) = native(PromptEncoder::Jinja);
+        config.contract.frontend.reasoning = None;
+        for kind in [ToolParserKind::QwenCoder, ToolParserKind::GlmArgumentTags] {
+            config.contract.frontend.tools.as_mut().unwrap().kind = kind;
+            for choice in [json!("required"), named.clone()] {
+                for schema in &invalid_schemas {
+                    let mut body = weather_request(choice.clone(), false);
+                    body["response_format"] = json!({
+                        "type": "json_schema",
+                        "json_schema": {"name": "bad", "strict": true, "schema": schema}
+                    });
+                    let request = decode(Protocol::Chat, body, false).unwrap().request;
+                    let err = crate::server::request::prepare_inference(
+                        &frontend, None, &compiler, &config, &request, 0, false,
+                    )
+                    .err()
+                    .expect("invalid schema should be rejected");
+                    assert!(
+                        matches!(err, crate::Error::Admission(crate::AdmissionError::Grammar(_))),
+                        "{kind:?} invalid schema {schema} under {choice}: got {err:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn token_segments_json_schema_and_delimited_args_pipeline_end_to_end() {
+        let (frontend, compiler, config) = delimited_args_renderer();
+        let tok = |s: &str| frontend.tokenizer().token_to_id(s).unwrap();
+        let eos = config.eos_token_ids[0];
         let prepare = |protocol: Protocol, body: Value| {
             let decoded = decode(protocol, body, false).unwrap();
             crate::server::request::prepare_inference(

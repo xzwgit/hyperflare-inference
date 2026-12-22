@@ -204,7 +204,16 @@ directly to `/v1/audio/speech` (`wav`, `pcm`, and RFC 9639 verbatim `flac` in
 one-shot, chunked binary, or SSE mode).
 `FrontendContract.speech` (`SpeechFrontend`) declares optional `languages`,
 `default_language`, and `supports_instructions`; autoregressive graphs may bind
-`LANGUAGE_INDEX` (`49`). Voice conditioning uses reference audio via
+`LANGUAGE_INDEX` (`49`). When a speech request omits `max_tokens`, the default
+is the remaining context after the full prompt, clamped to 1 through 4096.
+If either `default_max_tokens_per_input_token` or `default_max_tokens_offset`
+is nonzero, the default is also capped at the token count of `input` alone
+multiplied by the first value plus the second, with a minimum of one token.
+Instructions and reference transcripts consume context but do not increase
+this cap. Both fields default to zero. An explicit positive `max_tokens`
+replaces the default and remains subject to normal context validation.
+
+Voice conditioning uses reference audio via
 `ModelContract.audio_input` (`AudioInputCapacity`) and an exclusive
 `AUDIO_ENCODE` (`18`) graph binding `AUDIO_TENSOR` (`50`), `AUDIO_LENGTH`
 (`52`), and `AUDIO_FEATURE_SLOT` (`51`), which `PREFILL` reads via
@@ -344,6 +353,30 @@ storage (naming cache planes, tokens per record, or window extent); each
 without model-family branching. Shared allocation, prefix reuse, eviction,
 preemption, readmission, and offload consume this storage contract.
 
+`HistoryRegion.replicated` (default `false`) declares that a paged KV or paged
+latent region holds byte-identical contents on every local tensor-parallel rank
+rather than a per-rank shard. Helios then may back the host-VMM tier of the
+region's `KV_PAGES` allocation with one shared physical host allocation: local
+rank 0 writes the shared host chunks, and peer ranks map them read-only
+(`PROT_READ`) and skip their own device-to-host writes. Helios applies sharing
+to an allocation only when all of these hold, and otherwise keeps per-rank host
+backing without rejecting the core:
+
+- more than one local rank serves the deployment;
+- the allocation is device memory sized by `KV_PAGES` with
+  `pin_in_device == false` on every rank (pinned planes never reach host);
+- every buffer bound to the allocation is the storage of `replicated` paged KV
+  or latent regions whose page stride equals the allocation's `unit_bytes`, and
+  together those regions cover the whole page with no rank-private bytes;
+- every peer declares an allocation of the same name with identical alignment,
+  `unit_bytes`, and `maximum`, and identical buffer bindings (name, offset,
+  size, dtype, shape, strides) onto it.
+
+Host chunks that alias a prefix snapshot stay per-rank even on a shared plane.
+Producers must set `replicated` only when every rank writes the same bytes;
+Helios cannot verify the contents, and a wrong declaration serves peer ranks
+rank 0's data.
+
 `CompletionCursor` declares committed state and lag behind target consumption:
 successful speculative lanes report draft cursor `max(consumed_tokens -
 lag_tokens, 0)` (or `-1` without a draft cache), sampled IDs must fit
@@ -365,7 +398,9 @@ and readmission, and packing verifies bit-exact agreement on every upload.
 
 Independent enums in `proto/runtime_core.proto` (lines 515–565) select tool
 parsers, reasoning parsers, image preparation, and image layouts as reusable
-algorithms. `TAGGED_JSON` and `THINK_TAGS` require nonempty distinct `open` and
+algorithms. Omitting `FrontendContract.tools` declares no tool-call parser;
+custom tool delimiters and `tag_separator` require a declared tool parser.
+`TAGGED_JSON` and `THINK_TAGS` require nonempty distinct `open` and
 `close` delimiters; `DELIMITED_ARGS_JSON` requires nonempty `open` and
 `args_marker`, empty `close`, optional `call_id_marker`, pairwise-distinct tool
 and reasoning markers, and either `THINK_TAGS` (activated only when both `open`
@@ -410,11 +445,15 @@ Recipient-header reasoning uses `<|start|>assistant to=RECIPIENT<|message|>`
 frames (`self` = reasoning; `commentary`/`user` = visible content; tool
 recipients hold one ATEM `<atem:function_calls>` invocation per frame with
 parallel calls in consecutive frames; `tool` accepts any registered name, named
-tools require exact match; `<|eom|>` closes an internal message while generation
-stops only on core EOS IDs). Header controls delimit only as tokenizer tokens;
-open `<|start|>assistant` accepts the recipient suffix, continuation begins
-inside the prepared body, and structured-output grammars preserve frames while
-constraining user answers and allowing registered tool recipients.
+tools require matching canonical registered names—both `to=` headers and
+`<atem:invoke name="...">` normalize independently by accepting exact matches
+or collapsing an unregistered doubled `name.name` spelling to registered bare
+tool `name` before parameter-schema lookup and recipient binding; `<|eom|>`
+closes an internal message while generation stops only on core EOS IDs). Header
+controls delimit only as tokenizer tokens; open `<|start|>assistant` accepts
+the recipient suffix, continuation begins inside the prepared body, and
+structured-output grammars preserve frames while constraining user answers and
+allowing registered tool recipients.
 
 `OutputPipeline` drives JSON/SSE emission (preserving streamed tool IDs and
 argument fragments) and llguidance constraints with distinct termination
