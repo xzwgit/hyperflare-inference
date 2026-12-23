@@ -675,11 +675,23 @@ pub(super) async fn start_generation(
         Protocol::Messages => "msg",
         Protocol::Responses => "resp",
     };
-    let id = format!(
-        "{prefix}-{:016x}-{}",
-        state.run,
-        state.ids.fetch_add(1, Ordering::Relaxed)
-    );
+    let id = match protocol {
+        Protocol::Responses => match random_id_hex() {
+            Ok(hex) => format!("resp-{hex}"),
+            Err(message) => {
+                return StartGenerationResult::Error {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    body: protocol.error(StatusCode::INTERNAL_SERVER_ERROR, message),
+                    request_id: None,
+                };
+            }
+        },
+        _ => format!(
+            "{prefix}-{:016x}-{}",
+            state.run,
+            state.ids.fetch_add(1, Ordering::Relaxed)
+        ),
+    };
     let (model, _) = match state.text_runtime() {
         Ok(pair) => pair,
         Err(e) => {
@@ -1774,6 +1786,10 @@ fn hash_part_for_prefix(hasher: &mut impl std::hash::Hasher, part: &inference::P
             1u8.hash(hasher);
             u.hash(hasher);
         }
+        inference::Part::Video(u) => {
+            6u8.hash(hasher);
+            u.hash(hasher);
+        }
         inference::Part::Reasoning(r) => {
             2u8.hash(hasher);
             r.hash(hasher);
@@ -1885,6 +1901,7 @@ fn chat_prefix_cache_keys(request: &inference::Request) -> Option<(u64, u64)> {
             3u8.hash(&mut head);
             name.hash(&mut head);
         }
+        inference::ToolChoice::Allowed { .. } => 0u8.hash(&mut head),
     }
     request.tools.len().hash(&mut head);
     for tool in &request.tools {

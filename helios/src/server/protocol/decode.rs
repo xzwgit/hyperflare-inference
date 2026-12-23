@@ -121,6 +121,7 @@ fn plain_parts(value: &Value, protocol: Protocol) -> Result<Vec<Part>> {
             "text" | "input_text" | "output_text" => Ok(Part::Text(field(part, "text")?.into())),
             "image_url" => Ok(Part::Image(field(&part["image_url"], "url")?.into())),
             "input_image" => Ok(Part::Image(field(part, "image_url")?.into())),
+            "video_url" => Ok(Part::Video(field(&part["video_url"], "url")?.into())),
             "image" if protocol == Protocol::Messages => {
                 let source = &part["source"];
                 if field(source, "type")? != "base64" {
@@ -1497,8 +1498,7 @@ mod native_prompt_tests {
                     max_pixels: 65536,
                     position_side: 48,
                     image_token_id: token(placeholder),
-                    video_token_id: token("<|video_pad|>"),
-                })
+                    video_token_id: token("<|video_pad|>"), ..Default::default() })
             } else {
                 ImageSettings::Moonvit {}
             };
@@ -1521,7 +1521,8 @@ mod native_prompt_tests {
             config.contract.frontend.image_tokens = Some(ImageTokenLayout {
                 feature_token: token(placeholder),
                 span: None,
-            });
+            video_feature_token: None,
+        });
             config.contract.frontend.rejected_tokens.clear();
             let mut marked_image = image.clone();
             marked_image["cache_control"] = json!({"type":"ephemeral"});
@@ -2298,11 +2299,14 @@ mod native_prompt_tests {
 
     #[test]
     fn minimal_effort_renders_low_where_the_prompt_format_has_no_minimal_level() {
-        let template = "{% for m in messages %}{{ m.content }}{% mark %}{% endfor %}effort={{ reasoning_effort }}";
-        for encoder in [PromptEncoder::Jinja, PromptEncoder::DeepseekV4, PromptEncoder::DeepseekV41] {
-            let (frontend, compiler, mut config) = renderer(encoder, Some(template), TemplateEncoding::Text);
+        fn render_with(
+            encoder: PromptEncoder,
+            template: Option<&str>,
+        ) -> impl Fn(&str) -> String {
+            let (frontend, compiler, mut config) =
+                renderer(encoder, template, TemplateEncoding::Text);
             config.contract.frontend.rejected_tokens.clear();
-            let render = |effort: &str| {
+            move |effort: &str| {
                 let decoded = decode(Protocol::Responses,
                     json!({"input":"Hello","reasoning":{"effort":effort}}), false).unwrap();
                 assert_eq!(decoded.request.options.effort,
@@ -2312,13 +2316,53 @@ mod native_prompt_tests {
                 )
                 .unwrap()
                 .rendered_prompt
-            };
-            let low = render("low");
-            assert_eq!(render("minimal"), low, "{encoder:?}");
-            if encoder == PromptEncoder::Jinja {
-                assert!(low.ends_with("effort=low"));
             }
         }
+        // Every encoder's own prompt format lacks a minimal level, so `minimal` becomes `low`.
+        for encoder in [PromptEncoder::DeepseekV4, PromptEncoder::DeepseekV41] {
+            let render = render_with(encoder, Some("effort={{ reasoning_effort }}"));
+            assert_eq!(render("minimal"), render("low"), "{encoder:?}");
+        }
+        // Undeclared Jinja templates keep lowering `minimal` to `low` even when the template
+        // echoes arbitrary strings; `minimal` is preserved only when a core declares it.
+        let echo = render_with(
+            PromptEncoder::Jinja,
+            Some("{% for m in messages %}{{ m.content }}{% mark %}{% endfor %}effort={{ reasoning_effort }}"),
+        );
+        assert!(echo("low").ends_with("effort=low"));
+        assert!(echo("minimal").ends_with("effort=low"));
+
+        let (mut declared_frontend, declared_compiler, mut declared_config) = renderer(
+            PromptEncoder::Jinja,
+            Some("{% for m in messages %}{{ m.content }}{% mark %}{% endfor %}effort={{ reasoning_effort }}"),
+            TemplateEncoding::Text,
+        );
+        declared_config.contract.frontend.rejected_tokens.clear();
+        declared_config.contract.frontend.reasoning_effort =
+            Some(crate::model::contract::EnumValues {
+                values: vec!["minimal".into(), "low".into(), "high".into()],
+                default_value: "high".into(),
+            });
+        declared_frontend = declared_frontend
+            .with_reasoning_effort(declared_config.contract.frontend.reasoning_effort.clone());
+        let decoded = decode(
+            Protocol::Responses,
+            json!({"input": "Hello", "reasoning": {"effort": "minimal"}}),
+            false,
+        )
+        .unwrap();
+        let declared_minimal = crate::server::request::prepare_inference(
+            &declared_frontend,
+            None,
+            &declared_compiler,
+            &declared_config,
+            &decoded.request,
+            0,
+            false,
+        )
+        .unwrap()
+        .rendered_prompt;
+        assert!(declared_minimal.ends_with("effort=minimal"));
     }
 
     #[test]
@@ -3034,6 +3078,162 @@ mod native_prompt_tests {
         assert!(ds_max.contains("Reasoning Effort: 100"));
         assert_eq!(prepare_ds(json!({"reasoning": {"effort": "xhigh"}})), ds_max);
         assert_eq!(prepare_ds(json!({"reasoning": {"effort": "max"}})), ds_max);
+    }
+
+    #[test]
+    fn declared_reasoning_effort_vocabulary_sets_the_served_default_and_admits_only_its_values() {
+        let template = concat!(
+            "effort={{ reasoning_effort if reasoning_effort is defined and reasoning_effort is not none else 'unset' }};",
+            "{% for m in messages %}{{ m.content }}{% mark %}{% endfor %}"
+        );
+        let (frontend, compiler, mut config) = renderer(
+            PromptEncoder::Jinja,
+            Some(template),
+            TemplateEncoding::Text,
+        );
+        config.contract.frontend.rejected_tokens.clear();
+        config.contract.frontend.reasoning_effort = Some(crate::model::contract::EnumValues {
+            values: vec!["low".into(), "high".into()],
+            default_value: "high".into(),
+        });
+        let frontend =
+            frontend.with_reasoning_effort(config.contract.frontend.reasoning_effort.clone());
+        let prepare = |extra: Value| {
+            let mut body = json!({"messages": [{"role": "user", "content": "Hello"}]});
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let decoded = decode(Protocol::Chat, body, false).unwrap();
+            crate::server::request::prepare_inference(
+                &frontend, None, &compiler, &config, &decoded.request, 0, false,
+            )
+        };
+        // A request that names no effort, or passes explicit JSON null, is served the declared default.
+        assert!(
+            prepare(json!({}))
+                .unwrap()
+                .rendered_prompt
+                .starts_with("effort=high;")
+        );
+        assert!(
+            prepare(json!({"reasoning_effort": null}))
+                .unwrap()
+                .rendered_prompt
+                .starts_with("effort=high;")
+        );
+        assert!(
+            prepare(json!({"reasoning_effort": "low"}))
+                .unwrap()
+                .rendered_prompt
+                .starts_with("effort=low;")
+        );
+        // Advisory levels resolve against the declaration: `max` selects the highest declared level.
+        assert!(
+            prepare(json!({"reasoning_effort": "max"}))
+                .unwrap()
+                .rendered_prompt
+                .starts_with("effort=high;")
+        );
+        // `none` disables thinking, and the declared default does not then name a level the
+        // request turned off.
+        assert!(
+            prepare(json!({"reasoning_effort": "none"}))
+                .unwrap()
+                .rendered_prompt
+                .starts_with("effort=unset;")
+        );
+        let error = prepare(json!({"reasoning_effort": "extreme"}))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("reasoning_effort must be one of low, high"),
+            "{error}"
+        );
+
+        // Sparse declared vocabularies clamp abstract levels and Messages thinking budgets to the
+        // nearest declared level rather than failing admission.
+        let (sparse_frontend, sparse_compiler, mut sparse_config) =
+            renderer(PromptEncoder::Jinja, Some(template), TemplateEncoding::Text);
+        sparse_config.contract.frontend.rejected_tokens.clear();
+        sparse_config.contract.frontend.reasoning_effort =
+            Some(crate::model::contract::EnumValues {
+                values: vec!["low".into(), "max".into()],
+                default_value: "max".into(),
+            });
+        let sparse_frontend = sparse_frontend
+            .with_reasoning_effort(sparse_config.contract.frontend.reasoning_effort.clone());
+        let messages_high = decode(
+            Protocol::Messages,
+            json!({
+                "max_tokens": 32,
+                "messages": [{"role": "user", "content": "Hello"}],
+                "thinking": {"type": "enabled", "budget_tokens": 6000}
+            }),
+            false,
+        )
+        .unwrap();
+        assert!(
+            crate::server::request::prepare_inference(
+                &sparse_frontend,
+                None,
+                &sparse_compiler,
+                &sparse_config,
+                &messages_high.request,
+                0,
+                false,
+            )
+            .unwrap()
+            .rendered_prompt
+            .starts_with("effort=max;")
+        );
+        let responses_high = decode(
+            Protocol::Responses,
+            json!({"input": "Hello", "reasoning": {"effort": "high"}}),
+            false,
+        )
+        .unwrap();
+        assert!(
+            crate::server::request::prepare_inference(
+                &sparse_frontend,
+                None,
+                &sparse_compiler,
+                &sparse_config,
+                &responses_high.request,
+                0,
+                false,
+            )
+            .unwrap()
+            .rendered_prompt
+            .starts_with("effort=max;")
+        );
+        let high_only_frontend =
+            sparse_frontend.with_reasoning_effort(Some(crate::model::contract::EnumValues {
+                values: vec!["high".into(), "max".into()],
+                default_value: "high".into(),
+            }));
+        let messages_low = decode(
+            Protocol::Messages,
+            json!({
+                "max_tokens": 32,
+                "messages": [{"role": "user", "content": "Hello"}],
+                "thinking": {"type": "enabled", "budget_tokens": 2000}
+            }),
+            false,
+        )
+        .unwrap();
+        assert!(
+            crate::server::request::prepare_inference(
+                &high_only_frontend,
+                None,
+                &sparse_compiler,
+                &sparse_config,
+                &messages_low.request,
+                0,
+                false,
+            )
+            .unwrap()
+            .rendered_prompt
+            .starts_with("effort=high;")
+        );
     }
 
     #[test]
@@ -3959,6 +4159,7 @@ SOURCE: /[\s\S]+/
             eos_token_ids: vec![tokenizer.token_to_id("</s>").unwrap()],
             template_encoding: TemplateEncoding::TokenSegments,
             image: None,
+            video: None,
         };
         let frontend = Frontend::load_with_settings(
             FrontendAssets {
@@ -4008,6 +4209,7 @@ SOURCE: /[\s\S]+/
             prefix_boundary: None,
             image_tokens: None,
             speech: None,
+            reasoning_effort: None,
         };
         let delimiters =
             crate::model::reasoning_delimiter_tokens(&frontend, &config.contract.frontend)
@@ -4669,6 +4871,7 @@ SOURCE: /[\s\S]+/
             tokenizer: Default::default(),
             image_placeholder_token_id: None,
             image: None,
+            video: None,
         };
         let frontend = Frontend::load_with_settings(
             FrontendAssets {
